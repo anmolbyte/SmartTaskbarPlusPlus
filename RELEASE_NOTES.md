@@ -1,3 +1,34 @@
+# SmartTaskbar++ 2.3.0 — Multi-Monitor, DDC/CI Extended Controls & Custom Matrices 🖥️
+
+## 🌟 What's New in 2.3.0
+
+### 1. Independent Multi-Monitor Auto-Hide
+* **Secondary taskbars** (`Shell_SecondaryTrayWnd`) are now tracked and managed independently alongside the primary taskbar.
+* Each monitor's taskbar only hides when a window intersects *its own* taskbar — windows on Monitor 2 no longer affect Monitor 1's taskbar, and vice versa.
+* Preserves per-taskbar hiding stacks and foreground window state independently for each display.
+
+### 2. Extended DDC/CI Hotkeys — Contrast, Speaker Volume & Power Mode
+* Hotkey rules in the **Brightness** tab now expose a **Feature** selector: **Brightness**, **Contrast**, **Speaker Volume**, and **Power Mode**.
+* **Contrast** (`VCP 0x12`): Increase/Decrease/Set contrast directly on external DDC/CI monitors.
+* **Speaker Volume** (`VCP 0x62`): Control built-in monitor speaker volume on displays with HDMI/DP audio.
+* **Power Mode** (`VCP 0xD6`): Instantly put external monitors into **Standby** or turn them **Off** via a keyboard shortcut — no waiting for Windows power timeout.
+* All new features use the same event-driven hotkey engine — zero background CPU cost when idle.
+
+### 3. Custom Color Matrix Presets
+* The **Color Effects** tab now has **New**, **Clone**, and **Delete** buttons for managing user-defined color matrix presets.
+* Each custom preset exposes a live **5×5 editable cell grid** — directly enter float values for each matrix element, then hit **Save**.
+* Compatible with presets created in Melvyn Laïly's `ColorMatrixViewer` tool. Great for custom accessibility filters (Daltonization, high-contrast, custom tints).
+* Custom matrices are stored in `settings.json` alongside built-in presets and persist across restarts.
+
+### 4. Import / Export Settings (New Tab)
+* A dedicated **"Import / Export"** tab in Settings lets you back up and restore your full configuration.
+* **Export**: Saves all settings — including monitor nicknames, hotkey rules, custom matrices, and preferences — to a portable `.json` file via a standard Save dialog.
+* **Import**: Loads a previously exported file and applies it live, triggering a full daemon reload.
+* **Reset to Defaults**: One-click reset of all settings back to factory defaults.
+* **Open Settings Folder**: Opens the `%APPDATA%\SmartTaskbar` directory in Explorer for direct file access.
+
+---
+
 # SmartTaskbar++ 2.2.0 — 100% Pure C Win32 Rewrite ⚡
 
 SmartTaskbar++ 2.2 rewrites the **entire application** — including the Settings UI, JSON persistence, startup integration, and GitHub updater — in **pure C Win32**. Zero `.NET` runtime required.
