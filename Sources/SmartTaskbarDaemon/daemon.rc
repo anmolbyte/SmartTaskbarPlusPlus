@@ -2,8 +2,8 @@
 #include "resource.h"
 
 // Application Icons
-IDI_LOGO_WHITE  ICON  "..\\SmartTaskbar\\Resources\\Logo-White.ico"
-IDI_LOGO_BLACK  ICON  "..\\SmartTaskbar\\Resources\\Logo-Black.ico"
+IDI_LOGO_WHITE  ICON  "Resources\\Logo-White.ico"
+IDI_LOGO_BLACK  ICON  "Resources\\Logo-Black.ico"
 
 // Manifest
 1 24 "daemon.manifest"

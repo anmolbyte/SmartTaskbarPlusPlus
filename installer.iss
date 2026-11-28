@@ -29,7 +29,7 @@ CloseApplications=yes
 CloseApplicationsFilter=SmartTaskbar*.exe
 ; Request admin privileges so it shows up correctly in Control Panel for all users
 PrivilegesRequired=admin
-SetupIconFile=Sources\SmartTaskbar\Resources\Logo-White.ico
+SetupIconFile=Sources\SmartTaskbarDaemon\Resources\Logo-White.ico
 UninstallDisplayIcon={app}\SmartTaskbarDaemon.exe
 
 [Languages]
