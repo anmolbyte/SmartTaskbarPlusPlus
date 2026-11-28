@@ -29,8 +29,9 @@
 #define IDM_EFFECT_SMART_3              2112
 #define IDM_EFFECT_SMART_4              2113
 
-// Tray message
+// Tray and daemon messages
 #define WM_APP_TRAYMSG                  (WM_APP + 1)
 #define WM_APP_RELOAD_SETTINGS          (WM_APP + 2)
 #define WM_APP_SHOW_SETTINGS            (WM_APP + 3)
 #define WM_APP_SHOW_FLYOUT              (WM_APP + 5)
+#define WM_APP_UPDATE_RESULT            (WM_APP + 6)

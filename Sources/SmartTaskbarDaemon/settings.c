@@ -1,11 +1,152 @@
+#define _CRT_SECURE_NO_WARNINGS
+#define COBJMACROS
 #include "settings.h"
+#include "json_util.h"
+#include <objbase.h>
+#include <shlobj.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <shlobj.h>
+
+static INIT_ONCE g_csInitOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_settingsCs;
+
+static BOOL CALLBACK init_cs_cb(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *lpContext) {
+    (void)InitOnce; (void)Parameter; (void)lpContext;
+    InitializeCriticalSection(&g_settingsCs);
+    return TRUE;
+}
+
+static void ensure_cs(void) {
+    InitOnceExecuteOnce(&g_csInitOnce, init_cs_cb, NULL, NULL);
+}
+
+void settings_lock(void) {
+    ensure_cs();
+    EnterCriticalSection(&g_settingsCs);
+}
+
+void settings_unlock(void) {
+    LeaveCriticalSection(&g_settingsCs);
+}
+
+void settings_copy_str(char *dst, size_t max_len, const char *src) {
+    if (!dst || max_len == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strnlen(src, max_len - 1);
+    if (len > 0) memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+void utf8_to_wide(const char *src, wchar_t *dst, size_t dst_chars) {
+    if (!dst || dst_chars == 0) return;
+    dst[0] = L'\0';
+    if (!src || !*src) return;
+    int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, (int)dst_chars);
+    if (n <= 0) {
+        dst[dst_chars - 1] = L'\0';
+    }
+}
+
+void wide_to_utf8(const wchar_t *src, char *dst, size_t dst_bytes) {
+    if (!dst || dst_bytes == 0) return;
+    dst[0] = '\0';
+    if (!src || !*src) return;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, (int)dst_bytes, NULL, NULL);
+    if (n <= 0) {
+        dst[dst_bytes - 1] = '\0';
+    }
+}
+
+void settings_generate_guid(char *out_buf, size_t max_len) {
+    if (!out_buf || max_len == 0) return;
+    GUID g;
+    if (SUCCEEDED(CoCreateGuid(&g))) {
+        snprintf(out_buf, max_len, "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 g.Data1, g.Data2, g.Data3,
+                 g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
+                 g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+    } else {
+        snprintf(out_buf, max_len, "rule-%llu", (unsigned long long)GetTickCount64());
+    }
+}
+
+void settings_format_now_utc_iso(char *out_buf, size_t max_len) {
+    if (!out_buf || max_len == 0) return;
+    SYSTEMTIME st;
+    GetSystemTime(&st);
+    snprintf(out_buf, max_len, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+}
+
+static bool parse_iso_utc_components(const char *iso, SYSTEMTIME *out_utc) {
+    if (!iso || !*iso || !out_utc) return false;
+    int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+    if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc) < 6) {
+        return false;
+    }
+    if (yr < 1900 || mo < 1 || mo > 12 || dy < 1 || dy > 31) return false;
+
+    SYSTEMTIME st;
+    memset(&st, 0, sizeof(st));
+    st.wYear = (WORD)yr;
+    st.wMonth = (WORD)mo;
+    st.wDay = (WORD)dy;
+    st.wHour = (WORD)hr;
+    st.wMinute = (WORD)mn;
+    st.wSecond = (WORD)sc;
+
+    /* Check for explicit timezone offset like +08:00 or -08:00 after seconds/fraction */
+    const char *t_part = strchr(iso, 'T');
+    if (t_part) {
+        const char *tz = strchr(t_part, '+');
+        if (!tz) tz = strchr(t_part, '-');
+        if (tz) {
+            int tz_h = 0, tz_m = 0;
+            char sign = *tz;
+            if (sscanf(tz + 1, "%d:%d", &tz_h, &tz_m) >= 1) {
+                FILETIME ft;
+                if (SystemTimeToFileTime(&st, &ft)) {
+                    ULARGE_INTEGER uli;
+                    uli.LowPart = ft.dwLowDateTime;
+                    uli.HighPart = ft.dwHighDateTime;
+                    long long offset_sec = ((long long)tz_h * 3600LL) + ((long long)tz_m * 60LL);
+                    long long delta_100ns = offset_sec * 10000000LL;
+                    /* local = utc + offset => utc = local - offset */
+                    if (sign == '+') uli.QuadPart -= (ULONGLONG)delta_100ns;
+                    else uli.QuadPart += (ULONGLONG)delta_100ns;
+                    ft.dwLowDateTime = uli.LowPart;
+                    ft.dwHighDateTime = uli.HighPart;
+                    FileTimeToSystemTime(&ft, &st);
+                }
+            }
+        }
+    }
+
+    *out_utc = st;
+    return true;
+}
+
+bool settings_parse_iso_to_filetime_utc(const char *iso, FILETIME *out_ft) {
+    if (!out_ft) return false;
+    SYSTEMTIME st;
+    if (!parse_iso_utc_components(iso, &st)) return false;
+    return SystemTimeToFileTime(&st, out_ft) != FALSE;
+}
+
+bool settings_parse_iso_to_systemtime_local(const char *iso, SYSTEMTIME *out_local) {
+    if (!out_local) return false;
+    SYSTEMTIME st_utc;
+    if (!parse_iso_utc_components(iso, &st_utc)) return false;
+    return SystemTimeToTzSpecificLocalTime(NULL, &st_utc, out_local) != FALSE;
+}
 
 void settings_get_default(AppSettings *settings) {
     if (!settings) return;
+    memset(settings, 0, sizeof(AppSettings));
     settings->auto_mode = AUTO_MODE_AUTO;
     settings->show_taskbar_when_exit = true;
     settings->hide_taskbar_when_fullscreen = true;
@@ -14,16 +155,27 @@ void settings_get_default(AppSettings *settings) {
     settings->disable_large_screen_override = true;
     settings->is_negative_enabled = false;
     strncpy(settings->active_color_effect, "Negative", sizeof(settings->active_color_effect) - 1);
-    settings->active_color_effect[sizeof(settings->active_color_effect) - 1] = '\0';
     settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
     settings->detection_mode = SCREEN_DETECTION_PRIMARY;
+    settings->check_for_updates = true;
+    settings->update_frequency = UPDATE_FREQ_DAY;
+    strncpy(settings->last_update_check, "0001-01-01T00:00:00", sizeof(settings->last_update_check) - 1);
     settings->use_points_for_brightness = false;
 }
 
 bool settings_get_path(wchar_t *out_path, size_t max_len) {
     if (!out_path || max_len == 0) return false;
 
-    // First check next to executable
+    wchar_t appdata[MAX_PATH];
+    wchar_t appdata_file[MAX_PATH] = L"";
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) {
+        wchar_t dir[MAX_PATH];
+        swprintf(dir, MAX_PATH, L"%ls\\SmartTaskbar", appdata);
+        CreateDirectoryW(dir, NULL);
+        swprintf(appdata_file, MAX_PATH, L"%ls\\settings.json", dir);
+    }
+
+    /* Check portable settings.json next to executable (only if writable) */
     wchar_t exe_path[MAX_PATH];
     if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) > 0) {
         wchar_t *last_slash = wcsrchr(exe_path, L'\\');
@@ -33,157 +185,52 @@ bool settings_get_path(wchar_t *out_path, size_t max_len) {
             swprintf(local_json, MAX_PATH, L"%ls\\settings.json", exe_path);
             DWORD attrs = GetFileAttributesW(local_json);
             if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                wcsncpy(out_path, local_json, max_len - 1);
-                out_path[max_len - 1] = L'\0';
-                return true;
+                HANDLE hTest = CreateFileW(local_json, GENERIC_READ | GENERIC_WRITE,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hTest != INVALID_HANDLE_VALUE) {
+                    CloseHandle(hTest);
+                    wcsncpy(out_path, local_json, max_len - 1);
+                    out_path[max_len - 1] = L'\0';
+                    return true;
+                } else if (appdata_file[0] && GetFileAttributesW(appdata_file) == INVALID_FILE_ATTRIBUTES) {
+                    CopyFileW(local_json, appdata_file, TRUE);
+                }
             }
         }
     }
 
-    // Default to %APPDATA%\SmartTaskbar\settings.json
-    wchar_t appdata[MAX_PATH];
-    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) {
-        wchar_t dir[MAX_PATH];
-        swprintf(dir, MAX_PATH, L"%ls\\SmartTaskbar", appdata);
-        CreateDirectoryW(dir, NULL);
-
-        swprintf(out_path, max_len, L"%ls\\settings.json", dir);
+    if (appdata_file[0]) {
+        wcsncpy(out_path, appdata_file, max_len - 1);
+        out_path[max_len - 1] = L'\0';
         return true;
     }
 
     return false;
 }
 
-static bool json_find_value(const char *json, const char *key, const char **val_start, const char **val_end) {
-    if (!json || !key || !val_start || !val_end) return false;
-
-    char search_key[128];
-    snprintf(search_key, sizeof(search_key), "\"%s\"", key);
-    size_t key_len = strlen(search_key);
-
-    const char *p = json;
-    while ((p = strstr(p, search_key)) != NULL) {
-        // Ensure this is a key (check preceding non-whitespace is { or ,)
-        const char *before = p - 1;
-        while (before >= json && (*before == ' ' || *before == '\t' || *before == '\r' || *before == '\n')) {
-            before--;
-        }
-        if (before >= json && *before != '{' && *before != ',') {
-            p += key_len;
-            continue;
-        }
-
-        // Advance past key
-        const char *after = p + key_len;
-        while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') after++;
-        if (*after != ':') {
-            p += key_len;
-            continue;
-        }
-        after++; // Skip ':'
-        while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') after++;
-
-        *val_start = after;
-
-        // Find end of value
-        if (*after == '\"') {
-            // String value
-            const char *end = after + 1;
-            while (*end && *end != '\"') {
-                if (*end == '\\' && *(end + 1)) end += 2;
-                else end++;
-            }
-            if (*end == '\"') end++;
-            *val_end = end;
-            return true;
-        } else if (*after == '{' || *after == '[') {
-            // Complex structure, find matching bracket
-            char open_char = *after;
-            char close_char = (open_char == '{') ? '}' : ']';
-            int depth = 1;
-            const char *end = after + 1;
-            bool in_str = false;
-            while (*end && depth > 0) {
-                if (*end == '\"' && (end == after + 1 || *(end - 1) != '\\')) {
-                    in_str = !in_str;
-                } else if (!in_str) {
-                    if (*end == open_char) depth++;
-                    else if (*end == close_char) depth--;
-                }
-                end++;
-            }
-            *val_end = end;
-            return true;
-        } else {
-            // Primitive (boolean, number, null)
-            const char *end = after;
-            while (*end && *end != ',' && *end != '}' && *end != ']' &&
-                   *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') {
-                end++;
-            }
-            *val_end = end;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool json_get_bool(const char *json, const char *key, bool def_val) {
-    const char *start = NULL;
-    const char *end = NULL;
-    if (json_find_value(json, key, &start, &end)) {
-        size_t len = (size_t)(end - start);
-        if (len == 4 && _strnicmp(start, "true", 4) == 0) return true;
-        if (len == 5 && _strnicmp(start, "false", 5) == 0) return false;
-        if (len == 1 && *start == '1') return true;
-        if (len == 1 && *start == '0') return false;
-    }
+static bool json_as_bool(const JsonValue *v, bool def_val) {
+    if (!v) return def_val;
+    if (v->type == JSON_BOOL) return v->u.bool_val;
+    if (v->type == JSON_NUMBER) return v->u.num_val != 0.0;
     return def_val;
 }
 
-static double json_get_double(const char *json, const char *key, double def_val) {
-    const char *start = NULL;
-    const char *end = NULL;
-    if (json_find_value(json, key, &start, &end)) {
-        char buf[64];
-        size_t len = (size_t)(end - start);
-        if (len < sizeof(buf)) {
-            memcpy(buf, start, len);
-            buf[len] = '\0';
-            char *stop = NULL;
-            double v = strtod(buf, &stop);
-            if (stop != buf) return v;
-        }
-    }
+static int json_as_int(const JsonValue *v, int def_val) {
+    if (!v) return def_val;
+    if (v->type == JSON_NUMBER) return (int)v->u.num_val;
+    if (v->type == JSON_STRING && v->u.str_val) return atoi(v->u.str_val);
     return def_val;
 }
 
-static void json_get_string(const char *json, const char *key, char *out_val, size_t max_len, const char *def_val) {
-    if (!out_val || max_len == 0) return;
-    const char *start = NULL;
-    const char *end = NULL;
-    if (json_find_value(json, key, &start, &end)) {
-        if (*start == '\"' && end > start && *(end - 1) == '\"') {
-            start++;
-            end--;
-        }
-        if (end > start) {
-            size_t len = (size_t)(end - start);
-            if (len >= max_len) len = max_len - 1;
-            memcpy(out_val, start, len);
-            out_val[len] = '\0';
-            return;
-        } else if (end == start) {
-            out_val[0] = '\0';
-            return;
-        }
+static void safe_copy_str(char *dst, size_t max_len, const char *src) {
+    if (!dst || max_len == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
     }
-    if (def_val) {
-        strncpy(out_val, def_val, max_len - 1);
-        out_val[max_len - 1] = '\0';
-    } else {
-        out_val[0] = '\0';
-    }
+    strncpy(dst, src, max_len - 1);
+    dst[max_len - 1] = '\0';
 }
 
 bool settings_load(AppSettings *settings) {
@@ -208,7 +255,7 @@ bool settings_load(AppSettings *settings) {
     }
 
     DWORD file_size = GetFileSize(hFile, NULL);
-    if (file_size == 0 || file_size == INVALID_FILE_SIZE || file_size > 1024 * 1024) {
+    if (file_size == 0 || file_size == INVALID_FILE_SIZE || file_size > 2 * 1024 * 1024) {
         CloseHandle(hFile);
         if (hMutex) {
             ReleaseMutex(hMutex);
@@ -242,106 +289,181 @@ bool settings_load(AppSettings *settings) {
     }
     buf[bytes_read] = '\0';
 
-    // Parse settings
-    char auto_mode_str[32];
-    json_get_string(buf, "AutoModeType", auto_mode_str, sizeof(auto_mode_str), "Auto");
-    if (_stricmp(auto_mode_str, "None") == 0 || strcmp(auto_mode_str, "0") == 0) {
-        settings->auto_mode = AUTO_MODE_NONE;
-    } else {
-        settings->auto_mode = AUTO_MODE_AUTO;
-    }
-
-    settings->show_taskbar_when_exit = json_get_bool(buf, "ShowTaskbarWhenExit", true);
-    settings->hide_taskbar_when_fullscreen = json_get_bool(buf, "HideTaskbarWhenFullscreen", true);
-    settings->start_on_login = json_get_bool(buf, "StartOnLogin", false);
-    settings->large_screen_threshold = json_get_double(buf, "LargeScreenThreshold", 42.0);
-    settings->disable_large_screen_override = json_get_bool(buf, "DisableLargeScreenOverride", true);
-    settings->is_negative_enabled = json_get_bool(buf, "IsNegativeModeEnabled", false);
-
-    json_get_string(buf, "ActiveColorEffect", settings->active_color_effect, sizeof(settings->active_color_effect), "Negative");
-
-    char click_action_str[64];
-    json_get_string(buf, "ClickAction", click_action_str, sizeof(click_action_str), "ToggleInversion");
-    if (_stricmp(click_action_str, "ToggleInversion") == 0 || strcmp(click_action_str, "0") == 0) {
-        settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
-    } else if (_stricmp(click_action_str, "ToggleAutoMode") == 0 || strcmp(click_action_str, "1") == 0) {
-        settings->click_action = CLICK_ACTION_TOGGLE_AUTO_MODE;
-    } else if (_stricmp(click_action_str, "SetShowMode") == 0 || strcmp(click_action_str, "2") == 0) {
-        settings->click_action = CLICK_ACTION_SET_SHOW_MODE;
-    } else if (_stricmp(click_action_str, "SetHideMode") == 0 || strcmp(click_action_str, "3") == 0) {
-        settings->click_action = CLICK_ACTION_SET_HIDE_MODE;
-    } else if (_stricmp(click_action_str, "None") == 0 || strcmp(click_action_str, "4") == 0) {
-        settings->click_action = CLICK_ACTION_NONE;
-    } else {
-        settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
-    }
-
-    char det_str[64];
-    json_get_string(buf, "LargeScreenDetectionMode", det_str, sizeof(det_str), "PrimaryOnly");
-    if (_stricmp(det_str, "AnyMonitor") == 0 || strcmp(det_str, "1") == 0) {
-        settings->detection_mode = SCREEN_DETECTION_ANY;
-    } else {
-        settings->detection_mode = SCREEN_DETECTION_PRIMARY;
-    }
-
-    settings->use_points_for_brightness = json_get_bool(buf, "UsePointsForBrightness", false);
-
+    JsonValue *root = json_parse(buf);
     free(buf);
+    if (!root || root->type != JSON_OBJECT) {
+        json_free(root);
+        return false;
+    }
+
+    /* AutoModeType */
+    JsonValue *v_auto = json_object_get(root, "AutoModeType");
+    if (v_auto && v_auto->type == JSON_STRING) {
+        settings->auto_mode = (_stricmp(v_auto->u.str_val, "None") == 0 || strcmp(v_auto->u.str_val, "0") == 0)
+            ? AUTO_MODE_NONE : AUTO_MODE_AUTO;
+    } else if (v_auto && v_auto->type == JSON_NUMBER) {
+        settings->auto_mode = ((int)v_auto->u.num_val == 0) ? AUTO_MODE_NONE : AUTO_MODE_AUTO;
+    }
+
+    settings->show_taskbar_when_exit = json_get_bool_member(root, "ShowTaskbarWhenExit", true);
+    settings->hide_taskbar_when_fullscreen = json_get_bool_member(root, "HideTaskbarWhenFullscreen", true);
+    settings->start_on_login = json_get_bool_member(root, "StartOnLogin", false);
+    settings->large_screen_threshold = json_get_number_member(root, "LargeScreenThreshold", 42.0);
+    if (settings->large_screen_threshold < 1.0) settings->large_screen_threshold = 42.0;
+    settings->disable_large_screen_override = json_get_bool_member(root, "DisableLargeScreenOverride", true);
+    settings->is_negative_enabled = json_get_bool_member(root, "IsNegativeModeEnabled", false);
+
+    const char *eff = json_get_string_member(root, "ActiveColorEffect", "Negative");
+    safe_copy_str(settings->active_color_effect, sizeof(settings->active_color_effect),
+                  (eff && *eff) ? eff : "Negative");
+
+    /* ClickAction */
+    JsonValue *v_click = json_object_get(root, "ClickAction");
+    if (v_click && v_click->type == JSON_STRING) {
+        const char *cs = v_click->u.str_val;
+        if (_stricmp(cs, "ToggleAutoMode") == 0 || strcmp(cs, "1") == 0) settings->click_action = CLICK_ACTION_TOGGLE_AUTO_MODE;
+        else if (_stricmp(cs, "SetShowMode") == 0 || strcmp(cs, "2") == 0) settings->click_action = CLICK_ACTION_SET_SHOW_MODE;
+        else if (_stricmp(cs, "SetHideMode") == 0 || strcmp(cs, "3") == 0) settings->click_action = CLICK_ACTION_SET_HIDE_MODE;
+        else if (_stricmp(cs, "None") == 0 || strcmp(cs, "4") == 0) settings->click_action = CLICK_ACTION_NONE;
+        else settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
+    } else if (v_click && v_click->type == JSON_NUMBER) {
+        int iv = (int)v_click->u.num_val;
+        if (iv >= 0 && iv <= 4) settings->click_action = (TrayClickAction)iv;
+    }
+
+    /* LargeScreenDetectionMode */
+    JsonValue *v_det = json_object_get(root, "LargeScreenDetectionMode");
+    if (v_det && v_det->type == JSON_STRING) {
+        settings->detection_mode = (_stricmp(v_det->u.str_val, "AnyMonitor") == 0 || strcmp(v_det->u.str_val, "1") == 0)
+            ? SCREEN_DETECTION_ANY : SCREEN_DETECTION_PRIMARY;
+    } else if (v_det && v_det->type == JSON_NUMBER) {
+        settings->detection_mode = ((int)v_det->u.num_val == 1) ? SCREEN_DETECTION_ANY : SCREEN_DETECTION_PRIMARY;
+    }
+
+    settings->check_for_updates = json_get_bool_member(root, "CheckForUpdates", true);
+
+    /* UpdateFrequency */
+    JsonValue *v_uf = json_object_get(root, "UpdateFrequency");
+    if (v_uf && v_uf->type == JSON_STRING) {
+        const char *us = v_uf->u.str_val;
+        if (_stricmp(us, "Hour") == 0 || strcmp(us, "0") == 0) settings->update_frequency = UPDATE_FREQ_HOUR;
+        else if (_stricmp(us, "Week") == 0 || strcmp(us, "2") == 0) settings->update_frequency = UPDATE_FREQ_WEEK;
+        else if (_stricmp(us, "Month") == 0 || strcmp(us, "3") == 0) settings->update_frequency = UPDATE_FREQ_MONTH;
+        else settings->update_frequency = UPDATE_FREQ_DAY;
+    } else if (v_uf && v_uf->type == JSON_NUMBER) {
+        int iv = (int)v_uf->u.num_val;
+        if (iv >= 0 && iv <= 3) settings->update_frequency = (UpdateFrequency)iv;
+    }
+
+    const char *luc = json_get_string_member(root, "LastUpdateCheck", "0001-01-01T00:00:00");
+    safe_copy_str(settings->last_update_check, sizeof(settings->last_update_check), luc);
+
+    settings->use_points_for_brightness = json_get_bool_member(root, "UsePointsForBrightness", false);
+
+    /* BrightnessShortcuts */
+    JsonValue *v_sc = json_object_get(root, "BrightnessShortcuts");
+    if (v_sc && v_sc->type == JSON_ARRAY) {
+        for (size_t i = 0; i < v_sc->u.arr.count && settings->shortcut_count < MAX_SHORTCUT_RULES; i++) {
+            JsonValue *item = v_sc->u.arr.items[i];
+            if (!item || item->type != JSON_OBJECT) continue;
+
+            BrightnessShortcutRule *r = &settings->shortcuts[settings->shortcut_count];
+            memset(r, 0, sizeof(BrightnessShortcutRule));
+
+            const char *id = json_get_string_member(item, "Id", "");
+            if (*id) safe_copy_str(r->id, sizeof(r->id), id);
+            else settings_generate_guid(r->id, sizeof(r->id));
+
+            safe_copy_str(r->accelerator, sizeof(r->accelerator), json_get_string_member(item, "Accelerator", ""));
+            safe_copy_str(r->target_monitor_id, sizeof(r->target_monitor_id), json_get_string_member(item, "TargetMonitorId", "ALL"));
+            if (!r->target_monitor_id[0]) safe_copy_str(r->target_monitor_id, sizeof(r->target_monitor_id), "ALL");
+
+            JsonValue *va = json_object_get(item, "Action");
+            if (va && va->type == JSON_STRING) {
+                if (_stricmp(va->u.str_val, "Decrease") == 0 || strcmp(va->u.str_val, "1") == 0) r->action = SHORTCUT_DECREASE;
+                else if (_stricmp(va->u.str_val, "SetTo") == 0 || strcmp(va->u.str_val, "2") == 0) r->action = SHORTCUT_SET_TO;
+                else r->action = SHORTCUT_INCREASE;
+            } else if (va && va->type == JSON_NUMBER) {
+                int av = (int)va->u.num_val;
+                if (av >= 0 && av <= 2) r->action = (ShortcutAction)av;
+            }
+
+            r->value = json_as_int(json_object_get(item, "Value"), 5);
+            if (r->value < 1) r->value = 1;
+            if (r->value > 100) r->value = 100;
+
+            const char *unit = json_get_string_member(item, "Unit", "%");
+            safe_copy_str(r->unit, sizeof(r->unit), (strcmp(unit, "pts") == 0) ? "pts" : "%");
+
+            safe_copy_str(r->modifiers, sizeof(r->modifiers), json_get_string_member(item, "Modifiers", "Control"));
+            safe_copy_str(r->key, sizeof(r->key), json_get_string_member(item, "Key", "None"));
+            r->enabled = json_as_bool(json_object_get(item, "Enabled"), true);
+
+            settings->shortcut_count++;
+        }
+    }
+
+    /* KnownMonitors */
+    JsonValue *v_km = json_object_get(root, "KnownMonitors");
+    if (v_km && v_km->type == JSON_ARRAY) {
+        for (size_t i = 0; i < v_km->u.arr.count && settings->known_monitor_count < MAX_KNOWN_MONITORS; i++) {
+            JsonValue *item = v_km->u.arr.items[i];
+            if (!item || item->type != JSON_OBJECT) continue;
+
+            KnownMonitorEntry *m = &settings->known_monitors[settings->known_monitor_count];
+            memset(m, 0, sizeof(KnownMonitorEntry));
+
+            safe_copy_str(m->hardware_id, sizeof(m->hardware_id), json_get_string_member(item, "HardwareId", ""));
+            if (!m->hardware_id[0]) continue;
+            safe_copy_str(m->legacy_id, sizeof(m->legacy_id), json_get_string_member(item, "LegacyHardwareId", ""));
+            safe_copy_str(m->device_name, sizeof(m->device_name), json_get_string_member(item, "DeviceName", ""));
+            safe_copy_str(m->system_model_name, sizeof(m->system_model_name), json_get_string_member(item, "SystemModelName", "Monitor"));
+            safe_copy_str(m->nickname, sizeof(m->nickname), json_get_string_member(item, "Nickname", ""));
+            m->is_internal = json_as_bool(json_object_get(item, "IsInternal"), false);
+            safe_copy_str(m->first_seen, sizeof(m->first_seen), json_get_string_member(item, "FirstSeen", ""));
+            safe_copy_str(m->last_seen, sizeof(m->last_seen), json_get_string_member(item, "LastSeen", ""));
+            const char *disp = json_get_string_member(item, "DisplayName", "");
+            if (m->nickname[0]) safe_copy_str(m->display_name, sizeof(m->display_name), m->nickname);
+            else if (*disp) safe_copy_str(m->display_name, sizeof(m->display_name), disp);
+            else safe_copy_str(m->display_name, sizeof(m->display_name), m->system_model_name);
+
+            settings->known_monitor_count++;
+        }
+    }
+
+    /* Merge MonitorNicknames dictionary */
+    JsonValue *v_mn = json_object_get(root, "MonitorNicknames");
+    if (v_mn && v_mn->type == JSON_OBJECT) {
+        for (size_t i = 0; i < v_mn->u.obj.count; i++) {
+            const char *hw = v_mn->u.obj.members[i].key;
+            JsonValue *nv = v_mn->u.obj.members[i].value;
+            if (!hw || !*hw || !nv || nv->type != JSON_STRING) continue;
+            const char *nick = nv->u.str_val ? nv->u.str_val : "";
+
+            bool found = false;
+            for (int k = 0; k < settings->known_monitor_count; k++) {
+                if (_stricmp(settings->known_monitors[k].hardware_id, hw) == 0) {
+                    found = true;
+                    if (!settings->known_monitors[k].nickname[0] && *nick) {
+                        safe_copy_str(settings->known_monitors[k].nickname, sizeof(settings->known_monitors[k].nickname), nick);
+                        safe_copy_str(settings->known_monitors[k].display_name, sizeof(settings->known_monitors[k].display_name), nick);
+                    }
+                    break;
+                }
+            }
+            if (!found && *nick && settings->known_monitor_count < MAX_KNOWN_MONITORS) {
+                KnownMonitorEntry *m = &settings->known_monitors[settings->known_monitor_count++];
+                memset(m, 0, sizeof(KnownMonitorEntry));
+                safe_copy_str(m->hardware_id, sizeof(m->hardware_id), hw);
+                safe_copy_str(m->system_model_name, sizeof(m->system_model_name), nick);
+                safe_copy_str(m->nickname, sizeof(m->nickname), nick);
+                safe_copy_str(m->display_name, sizeof(m->display_name), nick);
+            }
+        }
+    }
+
+    json_free(root);
     return true;
-}
-
-static char* replace_or_insert_key(const char *orig_json, const char *key, const char *new_val_fmt) {
-    const char *start = NULL;
-    const char *end = NULL;
-    if (orig_json && json_find_value(orig_json, key, &start, &end)) {
-        size_t prefix_len = (size_t)(start - orig_json);
-        size_t suffix_len = strlen(end);
-        size_t val_len = strlen(new_val_fmt);
-        char *result = (char *)malloc(prefix_len + val_len + suffix_len + 1);
-        if (!result) return NULL;
-        memcpy(result, orig_json, prefix_len);
-        memcpy(result + prefix_len, new_val_fmt, val_len);
-        memcpy(result + prefix_len + val_len, end, suffix_len);
-        result[prefix_len + val_len + suffix_len] = '\0';
-        return result;
-    }
-
-    // Key not found: insert before last '}'
-    if (!orig_json || strlen(orig_json) < 2) {
-        // Build fresh json
-        char *result = (char *)malloc(256);
-        if (!result) return NULL;
-        snprintf(result, 256, "{\n  \"%s\": %s\n}", key, new_val_fmt);
-        return result;
-    }
-
-    const char *last_brace = strrchr(orig_json, '}');
-    if (!last_brace) return _strdup(orig_json);
-
-    // Check if there is already a property inside the object
-    const char *prev = last_brace - 1;
-    while (prev >= orig_json && (*prev == ' ' || *prev == '\t' || *prev == '\r' || *prev == '\n')) {
-        prev--;
-    }
-    bool need_comma = (prev >= orig_json && *prev != '{' && *prev != '[' && *prev != ',');
-
-    size_t prefix_len = (size_t)(last_brace - orig_json);
-    char insert_str[256];
-    if (need_comma) {
-        snprintf(insert_str, sizeof(insert_str), ",\n  \"%s\": %s\n", key, new_val_fmt);
-    } else {
-        snprintf(insert_str, sizeof(insert_str), "\n  \"%s\": %s\n", key, new_val_fmt);
-    }
-    size_t insert_len = strlen(insert_str);
-    size_t suffix_len = strlen(last_brace);
-
-    char *result = (char *)malloc(prefix_len + insert_len + suffix_len + 1);
-    if (!result) return NULL;
-    memcpy(result, orig_json, prefix_len);
-    memcpy(result + prefix_len, insert_str, insert_len);
-    memcpy(result + prefix_len + insert_len, last_brace, suffix_len);
-    result[prefix_len + insert_len + suffix_len] = '\0';
-    return result;
 }
 
 bool settings_save(const AppSettings *settings) {
@@ -355,97 +477,43 @@ bool settings_save(const AppSettings *settings) {
         WaitForSingleObject(hMutex, 2000);
     }
 
-    // Read existing content if possible to preserve extra fields (e.g., BrightnessShortcuts)
-    char *current_json = NULL;
+    /* Read existing JSON if valid to preserve any unknown top-level keys */
+    JsonValue *root = NULL;
     HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile != INVALID_HANDLE_VALUE) {
         DWORD size = GetFileSize(hFile, NULL);
-        if (size > 0 && size < 1024 * 1024) {
-            current_json = (char *)malloc(size + 1);
-            if (current_json) {
-                DWORD read = 0;
-                if (ReadFile(hFile, current_json, size, &read, NULL)) {
-                    current_json[read] = '\0';
-                } else {
-                    free(current_json);
-                    current_json = NULL;
+        if (size > 0 && size != INVALID_FILE_SIZE && size < 2 * 1024 * 1024) {
+            char *existing = (char *)malloc(size + 1);
+            if (existing) {
+                DWORD rd = 0;
+                if (ReadFile(hFile, existing, size, &rd, NULL) && rd > 0) {
+                    existing[rd] = '\0';
+                    root = json_parse(existing);
                 }
+                free(existing);
             }
         }
         CloseHandle(hFile);
     }
 
-    if (!current_json) {
-        // Construct basic JSON
-        const char *base = "{\n"
-                           "  \"AutoModeType\": \"Auto\",\n"
-                           "  \"ShowTaskbarWhenExit\": true,\n"
-                           "  \"HideTaskbarWhenFullscreen\": true,\n"
-                           "  \"StartOnLogin\": false,\n"
-                           "  \"LargeScreenThreshold\": 42.0,\n"
-                           "  \"DisableLargeScreenOverride\": true,\n"
-                           "  \"IsNegativeModeEnabled\": false,\n"
-                           "  \"ActiveColorEffect\": \"Negative\",\n"
-                           "  \"ClickAction\": \"ToggleInversion\",\n"
-                           "  \"LargeScreenDetectionMode\": \"PrimaryOnly\",\n"
-                           "  \"CheckForUpdates\": true,\n"
-                           "  \"UpdateFrequency\": \"Day\"\n"
-                           "}";
-        current_json = _strdup(base);
+    if (!root || root->type != JSON_OBJECT) {
+        json_free(root);
+        root = json_new_object();
+    }
+    if (!root) {
+        if (hMutex) { ReleaseMutex(hMutex); CloseHandle(hMutex); }
+        return false;
     }
 
-    // Update keys one by one
-    char val_buf[128];
+    json_object_set(root, "AutoModeType", json_new_string(settings->auto_mode == AUTO_MODE_AUTO ? "Auto" : "None"));
+    json_object_set(root, "ShowTaskbarWhenExit", json_new_bool(settings->show_taskbar_when_exit));
+    json_object_set(root, "HideTaskbarWhenFullscreen", json_new_bool(settings->hide_taskbar_when_fullscreen));
+    json_object_set(root, "StartOnLogin", json_new_bool(settings->start_on_login));
+    json_object_set(root, "LargeScreenThreshold", json_new_number(settings->large_screen_threshold));
+    json_object_set(root, "DisableLargeScreenOverride", json_new_bool(settings->disable_large_screen_override));
+    json_object_set(root, "IsNegativeModeEnabled", json_new_bool(settings->is_negative_enabled));
+    json_object_set(root, "ActiveColorEffect", json_new_string(settings->active_color_effect));
 
-    // AutoModeType
-    snprintf(val_buf, sizeof(val_buf), "\"%s\"", settings->auto_mode == AUTO_MODE_AUTO ? "Auto" : "None");
-    char *tmp = replace_or_insert_key(current_json, "AutoModeType", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // ShowTaskbarWhenExit
-    snprintf(val_buf, sizeof(val_buf), "%s", settings->show_taskbar_when_exit ? "true" : "false");
-    tmp = replace_or_insert_key(current_json, "ShowTaskbarWhenExit", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // HideTaskbarWhenFullscreen
-    snprintf(val_buf, sizeof(val_buf), "%s", settings->hide_taskbar_when_fullscreen ? "true" : "false");
-    tmp = replace_or_insert_key(current_json, "HideTaskbarWhenFullscreen", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // StartOnLogin
-    snprintf(val_buf, sizeof(val_buf), "%s", settings->start_on_login ? "true" : "false");
-    tmp = replace_or_insert_key(current_json, "StartOnLogin", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // LargeScreenThreshold
-    snprintf(val_buf, sizeof(val_buf), "%.1f", settings->large_screen_threshold);
-    tmp = replace_or_insert_key(current_json, "LargeScreenThreshold", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // DisableLargeScreenOverride
-    snprintf(val_buf, sizeof(val_buf), "%s", settings->disable_large_screen_override ? "true" : "false");
-    tmp = replace_or_insert_key(current_json, "DisableLargeScreenOverride", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // IsNegativeModeEnabled
-    snprintf(val_buf, sizeof(val_buf), "%s", settings->is_negative_enabled ? "true" : "false");
-    tmp = replace_or_insert_key(current_json, "IsNegativeModeEnabled", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // ActiveColorEffect
-    snprintf(val_buf, sizeof(val_buf), "\"%s\"", settings->active_color_effect);
-    tmp = replace_or_insert_key(current_json, "ActiveColorEffect", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // ClickAction
     const char *action_str = "ToggleInversion";
     switch (settings->click_action) {
         case CLICK_ACTION_TOGGLE_AUTO_MODE: action_str = "ToggleAutoMode"; break;
@@ -454,57 +522,117 @@ bool settings_save(const AppSettings *settings) {
         case CLICK_ACTION_NONE:             action_str = "None"; break;
         default:                            action_str = "ToggleInversion"; break;
     }
-    snprintf(val_buf, sizeof(val_buf), "\"%s\"", action_str);
-    tmp = replace_or_insert_key(current_json, "ClickAction", val_buf);
-    free(current_json);
-    current_json = tmp;
+    json_object_set(root, "ClickAction", json_new_string(action_str));
+    json_object_set(root, "LargeScreenDetectionMode",
+                    json_new_string(settings->detection_mode == SCREEN_DETECTION_ANY ? "AnyMonitor" : "PrimaryOnly"));
+    json_object_set(root, "CheckForUpdates", json_new_bool(settings->check_for_updates));
 
-    // LargeScreenDetectionMode
-    snprintf(val_buf, sizeof(val_buf), "\"%s\"", settings->detection_mode == SCREEN_DETECTION_ANY ? "AnyMonitor" : "PrimaryOnly");
-    tmp = replace_or_insert_key(current_json, "LargeScreenDetectionMode", val_buf);
-    free(current_json);
-    current_json = tmp;
+    const char *uf_str = "Day";
+    switch (settings->update_frequency) {
+        case UPDATE_FREQ_HOUR:  uf_str = "Hour"; break;
+        case UPDATE_FREQ_WEEK:  uf_str = "Week"; break;
+        case UPDATE_FREQ_MONTH: uf_str = "Month"; break;
+        default:                uf_str = "Day"; break;
+    }
+    json_object_set(root, "UpdateFrequency", json_new_string(uf_str));
+    json_object_set(root, "LastUpdateCheck", json_new_string(settings->last_update_check[0] ? settings->last_update_check : "0001-01-01T00:00:00"));
 
-    // UsePointsForBrightness
-    snprintf(val_buf, sizeof(val_buf), "%s", settings->use_points_for_brightness ? "true" : "false");
-    tmp = replace_or_insert_key(current_json, "UsePointsForBrightness", val_buf);
-    free(current_json);
-    current_json = tmp;
-
-    // Atomic write to path.tmp then MoveFileEx
-    wchar_t tmp_path[MAX_PATH];
-    swprintf(tmp_path, MAX_PATH, L"%ls.tmp", path);
-
-    HANDLE hOut = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    bool write_success = false;
-    if (hOut != INVALID_HANDLE_VALUE) {
-        DWORD len = (DWORD)strlen(current_json);
-        DWORD written = 0;
-        if (WriteFile(hOut, current_json, len, &written, NULL) && written == len) {
-            write_success = true;
+    /* BrightnessShortcuts */
+    JsonValue *arr_sc = json_new_array();
+    if (arr_sc) {
+        for (int i = 0; i < settings->shortcut_count && i < MAX_SHORTCUT_RULES; i++) {
+            const BrightnessShortcutRule *r = &settings->shortcuts[i];
+            JsonValue *obj = json_new_object();
+            if (!obj) continue;
+            json_object_set(obj, "Id", json_new_string(r->id));
+            json_object_set(obj, "Accelerator", json_new_string(r->accelerator));
+            json_object_set(obj, "TargetMonitorId", json_new_string(r->target_monitor_id));
+            const char *act_s = "Increase";
+            if (r->action == SHORTCUT_DECREASE) act_s = "Decrease";
+            else if (r->action == SHORTCUT_SET_TO) act_s = "SetTo";
+            json_object_set(obj, "Action", json_new_string(act_s));
+            json_object_set(obj, "Value", json_new_number((double)r->value));
+            json_object_set(obj, "Unit", json_new_string(r->unit[0] ? r->unit : "%"));
+            json_object_set(obj, "Modifiers", json_new_string(r->modifiers[0] ? r->modifiers : "Control"));
+            json_object_set(obj, "Key", json_new_string(r->key[0] ? r->key : "None"));
+            json_object_set(obj, "Enabled", json_new_bool(r->enabled));
+            json_array_append(arr_sc, obj);
         }
-        CloseHandle(hOut);
+        json_object_set(root, "BrightnessShortcuts", arr_sc);
     }
 
-    if (write_success) {
-        if (!MoveFileExW(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            write_success = false;
+    /* MonitorNicknames & KnownMonitors */
+    JsonValue *obj_nicks = json_new_object();
+    JsonValue *arr_km = json_new_array();
+    for (int i = 0; i < settings->known_monitor_count && i < MAX_KNOWN_MONITORS; i++) {
+        const KnownMonitorEntry *m = &settings->known_monitors[i];
+        if (!m->hardware_id[0]) continue;
+        if (m->nickname[0] && obj_nicks) {
+            json_object_set(obj_nicks, m->hardware_id, json_new_string(m->nickname));
+        }
+        if (arr_km) {
+            JsonValue *mo = json_new_object();
+            if (!mo) continue;
+            json_object_set(mo, "HardwareId", json_new_string(m->hardware_id));
+            json_object_set(mo, "LegacyHardwareId", json_new_string(m->legacy_id));
+            json_object_set(mo, "DeviceName", json_new_string(m->device_name));
+            json_object_set(mo, "SystemModelName", json_new_string(m->system_model_name));
+            json_object_set(mo, "Nickname", json_new_string(m->nickname));
+            json_object_set(mo, "IsInternal", json_new_bool(m->is_internal));
+            json_object_set(mo, "FirstSeen", json_new_string(m->first_seen));
+            json_object_set(mo, "LastSeen", json_new_string(m->last_seen));
+            json_object_set(mo, "DisplayName", json_new_string(m->nickname[0] ? m->nickname : m->system_model_name));
+            json_array_append(arr_km, mo);
+        }
+    }
+    if (obj_nicks) json_object_set(root, "MonitorNicknames", obj_nicks);
+    if (arr_km) json_object_set(root, "KnownMonitors", arr_km);
+
+    json_object_set(root, "UsePointsForBrightness", json_new_bool(settings->use_points_for_brightness));
+
+    char *out_json = json_serialize(root, true);
+    json_free(root);
+
+    bool write_success = false;
+    if (out_json) {
+        wchar_t tmp_path[MAX_PATH];
+        swprintf(tmp_path, MAX_PATH, L"%ls.tmp", path);
+
+        HANDLE hOut = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hOut != INVALID_HANDLE_VALUE) {
+            DWORD len = (DWORD)strlen(out_json);
+            DWORD written = 0;
+            if (WriteFile(hOut, out_json, len, &written, NULL) && written == len) {
+                write_success = true;
+            }
+            CloseHandle(hOut);
+        }
+
+        if (write_success) {
+            bool moved = false;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                if (MoveFileExW(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    moved = true;
+                    break;
+                }
+                Sleep(2);
+            }
+            if (!moved) {
+                write_success = false;
+                DeleteFileW(tmp_path);
+            }
+        } else {
             DeleteFileW(tmp_path);
         }
-    } else {
-        DeleteFileW(tmp_path);
+        free(out_json);
     }
-
-    free(current_json);
 
     if (hMutex) {
         ReleaseMutex(hMutex);
         CloseHandle(hMutex);
     }
 
-    // When the daemon saves settings, notify any open Settings UI
     settings_signal_ui_reload();
-
     return write_success;
 }
 
@@ -527,4 +655,69 @@ void settings_signal_daemon_reload(void) {
 void settings_signal_reload(void) {
     settings_signal_daemon_reload();
     settings_signal_ui_reload();
+}
+
+static bool get_startup_lnk_path(wchar_t *out_path, size_t max_len) {
+    wchar_t startup_dir[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_STARTUP, NULL, 0, startup_dir))) {
+        swprintf(out_path, max_len, L"%ls\\SmartTaskbar++.lnk", startup_dir);
+        return true;
+    }
+    return false;
+}
+
+bool startup_is_enabled(void) {
+    wchar_t lnk[MAX_PATH];
+    if (!get_startup_lnk_path(lnk, MAX_PATH)) return false;
+    DWORD attrs = GetFileAttributesW(lnk);
+    return (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY));
+}
+
+bool startup_set(bool enable) {
+    wchar_t lnk[MAX_PATH];
+    if (!get_startup_lnk_path(lnk, MAX_PATH)) return false;
+
+    if (!enable) {
+        if (GetFileAttributesW(lnk) != INVALID_FILE_ATTRIBUTES) {
+            return DeleteFileW(lnk) != FALSE;
+        }
+        return true;
+    }
+
+    wchar_t exe_path[MAX_PATH];
+    if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) == 0) return false;
+
+    wchar_t work_dir[MAX_PATH];
+    wcsncpy(work_dir, exe_path, MAX_PATH - 1);
+    work_dir[MAX_PATH - 1] = L'\0';
+    wchar_t *slash = wcsrchr(work_dir, L'\\');
+    if (slash) *slash = L'\0';
+
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    bool need_uninit = (hr == S_OK || hr == S_FALSE);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        return false;
+    }
+
+    bool ok = false;
+    IShellLinkW *psl = NULL;
+    hr = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&psl);
+    if (SUCCEEDED(hr) && psl) {
+        IShellLinkW_SetPath(psl, exe_path);
+        IShellLinkW_SetWorkingDirectory(psl, work_dir);
+        IShellLinkW_SetArguments(psl, L"--startup");
+        IShellLinkW_SetDescription(psl, L"SmartTaskbar++");
+
+        IPersistFile *ppf = NULL;
+        hr = IShellLinkW_QueryInterface(psl, &IID_IPersistFile, (void **)&ppf);
+        if (SUCCEEDED(hr) && ppf) {
+            hr = IPersistFile_Save(ppf, lnk, TRUE);
+            ok = SUCCEEDED(hr);
+            IPersistFile_Release(ppf);
+        }
+        IShellLinkW_Release(psl);
+    }
+
+    if (need_uninit) CoUninitialize();
+    return ok;
 }

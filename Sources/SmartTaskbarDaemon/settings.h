@@ -4,11 +4,17 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define SETTINGS_FILE_MUTEX_NAME    L"SmartTaskbar_Settings_File_Mutex"
-#define SETTINGS_RELOAD_EVENT_NAME  L"SmartTaskbar_ReloadSettings"
+#define APP_VERSION_A "2.2.0"
+#define APP_VERSION_W L"2.2.0"
+
+#define SETTINGS_FILE_MUTEX_NAME      L"SmartTaskbar_Settings_File_Mutex"
+#define SETTINGS_RELOAD_EVENT_NAME    L"SmartTaskbar_ReloadSettings"
 #define SETTINGS_UI_RELOAD_EVENT_NAME L"SmartTaskbar_UIReloadSettings"
-#define DAEMON_MUTEX_NAME           L"SmartTaskbar_Daemon_Mutex"
-#define SETTINGS_APP_MUTEX_NAME     L"SmartTaskbar_Settings_Mutex"
+#define DAEMON_MUTEX_NAME             L"SmartTaskbar_Daemon_Mutex"
+#define SETTINGS_APP_MUTEX_NAME       L"SmartTaskbar_Settings_Mutex"
+
+#define MAX_SHORTCUT_RULES 64
+#define MAX_KNOWN_MONITORS 32
 
 typedef enum {
     AUTO_MODE_NONE = 0,
@@ -28,6 +34,45 @@ typedef enum {
     SCREEN_DETECTION_ANY = 1
 } LargeScreenDetectionMode;
 
+typedef enum {
+    UPDATE_FREQ_HOUR = 0,
+    UPDATE_FREQ_DAY = 1,
+    UPDATE_FREQ_WEEK = 2,
+    UPDATE_FREQ_MONTH = 3
+} UpdateFrequency;
+
+typedef enum {
+    SHORTCUT_INCREASE = 0,
+    SHORTCUT_DECREASE = 1,
+    SHORTCUT_SET_TO = 2
+} ShortcutAction;
+
+typedef struct {
+    char id[64];
+    char accelerator[128];
+    char target_monitor_id[128];
+    ShortcutAction action;
+    int value;
+    char unit[16];
+    char modifiers[64];
+    char key[64];
+    bool enabled;
+    bool is_registered; /* Runtime only */
+    bool is_valid;      /* Runtime only */
+} BrightnessShortcutRule;
+
+typedef struct {
+    char hardware_id[128];
+    char legacy_id[128];
+    char device_name[256];
+    char system_model_name[128];
+    char nickname[64];
+    bool is_internal;
+    char first_seen[64];
+    char last_seen[64];
+    char display_name[128];
+} KnownMonitorEntry;
+
 typedef struct {
     AutoModeType auto_mode;
     bool show_taskbar_when_exit;
@@ -39,8 +84,20 @@ typedef struct {
     char active_color_effect[64];
     TrayClickAction click_action;
     LargeScreenDetectionMode detection_mode;
+    bool check_for_updates;
+    UpdateFrequency update_frequency;
+    char last_update_check[64];
     bool use_points_for_brightness;
+
+    BrightnessShortcutRule shortcuts[MAX_SHORTCUT_RULES];
+    int shortcut_count;
+
+    KnownMonitorEntry known_monitors[MAX_KNOWN_MONITORS];
+    int known_monitor_count;
 } AppSettings;
+
+void settings_lock(void);
+void settings_unlock(void);
 
 void settings_get_default(AppSettings *settings);
 bool settings_get_path(wchar_t *out_path, size_t max_len);
@@ -49,3 +106,15 @@ bool settings_save(const AppSettings *settings);
 void settings_signal_reload(void);
 void settings_signal_ui_reload(void);
 void settings_signal_daemon_reload(void);
+
+void settings_generate_guid(char *out_buf, size_t max_len);
+void settings_format_now_utc_iso(char *out_buf, size_t max_len);
+bool settings_parse_iso_to_systemtime_local(const char *iso, SYSTEMTIME *out_local);
+bool settings_parse_iso_to_filetime_utc(const char *iso, FILETIME *out_ft);
+
+void utf8_to_wide(const char *src, wchar_t *dst, size_t dst_chars);
+void wide_to_utf8(const wchar_t *src, char *dst, size_t dst_bytes);
+void settings_copy_str(char *dst, size_t max_len, const char *src);
+
+bool startup_set(bool enable);
+bool startup_is_enabled(void);

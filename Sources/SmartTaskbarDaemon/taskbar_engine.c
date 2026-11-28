@@ -244,7 +244,7 @@ static double get_primary_display_diagonal_inches(void) {
     int hMm = GetDeviceCaps(hdc, VERTSIZE);
     ReleaseDC(NULL, hdc);
 
-    double diagMm = sqrt((double)(wMm * wMm + hMm * hMm));
+    double diagMm = sqrt((double)wMm * (double)wMm + (double)hMm * (double)hMm);
     g_cachedPrimaryDiagonal = diagMm / 25.4;
     return g_cachedPrimaryDiagonal;
 }
@@ -260,7 +260,7 @@ static BOOL CALLBACK enum_monitors_diag(HMONITOR hMon, HDC hdcMon, LPRECT lprc, 
         if (hdc) {
             int wMm = GetDeviceCaps(hdc, HORZSIZE);
             int hMm = GetDeviceCaps(hdc, VERTSIZE);
-            double diagInches = sqrt((double)(wMm * wMm + hMm * hMm)) / 25.4;
+            double diagInches = sqrt((double)wMm * (double)wMm + (double)hMm * (double)hMm) / 25.4;
             if (diagInches > *pMax) *pMax = diagInches;
             DeleteDC(hdc);
         }
@@ -383,8 +383,19 @@ static TaskbarBehavior check_if_mouse_over(const TaskbarInfo *tb, const AppSetti
     return TASKBAR_BEHAVIOR_PENDING;
 }
 
+static bool is_window_invisible(HWND hwnd) {
+    if (!IsWindowVisible(hwnd)) return true;
+    if (g_pfnDwmGetWindowAttribute) {
+        BOOL cloaked = FALSE;
+        if (SUCCEEDED(g_pfnDwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool check_if_window_should_hide_taskbar(const TaskbarInfo *tb, HWND fg) {
-    if (!fg || fg == tb->handle || !IsWindowVisible(fg) || IsIconic(fg)) return false;
+    if (!fg || fg == tb->handle || is_window_invisible(fg) || IsIconic(fg)) return false;
 
     if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != tb->monitor) return false;
 
@@ -493,7 +504,7 @@ static void check_current_window(const TaskbarInfo *tb) {
         return;
     }
 
-    if (!IsWindowVisible(fg) || IsIconic(fg)) {
+    if (is_window_invisible(fg) || IsIconic(fg)) {
         return;
     }
 

@@ -1,16 +1,17 @@
 
-SmartTaskbar++  <img src="logo/logo.png" width="24">
+SmartTaskbar++
 =====
 
 * SmartTaskbar++ is an ultra-lightweight utility that automatically switches the display state of the Windows Taskbar, manages monitor brightness, and applies global screen color effects.
 
-Architecture (v2.0)
+Architecture
 ------------------
 
-* **Split Daemon Architecture**:
-  * **Background Daemon (`SmartTaskbarDaemon.exe`)**: Written in pure C Win32. Sits in your system tray at **~1.5 MB RAM** and **0% CPU** with near-instant startup (< 5 ms). Manages the taskbar auto-hide loop, screen color effects, and quick-toggle icon clicks natively without loading .NET.
-  * **On-Demand Settings UI (`SmartTaskbarSettings.exe`)**: Rich C# WinForms companion that launches only when you click *"Settings..."*. Automatically terminates and releases 100% of its memory when closed.
-  * **PerMonitorV2 High-DPI**: Razor-sharp rendering on 4K screens with zero bitmap blur.
+* **100% Pure C Win32**:
+  * **Single Native Executable (`SmartTaskbarDaemon.exe`)**: Both the background tray daemon and the Settings UI are written in pure C Win32 with zero `.NET` runtime dependency (~1.1 MB on disk, ~2–3 MB RAM, 0% idle CPU, instant startup).
+  * **Unified Native Tray Flyout**: Right-clicking the tray icon opens a custom dark/light-themed Win32 popup with live click-to-jump brightness sliders, Auto Mode & fullscreen toggles, Screen Effects submenu, Settings, and Exit.
+  * **On-Demand Settings Window**: Created only when you open *Settings...* and releases its UI resources immediately when closed.
+  * **PerMonitorV2 High-DPI**: Crisp native rendering on 4K and mixed-DPI multi-monitor setups with zero bitmap blur.
 
 Features
 -----
@@ -28,6 +29,12 @@ Features
     * **Smart Inversion**: Modern hue-shifting logic that preserves natural colors while inverting brightness.
     * Grayscale, Sepia, and more.
 
+#### DDC/CI & Internal Brightness Control
+* Control external monitor brightness over **DDC/CI** and laptop panel brightness over **WMI** directly from the tray menu or global shortcuts.
+* **Custom Hotkeys & Per-Monitor Memory**: Bind global keyboard shortcuts per monitor or across all displays, with persistent nicknames and offline monitor memory (`%` or `pts`).
+* **Click-to-Jump Sliders**: Click anywhere on a brightness slider to jump straight to that level, or drag smoothly.
+* *Planned*: Contrast, volume, and additional DDC/CI controls.
+
 Author
 ------
 
@@ -36,10 +43,11 @@ Author
 Credits
 ----
 
-This application is a combined work of two excellent utilities:
+This application is a combined work of three excellent utilities:
 
 * **SmartTaskbar**: Original taskbar management logic by [ChanpleCai](https://github.com/ChanpleCai/SmartTaskbar).
 * **NegativeScreen**: Global screen inversion and color matrix engine by [Melvyn Laïly](https://github.com/mlaily/NegativeScreen).
+* **Twinkle Tray**: Brightness control and keybinding UI were heavily inspired by [Twinkle Tray](https://github.com/xanderfrangos/twinkle-tray).
 
 License
 ----

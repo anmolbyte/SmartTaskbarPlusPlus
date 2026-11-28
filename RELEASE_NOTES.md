@@ -1,10 +1,27 @@
-# SmartTaskbar++ 2.1.0 — Native Brightness Control & Hotkeys 🎛️
+# SmartTaskbar++ 2.2.0 — 100% Pure C Win32 Rewrite ⚡
 
-SmartTaskbar++ 2.1 adds a fully native **hardware brightness control engine**, global keyboard shortcuts, and a redesigned unified Win32 right-click menu — all in pure C, zero dependencies.
+SmartTaskbar++ 2.2 rewrites the **entire application** — including the Settings UI, JSON persistence, startup integration, and GitHub updater — in **pure C Win32**. Zero `.NET` runtime required.
 
 ---
 
-## 🌟 What's New in 2.1.0
+## 🌟 What's New in 2.2.0
+
+### 1. Entire App Rewritten in Pure C Win32 (Single ~1.1 MB Executable)
+* **No `.NET` Dependency**: `SmartTaskbarDaemon.exe` now contains both the background daemon and the native Win32 Settings window in a single self-contained binary.
+* **Instant Settings Launch**: Clicking *Settings...*, double-clicking the tray icon, or re-launching the desktop shortcut opens the native Win32 Settings window immediately in-process, and releases its UI resources on close.
+* **Full Feature Parity**: General, Color Effects, Brightness (live/offline monitors, nicknames, custom hotkey recorder), and automatic `WinHttp` GitHub release checks.
+
+### 2. Click-to-Jump Brightness & Threshold Sliders
+* Clicking anywhere along a slider bar (in both the tray right-click menu and the Settings window) now **jumps directly to that position** instead of stepping in increments, with smooth click-and-drag tracking.
+
+### 3. Concurrency, JSON & Reliability Hardening
+* Replaced `strstr` JSON scanning with a full UTF-8 recursive-descent JSON parser/serializer supporting `\uXXXX` escapes, Windows paths, and nested monitor/hotkey structures.
+* Added separate hardware (`g_physLock`) and state (`g_cs`) locking with generation-checked DDC/CI handle cleanup to prevent handle races during display refresh/sleep/wake.
+* Added `DWMWA_CLOAKED` detection in the taskbar auto-hide engine to ignore cloaked UWP/virtual-desktop windows.
+
+---
+
+## 🌟 Previous Highlights (from v2.1.0)
 
 ### 1. DDC/CI Hardware Brightness Control
 * Controls **external monitor brightness over DDC/CI** (VCP code 0x10) using the Windows `Dxva2` API — no OSD required.

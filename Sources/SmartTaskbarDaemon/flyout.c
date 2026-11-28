@@ -1,3 +1,4 @@
+#define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
@@ -9,9 +10,11 @@
 #include "brightness.h"
 #include "magnification_effect.h"
 #include "taskbar_engine.h"
+#include "ui_common.h"
 #include "resource.h"
 
 void daemon_log(const char *fmt, ...);
+void settings_ui_refresh(void);
 
 #define FLYOUT_CLASS_NAME  L"SmartTaskbar_Brightness_Flyout_Class"
 #define SUBMENU_CLASS_NAME L"SmartTaskbar_Submenu_Flyout_Class"
@@ -89,58 +92,8 @@ static int g_subRowCount = 0;
 static int g_subHovered = -1;
 static bool g_subTrackingLeave = false;
 
-static bool is_system_light_theme(void) {
-    HKEY hKey;
-    DWORD value = 0;
-    DWORD size = sizeof(value);
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                      0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        if (RegQueryValueExW(hKey, L"SystemUsesLightTheme", NULL, NULL, (LPBYTE)&value, &size) == ERROR_SUCCESS) {
-            RegCloseKey(hKey);
-            return (value != 0);
-        }
-        RegCloseKey(hKey);
-    }
-    return false;
-}
-
-static UINT get_monitor_dpi(HMONITOR hMon) {
-    if (hMon) {
-        HMODULE hShcore = LoadLibraryW(L"shcore.dll");
-        if (hShcore) {
-            typedef HRESULT (WINAPI *GetDpiForMonitorFn)(HMONITOR, int, UINT*, UINT*);
-            GetDpiForMonitorFn fn = (GetDpiForMonitorFn)(void *)GetProcAddress(hShcore, "GetDpiForMonitor");
-            if (fn) {
-                UINT dpiX = 96, dpiY = 96;
-                if (SUCCEEDED(fn(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) && dpiX > 0) {
-                    FreeLibrary(hShcore);
-                    return dpiX;
-                }
-            }
-            FreeLibrary(hShcore);
-        }
-    }
-    HDC hdc = GetDC(NULL);
-    UINT dpi = (UINT)GetDeviceCaps(hdc, LOGPIXELSX);
-    ReleaseDC(NULL, hdc);
-    return dpi ? dpi : 96;
-}
-
-static int dip(int px, UINT dpi) {
-    return MulDiv(px, (int)dpi, 96);
-}
-
-static void format_brightness_text(int val, wchar_t *buf, size_t max_chars) {
-    if (g_settings && g_settings->use_points_for_brightness) {
-        swprintf(buf, max_chars, L"%d pts", val);
-    } else {
-        swprintf(buf, max_chars, L"%d%%", val);
-    }
-}
-
 static void update_theme_colors(void) {
-    g_isDarkTheme = !is_system_light_theme();
+    g_isDarkTheme = !ui_is_system_light_theme();
     if (g_isDarkTheme) {
         g_bgColor = RGB(32, 32, 32);
         g_hoverColor = RGB(52, 52, 52);
@@ -161,13 +114,6 @@ static void update_theme_colors(void) {
     if (g_hHoverBrush) DeleteObject(g_hHoverBrush);
     g_hBgBrush = CreateSolidBrush(g_bgColor);
     g_hHoverBrush = CreateSolidBrush(g_hoverColor);
-}
-
-static void apply_dwm_popup_style(HWND hwnd) {
-    DWORD dval = 2; // DWMWCP_ROUND
-    DwmSetWindowAttribute(hwnd, 33, &dval, sizeof(dval));
-    BOOL dm = g_isDarkTheme ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd, 20, &dm, sizeof(dm));
 }
 
 static void create_fonts(UINT dpi) {
@@ -207,8 +153,8 @@ static void add_menu_row(MenuRow *rows, int *count, UINT id, const wchar_t *text
         wcsncpy(r->text, text, (sizeof(r->text) / sizeof(wchar_t)) - 1);
     }
 
-    int rowH = is_sep ? dip(9, dpi) : dip(32, dpi);
-    int insetX = dip(5, dpi);
+    int rowH = is_sep ? ui_dip(9, dpi) : ui_dip(32, dpi);
+    int insetX = ui_dip(5, dpi);
     r->rect.left = insetX;
     r->rect.top = *curY;
     r->rect.right = width - insetX;
@@ -227,19 +173,31 @@ static int hit_test_rows(const MenuRow *rows, int count, POINT pt) {
     return -1;
 }
 
-static void draw_popup_surface(HWND hwnd, HDC hdc, const MenuRow *rows, int rowCount, int hoveredIdx, UINT dpi) {
+static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int rowCount, int hoveredIdx, UINT dpi) {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    FillRect(hdc, &rc, g_hBgBrush);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
 
+    HDC hdc = CreateCompatibleDC(targetDC);
+    HBITMAP hbm = CreateCompatibleBitmap(targetDC, w, h);
+    if (!hdc || !hbm) {
+        if (hdc) DeleteDC(hdc);
+        if (hbm) DeleteObject(hbm);
+        hdc = targetDC;
+    }
+    HBITMAP oldBm = (hdc != targetDC) ? (HBITMAP)SelectObject(hdc, hbm) : NULL;
+
+    FillRect(hdc, &rc, g_hBgBrush);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, g_textColor);
 
-    int padText = dip(32, dpi);
-    int checkCenterX = dip(18, dpi);
-    int chevCenterX = (rc.right - rc.left) - dip(16, dpi);
-    int radius = dip(5, dpi);
-    int penW = dip(15, dpi) / 10;
+    int padText = ui_dip(32, dpi);
+    int checkCenterX = ui_dip(18, dpi);
+    int chevCenterX = w - ui_dip(16, dpi);
+    int radius = ui_dip(5, dpi);
+    int penW = ui_dip(15, dpi) / 10;
     if (penW < 1) penW = 1;
 
     HPEN hSepPen = CreatePen(PS_SOLID, 1, g_sepColor);
@@ -251,8 +209,8 @@ static void draw_popup_surface(HWND hwnd, HDC hdc, const MenuRow *rows, int rowC
         if (r->is_separator) {
             int midY = (r->rect.top + r->rect.bottom) / 2;
             HPEN oldP = (HPEN)SelectObject(hdc, hSepPen);
-            MoveToEx(hdc, dip(10, dpi), midY, NULL);
-            LineTo(hdc, rc.right - dip(10, dpi), midY);
+            MoveToEx(hdc, ui_dip(10, dpi), midY, NULL);
+            LineTo(hdc, rc.right - ui_dip(10, dpi), midY);
             SelectObject(hdc, oldP);
             continue;
         }
@@ -269,25 +227,25 @@ static void draw_popup_surface(HWND hwnd, HDC hdc, const MenuRow *rows, int rowC
 
         if (r->is_checked) {
             HPEN oldP = (HPEN)SelectObject(hdc, hGlyphPen);
-            MoveToEx(hdc, checkCenterX - dip(4, dpi), midY, NULL);
-            LineTo(hdc, checkCenterX - dip(1, dpi), midY + dip(3, dpi));
-            LineTo(hdc, checkCenterX + dip(5, dpi), midY - dip(3, dpi));
+            MoveToEx(hdc, checkCenterX - ui_dip(4, dpi), midY, NULL);
+            LineTo(hdc, checkCenterX - ui_dip(1, dpi), midY + ui_dip(3, dpi));
+            LineTo(hdc, checkCenterX + ui_dip(5, dpi), midY - ui_dip(3, dpi));
             SelectObject(hdc, oldP);
         }
 
         HFONT hFont = (r->is_bold && g_hFontBold) ? g_hFontBold : g_hFontNormal;
         HFONT oldF = (HFONT)SelectObject(hdc, hFont);
         RECT tr = r->rect;
-        tr.left += padText - dip(4, dpi);
-        tr.right -= r->has_submenu ? dip(24, dpi) : dip(10, dpi);
+        tr.left += padText - ui_dip(4, dpi);
+        tr.right -= r->has_submenu ? ui_dip(24, dpi) : ui_dip(10, dpi);
         DrawTextW(hdc, r->text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, oldF);
 
         if (r->has_submenu) {
             HPEN oldP = (HPEN)SelectObject(hdc, hGlyphPen);
-            MoveToEx(hdc, chevCenterX - dip(2, dpi), midY - dip(4, dpi), NULL);
-            LineTo(hdc, chevCenterX + dip(2, dpi), midY);
-            LineTo(hdc, chevCenterX - dip(2, dpi), midY + dip(4, dpi));
+            MoveToEx(hdc, chevCenterX - ui_dip(2, dpi), midY - ui_dip(4, dpi), NULL);
+            LineTo(hdc, chevCenterX + ui_dip(2, dpi), midY);
+            LineTo(hdc, chevCenterX - ui_dip(2, dpi), midY + ui_dip(4, dpi));
             SelectObject(hdc, oldP);
         }
     }
@@ -303,6 +261,13 @@ static void draw_popup_surface(HWND hwnd, HDC hdc, const MenuRow *rows, int rowC
     DeleteObject(hHoverPen);
     DeleteObject(hGlyphPen);
     DeleteObject(hSepPen);
+
+    if (hdc != targetDC) {
+        BitBlt(targetDC, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+        SelectObject(hdc, oldBm);
+        DeleteObject(hbm);
+        DeleteDC(hdc);
+    }
 }
 
 static bool is_popup_window_or_child(HWND target) {
@@ -322,7 +287,7 @@ static void submenu_hide(void) {
 
 static void build_submenu_rows(int width, UINT dpi) {
     g_subRowCount = 0;
-    int curY = dip(6, dpi);
+    int curY = ui_dip(6, dpi);
     bool enabled = g_settings ? g_settings->is_negative_enabled : false;
     const char *activeEff = g_settings ? g_settings->active_color_effect : "";
 
@@ -341,9 +306,9 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
     if (!g_hFlyout || anchorRowIdx < 0 || anchorRowIdx >= g_mainRowCount) return;
 
     UINT dpi = g_currentDpi;
-    int subWidth = dip(216, dpi);
+    int subWidth = ui_dip(216, dpi);
     build_submenu_rows(subWidth, dpi);
-    int subHeight = g_subRows[g_subRowCount - 1].rect.bottom + dip(6, dpi);
+    int subHeight = g_subRows[g_subRowCount - 1].rect.bottom + ui_dip(6, dpi);
 
     if (!g_hSubmenu) {
         g_hSubmenu = CreateWindowExW(
@@ -356,7 +321,7 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
         );
         if (!g_hSubmenu) return;
     }
-    apply_dwm_popup_style(g_hSubmenu);
+    ui_apply_dwm_popup_style(g_hSubmenu, g_isDarkTheme);
 
     RECT rcMain;
     GetWindowRect(g_hFlyout, &rcMain);
@@ -369,21 +334,21 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(hMon, &mi);
 
-    int overlap = dip(4, dpi);
+    int overlap = ui_dip(4, dpi);
     int x = rcMain.right - overlap;
-    if (x + subWidth > mi.rcWork.right - dip(6, dpi)) {
+    if (x + subWidth > mi.rcWork.right - ui_dip(6, dpi)) {
         x = rcMain.left - subWidth + overlap;
     }
-    if (x < mi.rcWork.left + dip(6, dpi)) {
-        x = mi.rcWork.left + dip(6, dpi);
+    if (x < mi.rcWork.left + ui_dip(6, dpi)) {
+        x = mi.rcWork.left + ui_dip(6, dpi);
     }
 
-    int y = rowTopLeft.y - dip(6, dpi);
-    if (y + subHeight > mi.rcWork.bottom - dip(6, dpi)) {
-        y = mi.rcWork.bottom - subHeight - dip(6, dpi);
+    int y = rowTopLeft.y - ui_dip(6, dpi);
+    if (y + subHeight > mi.rcWork.bottom - ui_dip(6, dpi)) {
+        y = mi.rcWork.bottom - subHeight - ui_dip(6, dpi);
     }
-    if (y < mi.rcWork.top + dip(6, dpi)) {
-        y = mi.rcWork.top + dip(6, dpi);
+    if (y < mi.rcWork.top + ui_dip(6, dpi)) {
+        y = mi.rcWork.top + ui_dip(6, dpi);
     }
 
     g_subHovered = -1;
@@ -413,30 +378,47 @@ static void execute_menu_command(UINT cmd) {
     switch (cmd) {
         case IDM_AUTO_MODE:
             if (g_settings) {
+                settings_lock();
                 g_settings->auto_mode = (g_settings->auto_mode == AUTO_MODE_AUTO ? AUTO_MODE_NONE : AUTO_MODE_AUTO);
-                if (g_settings->auto_mode == AUTO_MODE_NONE) {
+                AutoModeType mode = g_settings->auto_mode;
+                AppSettings snap = *g_settings;
+                settings_unlock();
+
+                if (mode == AUTO_MODE_NONE) {
                     taskbar_engine_restore(true);
                 }
-                settings_save(g_settings);
+                settings_save(&snap);
+                settings_ui_refresh();
             }
             break;
 
         case IDM_HIDE_WHEN_FULLSCREEN:
             if (g_settings) {
+                settings_lock();
                 g_settings->hide_taskbar_when_fullscreen = !g_settings->hide_taskbar_when_fullscreen;
-                settings_save(g_settings);
+                AppSettings snap = *g_settings;
+                settings_unlock();
+                settings_save(&snap);
+                settings_ui_refresh();
             }
             break;
 
         case IDM_EFFECT_TOGGLE:
             if (g_settings) {
+                settings_lock();
                 g_settings->is_negative_enabled = !g_settings->is_negative_enabled;
-                if (g_settings->is_negative_enabled) {
-                    mag_apply_effect(g_settings->active_color_effect);
-                } else {
-                    mag_restore_default();
-                }
-                settings_save(g_settings);
+                bool enabled = g_settings->is_negative_enabled;
+                char eff[64];
+                strncpy(eff, g_settings->active_color_effect, sizeof(eff) - 1);
+                eff[sizeof(eff) - 1] = '\0';
+                AppSettings snap = *g_settings;
+                settings_unlock();
+
+                if (enabled) mag_apply_effect(eff);
+                else mag_restore_default();
+
+                settings_save(&snap);
+                settings_ui_refresh();
             }
             break;
 
@@ -453,12 +435,17 @@ static void execute_menu_command(UINT cmd) {
             int numEffects = (int)(sizeof(g_effectDefs) / sizeof(g_effectDefs[0]));
             for (int i = 0; i < numEffects; i++) {
                 if (g_effectDefs[i].id == cmd && g_settings) {
+                    settings_lock();
                     strncpy(g_settings->active_color_effect, g_effectDefs[i].effect_name,
                             sizeof(g_settings->active_color_effect) - 1);
                     g_settings->active_color_effect[sizeof(g_settings->active_color_effect) - 1] = '\0';
                     g_settings->is_negative_enabled = true;
-                    mag_apply_effect(g_settings->active_color_effect);
-                    settings_save(g_settings);
+                    AppSettings snap = *g_settings;
+                    settings_unlock();
+
+                    mag_apply_effect(snap.active_color_effect);
+                    settings_save(&snap);
+                    settings_ui_refresh();
                     break;
                 }
             }
@@ -538,14 +525,12 @@ static LRESULT CALLBACK SubmenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
 static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
         case WM_ACTIVATE:
-            daemon_log("flyout WM_ACTIVATE: wParam=0x%Ix", (size_t)wParam);
             if (LOWORD(wParam) == WA_INACTIVE) {
                 HWND hOther = (HWND)lParam;
                 if (is_popup_window_or_child(hOther) || is_popup_window_or_child(GetForegroundWindow())) {
                     return 0;
                 }
                 if (GetTickCount64() - g_lastShowTick < 200) {
-                    daemon_log("flyout ignoring immediate WA_INACTIVE within 200ms of show");
                     return 0;
                 }
                 flyout_hide();
@@ -582,11 +567,12 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             if (hTrack) {
                 int mon_idx = (int)GetWindowLongPtrW(hTrack, GWLP_USERDATA);
                 int pos = (int)SendMessageW(hTrack, TBM_GETPOS, 0, 0);
+                bool pts = g_settings ? g_settings->use_points_for_brightness : false;
 
                 for (int i = 0; i < g_controlCount; i++) {
                     if (g_controls[i].monitor_index == mon_idx && g_controls[i].hLabelVal) {
                         wchar_t buf[32];
-                        format_brightness_text(pos, buf, sizeof(buf) / sizeof(wchar_t));
+                        ui_format_brightness_text(pos, pts, buf, sizeof(buf) / sizeof(wchar_t));
                         SetWindowTextW(g_controls[i].hLabelVal, buf);
                         break;
                     }
@@ -653,7 +639,7 @@ void flyout_init(HINSTANCE hInstance, HWND hDaemonWnd, AppSettings *settings) {
     INITCOMMONCONTROLSEX icc;
     memset(&icc, 0, sizeof(icc));
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS;
     InitCommonControlsEx(&icc);
 
     update_theme_colors();
@@ -722,6 +708,7 @@ void flyout_hide(void) {
 
 void flyout_update_values(void) {
     if (!flyout_is_visible()) return;
+    bool pts = g_settings ? g_settings->use_points_for_brightness : false;
 
     for (int i = 0; i < g_controlCount; i++) {
         MonitorInfo info;
@@ -731,7 +718,7 @@ void flyout_update_values(void) {
             }
             if (g_controls[i].hLabelVal) {
                 wchar_t buf[32];
-                format_brightness_text(info.current_brightness, buf, sizeof(buf) / sizeof(wchar_t));
+                ui_format_brightness_text(info.current_brightness, pts, buf, sizeof(buf) / sizeof(wchar_t));
                 SetWindowTextW(g_controls[i].hLabelVal, buf);
             }
         }
@@ -750,7 +737,6 @@ void flyout_show(HWND hTrayWnd) {
     submenu_hide();
     update_theme_colors();
 
-    // Locate anchor monitor BEFORE sizing so DPI matches target screen
     bool gotIconRect = false;
     RECT rcIcon;
     memset(&rcIcon, 0, sizeof(rcIcon));
@@ -782,7 +768,7 @@ void flyout_show(HWND hTrayWnd) {
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(hMon, &mi);
 
-    UINT dpi = get_monitor_dpi(hMon);
+    UINT dpi = ui_get_monitor_dpi(hMon);
     g_currentDpi = dpi;
     create_fonts(dpi);
 
@@ -792,15 +778,14 @@ void flyout_show(HWND hTrayWnd) {
         count = brightness_get_count();
     }
 
-    int width = dip(268, dpi);
-    int sliderBlockH = dip(52, dpi);
-    int curY = dip(8, dpi);
+    int width = ui_dip(268, dpi);
+    int sliderBlockH = ui_dip(52, dpi);
+    int curY = ui_dip(8, dpi);
 
     clear_controls();
     g_mainRowCount = 0;
     g_mainHovered = -1;
 
-    // Reserve Y space for brightness slider blocks at top
     int slidersStartY = curY;
     if (count > 0) {
         curY += count * sliderBlockH;
@@ -809,6 +794,7 @@ void flyout_show(HWND hTrayWnd) {
 
     bool autoChecked = g_settings ? (g_settings->auto_mode == AUTO_MODE_AUTO) : false;
     bool fsChecked = g_settings ? g_settings->hide_taskbar_when_fullscreen : false;
+    bool pts = g_settings ? g_settings->use_points_for_brightness : false;
 
     add_menu_row(g_mainRows, &g_mainRowCount, IDM_AUTO_MODE, L"Auto Mode",
                  false, autoChecked, false, false, width, &curY, dpi);
@@ -823,7 +809,7 @@ void flyout_show(HWND hTrayWnd) {
     add_menu_row(g_mainRows, &g_mainRowCount, IDM_EXIT, L"Exit",
                  false, false, false, false, width, &curY, dpi);
 
-    int total_height = curY + dip(6, dpi);
+    int total_height = curY + ui_dip(6, dpi);
 
     if (!g_hFlyout) {
         g_hFlyout = CreateWindowExW(
@@ -837,10 +823,10 @@ void flyout_show(HWND hTrayWnd) {
         daemon_log("flyout_show: CreateWindowExW g_hFlyout=%p err=%lu", (void*)g_hFlyout, g_hFlyout ? 0 : GetLastError());
         if (!g_hFlyout) return;
     }
-    apply_dwm_popup_style(g_hFlyout);
+    ui_apply_dwm_popup_style(g_hFlyout, g_isDarkTheme);
 
-    int gap = dip(8, dpi);
-    int margin = dip(8, dpi);
+    int gap = ui_dip(8, dpi);
+    int margin = ui_dip(8, dpi);
     int posX, posY;
     if (gotIconRect) {
         posX = anchorPt.x - width / 2;
@@ -863,30 +849,29 @@ void flyout_show(HWND hTrayWnd) {
 
     SetWindowPos(g_hFlyout, HWND_TOPMOST, posX, posY, width, total_height, SWP_NOACTIVATE);
 
-    // Populate monitor slider controls in reserved header space
-    int padX = dip(14, dpi);
+    int padX = ui_dip(14, dpi);
     int sliderY = slidersStartY;
     for (int i = 0; i < count && g_controlCount < MAX_APP_MONITORS; i++) {
         MonitorInfo info;
         if (!brightness_get_info(i, &info)) continue;
 
-        int valW = dip(56, dpi);
+        int valW = ui_dip(56, dpi);
         int labelW = width - padX * 2 - valW;
 
         HWND hName = CreateWindowExW(
             0, L"STATIC", info.display_name,
             WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS,
-            padX, sliderY, labelW, dip(18, dpi),
+            padX, sliderY, labelW, ui_dip(18, dpi),
             g_hFlyout, NULL, g_hInstance, NULL
         );
         SendMessageW(hName, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
         wchar_t valBuf[32];
-        format_brightness_text(info.current_brightness, valBuf, sizeof(valBuf) / sizeof(wchar_t));
+        ui_format_brightness_text(info.current_brightness, pts, valBuf, sizeof(valBuf) / sizeof(wchar_t));
         HWND hVal = CreateWindowExW(
             0, L"STATIC", valBuf,
             WS_CHILD | WS_VISIBLE | SS_RIGHT,
-            padX + labelW, sliderY, valW, dip(18, dpi),
+            padX + labelW, sliderY, valW, ui_dip(18, dpi),
             g_hFlyout, NULL, g_hInstance, NULL
         );
         SendMessageW(hVal, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
@@ -894,7 +879,7 @@ void flyout_show(HWND hTrayWnd) {
         HWND hTrack = CreateWindowExW(
             0, TRACKBAR_CLASSW, L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-            padX - dip(4, dpi), sliderY + dip(20, dpi), width - padX * 2 + dip(8, dpi), dip(26, dpi),
+            padX - ui_dip(4, dpi), sliderY + ui_dip(20, dpi), width - padX * 2 + ui_dip(8, dpi), ui_dip(26, dpi),
             g_hFlyout, NULL, g_hInstance, NULL
         );
 
@@ -902,6 +887,7 @@ void flyout_show(HWND hTrayWnd) {
         SendMessageW(hTrack, TBM_SETPOS, TRUE, info.current_brightness);
         SendMessageW(hTrack, TBM_SETPAGESIZE, 0, 5);
         SetWindowLongPtrW(hTrack, GWLP_USERDATA, (LONG_PTR)i);
+        ui_attach_jump_slider(hTrack);
 
         g_controls[g_controlCount].hLabelName = hName;
         g_controls[g_controlCount].hLabelVal = hVal;

@@ -18,18 +18,18 @@ jobs:
     - name: Setup MSVC
       uses: ilammy/msvc-dev-cmd@v1
 
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v3
-      with:
-        dotnet-version: 6.0.x
-
-    - name: Update Project Version
+    - name: Update Application Version
       run: |
         $version = "${{ github.ref_name }}".TrimStart('v')
-        (Get-Content Sources/SmartTaskbar/SmartTaskbar++.csproj) -replace '<Version>.*</Version>', "<Version>$version</Version>" | Set-Content Sources/SmartTaskbar/SmartTaskbar++.csproj
+        $parts = $version.Split('.')
+        while ($parts.Count -lt 4) { $parts += '0' }
+        $commaVer = ($parts[0..3]) -join ','
+        $dotVer = ($parts[0..3]) -join '.'
+        (Get-Content Sources/SmartTaskbarDaemon/settings.h) -replace '#define APP_VERSION_A ".*"', "#define APP_VERSION_A `"$version`"" -replace '#define APP_VERSION_W L".*"', "#define APP_VERSION_W L`"$version`"" | Set-Content Sources/SmartTaskbarDaemon/settings.h
+        (Get-Content Sources/SmartTaskbarDaemon/daemon.rc) -replace 'FILEVERSION\s+[0-9,]+', "FILEVERSION     $commaVer" -replace 'PRODUCTVERSION\s+[0-9,]+', "PRODUCTVERSION  $commaVer" -replace 'VALUE "FileVersion", ".*"', "VALUE `"FileVersion`", `"$dotVer`"" -replace 'VALUE "ProductVersion", ".*"', "VALUE `"ProductVersion`", `"$dotVer`"" | Set-Content Sources/SmartTaskbarDaemon/daemon.rc
       shell: pwsh
 
-    - name: Build Split Architecture (Daemon & Settings)
+    - name: Build Pure Win32 SmartTaskbar++
       run: |
         .\build_all.bat publish_lite
       shell: cmd
@@ -44,7 +44,6 @@ jobs:
         body_path: RELEASE_NOTES.md
         files: |
           publish_lite/SmartTaskbarDaemon.exe
-          publish_lite/SmartTaskbarSettings.exe
           SmartTaskbar_*_Setup.exe
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

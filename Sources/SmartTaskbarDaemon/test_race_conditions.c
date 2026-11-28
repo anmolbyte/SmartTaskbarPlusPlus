@@ -1,3 +1,4 @@
+#define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -13,7 +14,6 @@ static volatile LONG g_totalErrors = 0;
 DWORD WINAPI WorkerThread(LPVOID lpParam) {
     int id = (int)(intptr_t)lpParam;
     for (int i = 0; i < OPS_PER_THREAD; i++) {
-        // Alternating read and write
         if (i % 2 == 0) {
             AppSettings s;
             if (settings_load(&s)) {
@@ -40,15 +40,26 @@ DWORD WINAPI WorkerThread(LPVOID lpParam) {
 
 int main(void) {
     printf("=====================================================\n");
-    printf("SmartTaskbarDaemon Race Condition & Concurrency Test\n");
+    printf("SmartTaskbar++ Race Condition & Concurrency Test\n");
     printf("=====================================================\n");
     printf("Launching %d concurrent threads executing %d operations each...\n", NUM_THREADS, OPS_PER_THREAD);
+
+    wchar_t path[MAX_PATH], bak[MAX_PATH];
+    settings_get_path(path, MAX_PATH);
+    swprintf(bak, MAX_PATH, L"%ls.racetest.bak", path);
+    BOOL had_orig = CopyFileW(path, bak, FALSE);
+
+    /* Ensure initial file exists so initial concurrent reads never hit missing file */
+    AppSettings init_s;
+    settings_get_default(&init_s);
+    settings_save(&init_s);
 
     HANDLE hThreads[NUM_THREADS];
     for (int i = 0; i < NUM_THREADS; i++) {
         hThreads[i] = CreateThread(NULL, 0, WorkerThread, (LPVOID)(intptr_t)i, 0, NULL);
         if (!hThreads[i]) {
             printf("[FAIL] Failed to create thread %d\n", i);
+            if (had_orig) MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);
             return 1;
         }
     }
@@ -57,6 +68,10 @@ int main(void) {
 
     for (int i = 0; i < NUM_THREADS; i++) {
         CloseHandle(hThreads[i]);
+    }
+
+    if (had_orig) {
+        MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);
     }
 
     printf("\nTest Results:\n");

@@ -1,0 +1,14 @@
+#pragma once
+
+#include <windows.h>
+#include <stdbool.h>
+#include "settings.h"
+
+void settings_ui_init(HINSTANCE hInstance, HWND hDaemonWnd, AppSettings *settings);
+void settings_ui_cleanup(void);
+void settings_ui_show(HWND hDaemonWnd);
+HWND settings_ui_get_hwnd(void);
+void settings_ui_refresh(void);
+void settings_ui_on_brightness_changed(const char *hardware_id, int brightness);
+void settings_ui_on_update_done(void);
+bool settings_ui_is_dialog_message(MSG *msg);

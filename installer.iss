@@ -40,11 +40,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "publish_lite\SmartTaskbarDaemon.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "publish_lite\SmartTaskbarSettings.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\SmartTaskbar++"; Filename: "{app}\SmartTaskbarDaemon.exe"
-Name: "{group}\SmartTaskbar++ Settings"; Filename: "{app}\SmartTaskbarSettings.exe"
+Name: "{group}\SmartTaskbar++ Settings"; Filename: "{app}\SmartTaskbarDaemon.exe"; Parameters: "--settings"
 Name: "{commondesktop}\SmartTaskbar++"; Filename: "{app}\SmartTaskbarDaemon.exe"; Tasks: desktopicon
 
 [Run]

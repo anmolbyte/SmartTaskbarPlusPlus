@@ -1,3 +1,4 @@
+#define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -8,34 +9,95 @@
 #include <stdbool.h>
 #include "hotkeys.h"
 #include "brightness.h"
-#include "flyout.h"
-#include "settings.h"
 
 void daemon_log(const char *fmt, ...);
 
-#define MAX_HOTKEY_RULES 32
-
-typedef struct {
-    int id;
-    char target_id[128];
-    int action; // 0: Increase, 1: Decrease, 2: SetTo
-    int value;
-    bool is_registered;
-} HotkeyRule;
-
 static HWND g_hwnd = NULL;
-static HotkeyRule g_rules[MAX_HOTKEY_RULES];
-static int g_ruleCount = 0;
+static AppSettings *g_settings = NULL;
+static bool g_suspended = false;
 
-static void unregister_all_hotkeys(void) {
-    if (!g_hwnd) return;
-    for (int i = 0; i < g_ruleCount; i++) {
-        if (g_rules[i].is_registered) {
-            UnregisterHotKey(g_hwnd, g_rules[i].id);
-            g_rules[i].is_registered = false;
-        }
+static struct {
+    int id;
+    int rule_index;
+} g_regMap[MAX_SHORTCUT_RULES];
+static int g_regCount = 0;
+
+bool hotkeys_is_modifier_vk(UINT vk) {
+    return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+           vk == VK_MENU    || vk == VK_LMENU    || vk == VK_RMENU    ||
+           vk == VK_SHIFT   || vk == VK_LSHIFT   || vk == VK_RSHIFT   ||
+           vk == VK_LWIN    || vk == VK_RWIN;
+}
+
+bool hotkeys_vk_to_name(UINT vk, char *out_name, size_t max_len) {
+    if (!out_name || max_len == 0) return false;
+    out_name[0] = '\0';
+
+    const char *fixed = NULL;
+    switch (vk) {
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL: fixed = "Ctrl"; break;
+        case VK_MENU:    case VK_LMENU:    case VK_RMENU:    fixed = "Alt"; break;
+        case VK_SHIFT:   case VK_LSHIFT:   case VK_RSHIFT:   fixed = "Shift"; break;
+        case VK_LWIN:    case VK_RWIN:                       fixed = "Super"; break;
+        case VK_LEFT:    fixed = "Left"; break;
+        case VK_UP:      fixed = "Up"; break;
+        case VK_RIGHT:   fixed = "Right"; break;
+        case VK_DOWN:    fixed = "Down"; break;
+        case VK_PRIOR:   fixed = "PageUp"; break;
+        case VK_NEXT:    fixed = "PageDown"; break;
+        case VK_END:     fixed = "End"; break;
+        case VK_HOME:    fixed = "Home"; break;
+        case VK_INSERT:  fixed = "Insert"; break;
+        case VK_DELETE:  fixed = "Delete"; break;
+        case VK_SPACE:   fixed = "Space"; break;
+        case VK_BACK:    fixed = "Backspace"; break;
+        case VK_TAB:     fixed = "Tab"; break;
+        case VK_RETURN:  fixed = "Enter"; break;
+        case VK_ESCAPE:  fixed = "Escape"; break;
+        case VK_NUMPAD0: fixed = "num0"; break;
+        case VK_NUMPAD1: fixed = "num1"; break;
+        case VK_NUMPAD2: fixed = "num2"; break;
+        case VK_NUMPAD3: fixed = "num3"; break;
+        case VK_NUMPAD4: fixed = "num4"; break;
+        case VK_NUMPAD5: fixed = "num5"; break;
+        case VK_NUMPAD6: fixed = "num6"; break;
+        case VK_NUMPAD7: fixed = "num7"; break;
+        case VK_NUMPAD8: fixed = "num8"; break;
+        case VK_NUMPAD9: fixed = "num9"; break;
+        case VK_MULTIPLY: fixed = "nummult"; break;
+        case VK_ADD:      fixed = "numadd"; break;
+        case VK_SUBTRACT: fixed = "numsub"; break;
+        case VK_DECIMAL:  fixed = "numdec"; break;
+        case VK_DIVIDE:   fixed = "numdiv"; break;
+        case VK_OEM_1:      fixed = ";"; break;
+        case VK_OEM_PLUS:   fixed = "Plus"; break;
+        case VK_OEM_COMMA:  fixed = ","; break;
+        case VK_OEM_MINUS:  fixed = "Minus"; break;
+        case VK_OEM_PERIOD: fixed = "."; break;
+        case VK_OEM_2:      fixed = "/"; break;
+        case VK_OEM_3:      fixed = "`"; break;
+        case VK_OEM_4:      fixed = "["; break;
+        case VK_OEM_5:      fixed = "\\"; break;
+        case VK_OEM_6:      fixed = "]"; break;
+        case VK_OEM_7:      fixed = "'"; break;
+        default: break;
     }
-    g_ruleCount = 0;
+
+    if (fixed) {
+        strncpy(out_name, fixed, max_len - 1);
+        out_name[max_len - 1] = '\0';
+        return true;
+    }
+
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        snprintf(out_name, max_len, "F%u", vk - VK_F1 + 1);
+        return true;
+    }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        snprintf(out_name, max_len, "%c", (char)vk);
+        return true;
+    }
+    return false;
 }
 
 static uint32_t parse_virtual_key(const char *key) {
@@ -58,16 +120,39 @@ static uint32_t parse_virtual_key(const char *key) {
     if (_stricmp(key, "DELETE") == 0) return VK_DELETE;
     if (_stricmp(key, "PLUS") == 0 || strcmp(key, "+") == 0 || strcmp(key, "=") == 0) return VK_OEM_PLUS;
     if (_stricmp(key, "MINUS") == 0 || strcmp(key, "-") == 0) return VK_OEM_MINUS;
+    if (strcmp(key, ";") == 0) return VK_OEM_1;
+    if (strcmp(key, ",") == 0) return VK_OEM_COMMA;
+    if (strcmp(key, ".") == 0) return VK_OEM_PERIOD;
+    if (strcmp(key, "/") == 0) return VK_OEM_2;
+    if (strcmp(key, "`") == 0 || strcmp(key, "~") == 0) return VK_OEM_3;
+    if (strcmp(key, "[") == 0) return VK_OEM_4;
+    if (strcmp(key, "\\") == 0) return VK_OEM_5;
+    if (strcmp(key, "]") == 0) return VK_OEM_6;
+    if (strcmp(key, "'") == 0) return VK_OEM_7;
 
-    // Function keys F1 - F24
+    if (_stricmp(key, "NUM0") == 0) return VK_NUMPAD0;
+    if (_stricmp(key, "NUM1") == 0) return VK_NUMPAD1;
+    if (_stricmp(key, "NUM2") == 0) return VK_NUMPAD2;
+    if (_stricmp(key, "NUM3") == 0) return VK_NUMPAD3;
+    if (_stricmp(key, "NUM4") == 0) return VK_NUMPAD4;
+    if (_stricmp(key, "NUM5") == 0) return VK_NUMPAD5;
+    if (_stricmp(key, "NUM6") == 0) return VK_NUMPAD6;
+    if (_stricmp(key, "NUM7") == 0) return VK_NUMPAD7;
+    if (_stricmp(key, "NUM8") == 0) return VK_NUMPAD8;
+    if (_stricmp(key, "NUM9") == 0) return VK_NUMPAD9;
+    if (_stricmp(key, "NUMMULT") == 0) return VK_MULTIPLY;
+    if (_stricmp(key, "NUMADD") == 0) return VK_ADD;
+    if (_stricmp(key, "NUMSUB") == 0) return VK_SUBTRACT;
+    if (_stricmp(key, "NUMDEC") == 0) return VK_DECIMAL;
+    if (_stricmp(key, "NUMDIV") == 0) return VK_DIVIDE;
+
     if ((key[0] == 'f' || key[0] == 'F') && isdigit((unsigned char)key[1])) {
         int fnum = atoi(key + 1);
         if (fnum >= 1 && fnum <= 24) {
-            return VK_F1 + (fnum - 1);
+            return VK_F1 + (uint32_t)(fnum - 1);
         }
     }
 
-    // Single character (A-Z, 0-9)
     if (strlen(key) == 1) {
         char c = (char)toupper((unsigned char)key[0]);
         if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
@@ -78,10 +163,9 @@ static uint32_t parse_virtual_key(const char *key) {
     return 0;
 }
 
-static bool parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out_vk) {
+bool hotkeys_parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out_vk) {
     if (!accel || !*accel || !out_modifiers || !out_vk) return false;
 
-    // Decode \u002B or \u002b into '+'
     char decoded[128];
     size_t d = 0;
     for (size_t s = 0; accel[s] && d + 1 < sizeof(decoded); s++) {
@@ -99,7 +183,6 @@ static bool parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out_
     UINT mods = MOD_NOREPEAT;
     UINT vk = 0;
 
-    // Split on '+' or ' '
     char buf[128];
     strncpy(buf, decoded, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
@@ -107,7 +190,6 @@ static bool parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out_
     char *next_token = NULL;
     char *token = strtok_s(buf, "+ ", &next_token);
     while (token) {
-        // Trim leading and trailing spaces
         while (*token == ' ') token++;
         size_t tlen = strlen(token);
         while (tlen > 0 && token[tlen - 1] == ' ') token[--tlen] = '\0';
@@ -128,201 +210,112 @@ static bool parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out_
     }
 
     if (vk == 0) return false;
-
     *out_modifiers = mods;
     *out_vk = vk;
     return true;
 }
 
-void hotkeys_init(HWND hwnd) {
+static void unregister_all_hotkeys(void) {
+    if (!g_hwnd) return;
+    for (int i = 0; i < g_regCount; i++) {
+        UnregisterHotKey(g_hwnd, g_regMap[i].id);
+    }
+    g_regCount = 0;
+}
+
+void hotkeys_init(HWND hwnd, AppSettings *settings) {
     g_hwnd = hwnd;
+    g_settings = settings;
+    g_suspended = false;
     hotkeys_reload();
 }
 
 void hotkeys_cleanup(void) {
     unregister_all_hotkeys();
     g_hwnd = NULL;
+    g_settings = NULL;
+}
+
+void hotkeys_suspend(bool pause) {
+    if (g_suspended == pause) return;
+    g_suspended = pause;
+    if (pause) {
+        unregister_all_hotkeys();
+    } else {
+        hotkeys_reload();
+    }
 }
 
 void hotkeys_reload(void) {
     unregister_all_hotkeys();
+    if (!g_hwnd || !g_settings || g_suspended) return;
 
-    wchar_t json_path[MAX_PATH];
-    if (!settings_get_path(json_path, MAX_PATH)) return;
+    settings_lock();
+    for (int i = 0; i < g_settings->shortcut_count && i < MAX_SHORTCUT_RULES; i++) {
+        BrightnessShortcutRule *r = &g_settings->shortcuts[i];
+        r->is_registered = false;
+        r->is_valid = false;
+        if (!r->enabled) continue;
 
-    HANDLE hFile = CreateFileW(json_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
-
-    DWORD size = GetFileSize(hFile, NULL);
-    if (size == 0 || size > 1024 * 1024) {
-        CloseHandle(hFile);
-        return;
-    }
-
-    char *buf = (char *)malloc(size + 1);
-    if (!buf) {
-        CloseHandle(hFile);
-        return;
-    }
-
-    DWORD read = 0;
-    if (!ReadFile(hFile, buf, size, &read, NULL) || read == 0) {
-        free(buf);
-        CloseHandle(hFile);
-        return;
-    }
-    buf[read] = '\0';
-    CloseHandle(hFile);
-
-    // Locate "BrightnessShortcuts"
-    const char *shortcuts_arr = strstr(buf, "\"BrightnessShortcuts\"");
-    if (!shortcuts_arr) {
-        free(buf);
-        return;
-    }
-
-    const char *open_bracket = strchr(shortcuts_arr, '[');
-    if (!open_bracket) {
-        free(buf);
-        return;
-    }
-
-    const char *p = open_bracket + 1;
-    while (*p && *p != ']' && g_ruleCount < MAX_HOTKEY_RULES) {
-        // Find next object '{'
-        const char *obj_start = strchr(p, '{');
-        if (!obj_start) break;
-
-        const char *obj_end = strchr(obj_start, '}');
-        if (!obj_end) break;
-
-        size_t obj_len = (size_t)(obj_end - obj_start + 1);
-        char obj_buf[1024];
-        if (obj_len >= sizeof(obj_buf)) obj_len = sizeof(obj_buf) - 1;
-        memcpy(obj_buf, obj_start, obj_len);
-        obj_buf[obj_len] = '\0';
-
-        // Check Enabled (defaults to true if missing)
-        bool enabled = true;
-        const char *en_pos = strstr(obj_buf, "\"Enabled\"");
-        if (en_pos) {
-            const char *colon = strchr(en_pos, ':');
-            if (colon) {
-                while (*colon == ':' || *colon == ' ' || *colon == '\t') colon++;
-                if (_strnicmp(colon, "false", 5) == 0) enabled = false;
-            }
+        UINT mods = 0, vk = 0;
+        if (r->accelerator[0]) {
+            r->is_valid = hotkeys_parse_accelerator(r->accelerator, &mods, &vk);
+        } else if (r->key[0] && _stricmp(r->key, "None") != 0) {
+            mods = MOD_NOREPEAT;
+            if (strstr(r->modifiers, "Control")) mods |= MOD_CONTROL;
+            if (strstr(r->modifiers, "Alt")) mods |= MOD_ALT;
+            if (strstr(r->modifiers, "Shift")) mods |= MOD_SHIFT;
+            vk = parse_virtual_key(r->key);
+            r->is_valid = (vk != 0);
         }
 
-        if (enabled) {
-            char accel[128] = "";
-            char target[128] = "ALL";
-            char action_str[32] = "Increase";
-            int value = 5;
-
-            // Extract Accelerator
-            const char *acc_pos = strstr(obj_buf, "\"Accelerator\"");
-            if (acc_pos) {
-                const char *quote1 = strchr(acc_pos + 13, '\"');
-                if (quote1) {
-                    const char *quote2 = strchr(quote1 + 1, '\"');
-                    if (quote2) {
-                        size_t alen = (size_t)(quote2 - quote1 - 1);
-                        if (alen >= sizeof(accel)) alen = sizeof(accel) - 1;
-                        memcpy(accel, quote1 + 1, alen);
-                        accel[alen] = '\0';
-                    }
-                }
-            }
-
-            // Extract TargetMonitorId
-            const char *tgt_pos = strstr(obj_buf, "\"TargetMonitorId\"");
-            if (tgt_pos) {
-                const char *quote1 = strchr(tgt_pos + 17, '\"');
-                if (quote1) {
-                    const char *quote2 = strchr(quote1 + 1, '\"');
-                    if (quote2) {
-                        size_t tlen = (size_t)(quote2 - quote1 - 1);
-                        if (tlen >= sizeof(target)) tlen = sizeof(target) - 1;
-                        memcpy(target, quote1 + 1, tlen);
-                        target[tlen] = '\0';
-                    }
-                }
-            }
-
-            // Extract Action
-            const char *act_pos = strstr(obj_buf, "\"Action\"");
-            if (act_pos) {
-                const char *quote1 = strchr(act_pos + 8, '\"');
-                if (quote1) {
-                    const char *quote2 = strchr(quote1 + 1, '\"');
-                    if (quote2) {
-                        size_t actlen = (size_t)(quote2 - quote1 - 1);
-                        if (actlen >= sizeof(action_str)) actlen = sizeof(action_str) - 1;
-                        memcpy(action_str, quote1 + 1, actlen);
-                        action_str[actlen] = '\0';
-                    }
-                }
-            }
-
-            // Extract Value
-            const char *val_pos = strstr(obj_buf, "\"Value\"");
-            if (val_pos) {
-                const char *colon = strchr(val_pos, ':');
-                if (colon) {
-                    value = atoi(colon + 1);
-                }
-            }
-
-            UINT mods = 0, vk = 0;
-            if (parse_accelerator(accel, &mods, &vk)) {
-                int id = 0x9000 + g_ruleCount;
-                if (RegisterHotKey(g_hwnd, id, mods, vk)) {
-                    g_rules[g_ruleCount].id = id;
-                    size_t tlen = strlen(target);
-                    if (tlen >= sizeof(g_rules[g_ruleCount].target_id)) tlen = sizeof(g_rules[g_ruleCount].target_id) - 1;
-                    memcpy(g_rules[g_ruleCount].target_id, target, tlen);
-                    g_rules[g_ruleCount].target_id[tlen] = '\0';
-
-                    if (_stricmp(action_str, "Decrease") == 0 || strcmp(action_str, "1") == 0) {
-                        g_rules[g_ruleCount].action = 1;
-                    } else if (_stricmp(action_str, "SetTo") == 0 || strcmp(action_str, "2") == 0) {
-                        g_rules[g_ruleCount].action = 2;
-                    } else {
-                        g_rules[g_ruleCount].action = 0; // Increase
-                    }
-
-                    g_rules[g_ruleCount].value = value;
-                    g_rules[g_ruleCount].is_registered = true;
-                    daemon_log("hotkeys: registered id=0x%X accel='%s' vk=0x%X mods=0x%X action=%d val=%d target='%s'",
-                               id, accel, vk, mods, g_rules[g_ruleCount].action, value, target);
-                    g_ruleCount++;
-                } else {
-                    daemon_log("hotkeys: FAILED RegisterHotKey accel='%s' vk=0x%X mods=0x%X err=%lu",
-                               accel, vk, mods, GetLastError());
-                }
+        if (r->is_valid) {
+            int id = 0x9000 + i;
+            if (RegisterHotKey(g_hwnd, id, mods, vk)) {
+                r->is_registered = true;
+                g_regMap[g_regCount].id = id;
+                g_regMap[g_regCount].rule_index = i;
+                g_regCount++;
+                daemon_log("hotkeys: registered id=0x%X accel='%s' vk=0x%X mods=0x%X action=%d val=%d target='%s'",
+                           id, r->accelerator, vk, mods, (int)r->action, r->value, r->target_monitor_id);
+            } else {
+                daemon_log("hotkeys: FAILED RegisterHotKey accel='%s' vk=0x%X mods=0x%X err=%lu",
+                           r->accelerator, vk, mods, GetLastError());
             }
         }
-
-        p = obj_end + 1;
     }
-
-    free(buf);
+    settings_unlock();
 }
 
 void hotkeys_handle_message(WPARAM wParam, LPARAM lParam) {
     (void)lParam;
+    if (!g_settings) return;
     int id = (int)wParam;
     bool matched = false;
-    for (int i = 0; i < g_ruleCount; i++) {
-        if (g_rules[i].is_registered && g_rules[i].id == id) {
-            daemon_log("hotkeys_handle_message: matched id=0x%X -> action=%d val=%d target='%s'",
-                       id, g_rules[i].action, g_rules[i].value, g_rules[i].target_id);
-            brightness_adjust(g_rules[i].target_id, g_rules[i].action, g_rules[i].value);
-            matched = true;
+    char target_id[128] = "";
+    int action = 0;
+    int value = 0;
+
+    settings_lock();
+    for (int i = 0; i < g_regCount; i++) {
+        if (g_regMap[i].id == id) {
+            int idx = g_regMap[i].rule_index;
+            if (idx >= 0 && idx < g_settings->shortcut_count && g_settings->shortcuts[idx].is_registered) {
+                strncpy(target_id, g_settings->shortcuts[idx].target_monitor_id, sizeof(target_id) - 1);
+                action = (int)g_settings->shortcuts[idx].action;
+                value = g_settings->shortcuts[idx].value;
+                matched = true;
+            }
             break;
         }
     }
-    if (!matched) {
-        daemon_log("hotkeys_handle_message: unmatched id=0x%X (ruleCount=%d)", id, g_ruleCount);
+    settings_unlock();
+
+    if (matched) {
+        daemon_log("hotkeys_handle_message: matched id=0x%X -> action=%d val=%d target='%s'",
+                   id, action, value, target_id);
+        brightness_adjust(target_id, action, value);
+    } else {
+        daemon_log("hotkeys_handle_message: unmatched id=0x%X (regCount=%d)", id, g_regCount);
     }
 }
