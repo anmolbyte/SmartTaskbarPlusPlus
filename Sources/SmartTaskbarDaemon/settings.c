@@ -4,6 +4,7 @@
 #include "json_util.h"
 #include <objbase.h>
 #include <shlobj.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -229,72 +230,102 @@ static void safe_copy_str(char *dst, size_t max_len, const char *src) {
         dst[0] = '\0';
         return;
     }
-    strncpy(dst, src, max_len - 1);
-    dst[max_len - 1] = '\0';
+    size_t len = strlen(src);
+    if (len >= max_len) len = max_len - 1;
+    if (len > 0) memmove(dst, src, len);
+    dst[len] = '\0';
 }
 
-bool settings_load(AppSettings *settings) {
-    if (!settings) return false;
+static bool is_reserved_builtin_effect(const char *name) {
+    static const char * const builtins[] = {
+        "Identity",
+        "Negative",
+        "GrayScale",
+        "Sepia",
+        "Red",
+        "HueShift180",
+        "NegativeGrayScale",
+        "NegativeSepia",
+        "NegativeRed",
+        "NegativeHueShift180",
+        "NegativeHueShift180Variation1",
+        "NegativeHueShift180Variation2",
+        "NegativeHueShift180Variation3",
+        "NegativeHueShift180Variation4"
+    };
+    if (!name || !*name) return false;
+    for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++) {
+        if (_stricmp(name, builtins[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool has_any_known_settings_key(const JsonValue *root) {
+    static const char * const keys[] = {
+        "AutoModeType",
+        "ShowTaskbarWhenExit",
+        "HideTaskbarWhenFullscreen",
+        "StartOnLogin",
+        "LargeScreenThreshold",
+        "DisableLargeScreenOverride",
+        "IsNegativeModeEnabled",
+        "ActiveColorEffect",
+        "ClickAction",
+        "LargeScreenDetectionMode",
+        "CheckForUpdates",
+        "UpdateFrequency",
+        "UsePointsForBrightness",
+        "BrightnessShortcuts",
+        "CustomColorMatrices",
+        "KnownMonitors",
+        "MonitorNicknames"
+    };
+    if (!root || root->type != JSON_OBJECT) return false;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (json_object_get(root, keys[i]) != NULL) return true;
+    }
+    return false;
+}
+
+static void init_identity_matrix(float m[5][5]) {
+    memset(m, 0, sizeof(float) * 25);
+    for (int i = 0; i < 5; i++) m[i][i] = 1.0f;
+}
+
+static bool parse_matrix_json(const JsonValue *v_mat, float out_m[5][5]) {
+    if (!v_mat || v_mat->type != JSON_ARRAY) return false;
+    init_identity_matrix(out_m);
+
+    if (v_mat->u.arr.count == 5 && v_mat->u.arr.items[0] && v_mat->u.arr.items[0]->type == JSON_ARRAY) {
+        for (int r = 0; r < 5; r++) {
+            JsonValue *row = v_mat->u.arr.items[r];
+            if (!row || row->type != JSON_ARRAY || row->u.arr.count != 5) return false;
+            for (int c = 0; c < 5; c++) {
+                JsonValue *cell = row->u.arr.items[c];
+                if (!cell || cell->type != JSON_NUMBER || !isfinite(cell->u.num_val)) return false;
+                out_m[r][c] = (float)cell->u.num_val;
+            }
+        }
+        return true;
+    }
+
+    if (v_mat->u.arr.count == 25) {
+        for (int i = 0; i < 25; i++) {
+            JsonValue *cell = v_mat->u.arr.items[i];
+            if (!cell || cell->type != JSON_NUMBER || !isfinite(cell->u.num_val)) return false;
+            out_m[i / 5][i % 5] = (float)cell->u.num_val;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bool require_known_key) {
+    if (!root || root->type != JSON_OBJECT || !settings) return false;
+    if (require_known_key && !has_any_known_settings_key(root)) return false;
+
     settings_get_default(settings);
-
-    wchar_t path[MAX_PATH];
-    if (!settings_get_path(path, MAX_PATH)) return false;
-
-    HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
-    if (hMutex) {
-        WaitForSingleObject(hMutex, 2000);
-    }
-
-    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        if (hMutex) {
-            ReleaseMutex(hMutex);
-            CloseHandle(hMutex);
-        }
-        return false;
-    }
-
-    DWORD file_size = GetFileSize(hFile, NULL);
-    if (file_size == 0 || file_size == INVALID_FILE_SIZE || file_size > 2 * 1024 * 1024) {
-        CloseHandle(hFile);
-        if (hMutex) {
-            ReleaseMutex(hMutex);
-            CloseHandle(hMutex);
-        }
-        return false;
-    }
-
-    char *buf = (char *)malloc(file_size + 1);
-    if (!buf) {
-        CloseHandle(hFile);
-        if (hMutex) {
-            ReleaseMutex(hMutex);
-            CloseHandle(hMutex);
-        }
-        return false;
-    }
-
-    DWORD bytes_read = 0;
-    BOOL read_ok = ReadFile(hFile, buf, file_size, &bytes_read, NULL);
-    CloseHandle(hFile);
-
-    if (hMutex) {
-        ReleaseMutex(hMutex);
-        CloseHandle(hMutex);
-    }
-
-    if (!read_ok || bytes_read == 0) {
-        free(buf);
-        return false;
-    }
-    buf[bytes_read] = '\0';
-
-    JsonValue *root = json_parse(buf);
-    free(buf);
-    if (!root || root->type != JSON_OBJECT) {
-        json_free(root);
-        return false;
-    }
 
     /* AutoModeType */
     JsonValue *v_auto = json_object_get(root, "AutoModeType");
@@ -309,7 +340,9 @@ bool settings_load(AppSettings *settings) {
     settings->hide_taskbar_when_fullscreen = json_get_bool_member(root, "HideTaskbarWhenFullscreen", true);
     settings->start_on_login = json_get_bool_member(root, "StartOnLogin", false);
     settings->large_screen_threshold = json_get_number_member(root, "LargeScreenThreshold", 42.0);
-    if (settings->large_screen_threshold < 1.0) settings->large_screen_threshold = 42.0;
+    if (!isfinite(settings->large_screen_threshold) || settings->large_screen_threshold < 1.0) {
+        settings->large_screen_threshold = 42.0;
+    }
     settings->disable_large_screen_override = json_get_bool_member(root, "DisableLargeScreenOverride", true);
     settings->is_negative_enabled = json_get_bool_member(root, "IsNegativeModeEnabled", false);
 
@@ -360,6 +393,40 @@ bool settings_load(AppSettings *settings) {
 
     settings->use_points_for_brightness = json_get_bool_member(root, "UsePointsForBrightness", false);
 
+    /* CustomColorMatrices */
+    JsonValue *v_cm = json_object_get(root, "CustomColorMatrices");
+    if (v_cm && v_cm->type == JSON_ARRAY) {
+        for (size_t i = 0; i < v_cm->u.arr.count && settings->custom_matrix_count < MAX_CUSTOM_MATRICES; i++) {
+            JsonValue *item = v_cm->u.arr.items[i];
+            if (!item || item->type != JSON_OBJECT) continue;
+
+            const char *raw_name = json_get_string_member(item, "Name", "");
+            while (*raw_name == ' ' || *raw_name == '\t') raw_name++;
+            char name[64];
+            safe_copy_str(name, sizeof(name), raw_name);
+            size_t nlen = strlen(name);
+            while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t')) name[--nlen] = '\0';
+            if (!name[0] || is_reserved_builtin_effect(name)) continue;
+
+            bool dup = false;
+            for (int k = 0; k < settings->custom_matrix_count; k++) {
+                if (_stricmp(settings->custom_matrices[k].name, name) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            float mat[5][5];
+            if (!parse_matrix_json(json_object_get(item, "Matrix"), mat)) continue;
+
+            CustomColorMatrix *cm = &settings->custom_matrices[settings->custom_matrix_count++];
+            memset(cm, 0, sizeof(*cm));
+            safe_copy_str(cm->name, sizeof(cm->name), name);
+            memcpy(cm->matrix, mat, sizeof(mat));
+        }
+    }
+
     /* BrightnessShortcuts */
     JsonValue *v_sc = json_object_get(root, "BrightnessShortcuts");
     if (v_sc && v_sc->type == JSON_ARRAY) {
@@ -378,19 +445,55 @@ bool settings_load(AppSettings *settings) {
             safe_copy_str(r->target_monitor_id, sizeof(r->target_monitor_id), json_get_string_member(item, "TargetMonitorId", "ALL"));
             if (!r->target_monitor_id[0]) safe_copy_str(r->target_monitor_id, sizeof(r->target_monitor_id), "ALL");
 
+            JsonValue *vf = json_object_get(item, "Feature");
+            r->feature = DDC_FEATURE_BRIGHTNESS;
+            if (vf && vf->type == JSON_STRING) {
+                const char *fs = vf->u.str_val;
+                if (_stricmp(fs, "Contrast") == 0 || strcmp(fs, "1") == 0) r->feature = DDC_FEATURE_CONTRAST;
+                else if (_stricmp(fs, "Volume") == 0 || _stricmp(fs, "SpeakerVolume") == 0 || strcmp(fs, "2") == 0) r->feature = DDC_FEATURE_VOLUME;
+                else if (_stricmp(fs, "PowerMode") == 0 || _stricmp(fs, "Power") == 0 || strcmp(fs, "3") == 0) r->feature = DDC_FEATURE_POWER_MODE;
+            } else if (vf && vf->type == JSON_NUMBER) {
+                int fv = (int)vf->u.num_val;
+                if (fv >= 0 && fv <= 3) r->feature = (DdcFeatureType)fv;
+            }
+
             JsonValue *va = json_object_get(item, "Action");
             if (va && va->type == JSON_STRING) {
                 if (_stricmp(va->u.str_val, "Decrease") == 0 || strcmp(va->u.str_val, "1") == 0) r->action = SHORTCUT_DECREASE;
                 else if (_stricmp(va->u.str_val, "SetTo") == 0 || strcmp(va->u.str_val, "2") == 0) r->action = SHORTCUT_SET_TO;
+                else if (_stricmp(va->u.str_val, "Toggle") == 0 || strcmp(va->u.str_val, "3") == 0) r->action = SHORTCUT_TOGGLE;
                 else r->action = SHORTCUT_INCREASE;
             } else if (va && va->type == JSON_NUMBER) {
                 int av = (int)va->u.num_val;
-                if (av >= 0 && av <= 2) r->action = (ShortcutAction)av;
+                if (av >= 0 && av <= 3) r->action = (ShortcutAction)av;
             }
 
-            r->value = json_as_int(json_object_get(item, "Value"), 5);
-            if (r->value < 1) r->value = 1;
-            if (r->value > 100) r->value = 100;
+            if (r->feature == DDC_FEATURE_POWER_MODE) {
+                if (r->action != SHORTCUT_SET_TO && r->action != SHORTCUT_TOGGLE) {
+                    r->action = SHORTCUT_SET_TO;
+                }
+                JsonValue *vv = json_object_get(item, "Value");
+                if (vv && vv->type == JSON_STRING) {
+                    if (_stricmp(vv->u.str_val, "On") == 0) r->value = 1;
+                    else if (_stricmp(vv->u.str_val, "Standby") == 0) r->value = 2;
+                    else if (_stricmp(vv->u.str_val, "Suspend") == 0) r->value = 3;
+                    else if (_stricmp(vv->u.str_val, "HardOff") == 0) r->value = 5;
+                    else if (_stricmp(vv->u.str_val, "Off") == 0) r->value = 4;
+                    else r->value = atoi(vv->u.str_val);
+                } else {
+                    r->value = json_as_int(vv, 4);
+                }
+                if (r->value < 1 || r->value > 5) r->value = 4;
+            } else {
+                if (r->action == SHORTCUT_TOGGLE) r->action = SHORTCUT_SET_TO;
+                r->value = json_as_int(json_object_get(item, "Value"), 5);
+                if (r->action == SHORTCUT_SET_TO) {
+                    if (r->value < 0) r->value = 0;
+                } else {
+                    if (r->value < 1) r->value = 1;
+                }
+                if (r->value > 100) r->value = 100;
+            }
 
             const char *unit = json_get_string_member(item, "Unit", "%");
             safe_copy_str(r->unit, sizeof(r->unit), (strcmp(unit, "pts") == 0) ? "pts" : "%");
@@ -462,48 +565,16 @@ bool settings_load(AppSettings *settings) {
         }
     }
 
-    json_free(root);
     return true;
 }
 
-bool settings_save(const AppSettings *settings) {
-    if (!settings) return false;
-
-    wchar_t path[MAX_PATH];
-    if (!settings_get_path(path, MAX_PATH)) return false;
-
-    HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
-    if (hMutex) {
-        WaitForSingleObject(hMutex, 2000);
-    }
-
-    /* Read existing JSON if valid to preserve any unknown top-level keys */
-    JsonValue *root = NULL;
-    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        DWORD size = GetFileSize(hFile, NULL);
-        if (size > 0 && size != INVALID_FILE_SIZE && size < 2 * 1024 * 1024) {
-            char *existing = (char *)malloc(size + 1);
-            if (existing) {
-                DWORD rd = 0;
-                if (ReadFile(hFile, existing, size, &rd, NULL) && rd > 0) {
-                    existing[rd] = '\0';
-                    root = json_parse(existing);
-                }
-                free(existing);
-            }
-        }
-        CloseHandle(hFile);
-    }
-
+static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *existing_root) {
+    JsonValue *root = existing_root;
     if (!root || root->type != JSON_OBJECT) {
         json_free(root);
         root = json_new_object();
     }
-    if (!root) {
-        if (hMutex) { ReleaseMutex(hMutex); CloseHandle(hMutex); }
-        return false;
-    }
+    if (!root) return NULL;
 
     json_object_set(root, "AutoModeType", json_new_string(settings->auto_mode == AUTO_MODE_AUTO ? "Auto" : "None"));
     json_object_set(root, "ShowTaskbarWhenExit", json_new_bool(settings->show_taskbar_when_exit));
@@ -537,6 +608,36 @@ bool settings_save(const AppSettings *settings) {
     json_object_set(root, "UpdateFrequency", json_new_string(uf_str));
     json_object_set(root, "LastUpdateCheck", json_new_string(settings->last_update_check[0] ? settings->last_update_check : "0001-01-01T00:00:00"));
 
+    /* CustomColorMatrices */
+    JsonValue *arr_cm = json_new_array();
+    if (arr_cm) {
+        for (int i = 0; i < settings->custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
+            const CustomColorMatrix *cm = &settings->custom_matrices[i];
+            if (!cm->name[0]) continue;
+            JsonValue *obj = json_new_object();
+            JsonValue *mat_arr = json_new_array();
+            if (!obj || !mat_arr) {
+                json_free(obj);
+                json_free(mat_arr);
+                continue;
+            }
+            for (int r = 0; r < 5; r++) {
+                JsonValue *row_arr = json_new_array();
+                if (!row_arr) continue;
+                for (int c = 0; c < 5; c++) {
+                    double v = (double)cm->matrix[r][c];
+                    if (!isfinite(v)) v = (r == c) ? 1.0 : 0.0;
+                    json_array_append(row_arr, json_new_number(v));
+                }
+                json_array_append(mat_arr, row_arr);
+            }
+            json_object_set(obj, "Name", json_new_string(cm->name));
+            json_object_set(obj, "Matrix", mat_arr);
+            json_array_append(arr_cm, obj);
+        }
+        json_object_set(root, "CustomColorMatrices", arr_cm);
+    }
+
     /* BrightnessShortcuts */
     JsonValue *arr_sc = json_new_array();
     if (arr_sc) {
@@ -547,9 +648,20 @@ bool settings_save(const AppSettings *settings) {
             json_object_set(obj, "Id", json_new_string(r->id));
             json_object_set(obj, "Accelerator", json_new_string(r->accelerator));
             json_object_set(obj, "TargetMonitorId", json_new_string(r->target_monitor_id));
+
+            const char *feat_s = "Brightness";
+            switch (r->feature) {
+                case DDC_FEATURE_CONTRAST:   feat_s = "Contrast"; break;
+                case DDC_FEATURE_VOLUME:     feat_s = "Volume"; break;
+                case DDC_FEATURE_POWER_MODE: feat_s = "PowerMode"; break;
+                default:                     feat_s = "Brightness"; break;
+            }
+            json_object_set(obj, "Feature", json_new_string(feat_s));
+
             const char *act_s = "Increase";
             if (r->action == SHORTCUT_DECREASE) act_s = "Decrease";
             else if (r->action == SHORTCUT_SET_TO) act_s = "SetTo";
+            else if (r->action == SHORTCUT_TOGGLE) act_s = "Toggle";
             json_object_set(obj, "Action", json_new_string(act_s));
             json_object_set(obj, "Value", json_new_number((double)r->value));
             json_object_set(obj, "Unit", json_new_string(r->unit[0] ? r->unit : "%"));
@@ -589,41 +701,154 @@ bool settings_save(const AppSettings *settings) {
     if (arr_km) json_object_set(root, "KnownMonitors", arr_km);
 
     json_object_set(root, "UsePointsForBrightness", json_new_bool(settings->use_points_for_brightness));
+    return root;
+}
+
+static bool write_json_atomic(const wchar_t *dest_path, const char *out_json) {
+    if (!dest_path || !*dest_path || !out_json) return false;
+    bool write_success = false;
+    wchar_t tmp_path[MAX_PATH + 8];
+    swprintf(tmp_path, MAX_PATH + 8, L"%ls.tmp", dest_path);
+
+    HANDLE hOut = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut != INVALID_HANDLE_VALUE) {
+        DWORD len = (DWORD)strlen(out_json);
+        DWORD written = 0;
+        if (WriteFile(hOut, out_json, len, &written, NULL) && written == len) {
+            write_success = true;
+        }
+        CloseHandle(hOut);
+    }
+
+    if (write_success) {
+        bool moved = false;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            if (MoveFileExW(tmp_path, dest_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                moved = true;
+                break;
+            }
+            Sleep(2);
+        }
+        if (!moved) {
+            write_success = false;
+            DeleteFileW(tmp_path);
+        }
+    } else {
+        DeleteFileW(tmp_path);
+    }
+    return write_success;
+}
+
+bool settings_load(AppSettings *settings) {
+    if (!settings) return false;
+    settings_get_default(settings);
+
+    wchar_t path[MAX_PATH];
+    if (!settings_get_path(path, MAX_PATH)) return false;
+
+    HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
+    if (hMutex) {
+        WaitForSingleObject(hMutex, 2000);
+    }
+
+    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (hMutex) {
+            ReleaseMutex(hMutex);
+            CloseHandle(hMutex);
+        }
+        return false;
+    }
+
+    DWORD file_size = GetFileSize(hFile, NULL);
+    if (file_size == 0 || file_size == INVALID_FILE_SIZE || file_size > 2 * 1024 * 1024) {
+        CloseHandle(hFile);
+        if (hMutex) {
+            ReleaseMutex(hMutex);
+            CloseHandle(hMutex);
+        }
+        return false;
+    }
+
+    char *buf = (char *)malloc(file_size + 1);
+    if (!buf) {
+        CloseHandle(hFile);
+        if (hMutex) {
+            ReleaseMutex(hMutex);
+            CloseHandle(hMutex);
+        }
+        return false;
+    }
+
+    DWORD bytes_read = 0;
+    BOOL read_ok = ReadFile(hFile, buf, file_size, &bytes_read, NULL);
+    CloseHandle(hFile);
+
+    if (hMutex) {
+        ReleaseMutex(hMutex);
+        CloseHandle(hMutex);
+    }
+
+    if (!read_ok || bytes_read == 0) {
+        free(buf);
+        return false;
+    }
+    buf[bytes_read] = '\0';
+
+    JsonValue *root = json_parse(buf);
+    free(buf);
+    if (!root || root->type != JSON_OBJECT) {
+        json_free(root);
+        return false;
+    }
+
+    bool ok = settings_parse_json(root, settings, false);
+    json_free(root);
+    return ok;
+}
+
+bool settings_save(const AppSettings *settings) {
+    if (!settings) return false;
+
+    wchar_t path[MAX_PATH];
+    if (!settings_get_path(path, MAX_PATH)) return false;
+
+    HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
+    if (hMutex) {
+        WaitForSingleObject(hMutex, 2000);
+    }
+
+    /* Read existing JSON if valid to preserve any unknown top-level keys */
+    JsonValue *existing_root = NULL;
+    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD size = GetFileSize(hFile, NULL);
+        if (size > 0 && size != INVALID_FILE_SIZE && size < 2 * 1024 * 1024) {
+            char *existing = (char *)malloc(size + 1);
+            if (existing) {
+                DWORD rd = 0;
+                if (ReadFile(hFile, existing, size, &rd, NULL) && rd > 0) {
+                    existing[rd] = '\0';
+                    existing_root = json_parse(existing);
+                }
+                free(existing);
+            }
+        }
+        CloseHandle(hFile);
+    }
+
+    JsonValue *root = settings_build_json(settings, existing_root);
+    if (!root) {
+        if (hMutex) { ReleaseMutex(hMutex); CloseHandle(hMutex); }
+        return false;
+    }
 
     char *out_json = json_serialize(root, true);
     json_free(root);
 
     bool write_success = false;
     if (out_json) {
-        wchar_t tmp_path[MAX_PATH];
-        swprintf(tmp_path, MAX_PATH, L"%ls.tmp", path);
-
-        HANDLE hOut = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hOut != INVALID_HANDLE_VALUE) {
-            DWORD len = (DWORD)strlen(out_json);
-            DWORD written = 0;
-            if (WriteFile(hOut, out_json, len, &written, NULL) && written == len) {
-                write_success = true;
-            }
-            CloseHandle(hOut);
-        }
-
-        if (write_success) {
-            bool moved = false;
-            for (int attempt = 0; attempt < 5; attempt++) {
-                if (MoveFileExW(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                    moved = true;
-                    break;
-                }
-                Sleep(2);
-            }
-            if (!moved) {
-                write_success = false;
-                DeleteFileW(tmp_path);
-            }
-        } else {
-            DeleteFileW(tmp_path);
-        }
+        write_success = write_json_atomic(path, out_json);
         free(out_json);
     }
 
@@ -634,6 +859,84 @@ bool settings_save(const AppSettings *settings) {
 
     settings_signal_ui_reload();
     return write_success;
+}
+
+bool settings_export_to_file(const AppSettings *settings, const wchar_t *dest_path) {
+    if (!settings || !dest_path || !*dest_path) return false;
+
+    JsonValue *root = settings_build_json(settings, NULL);
+    if (!root) return false;
+
+    char *out_json = json_serialize(root, true);
+    json_free(root);
+    if (!out_json) return false;
+
+    bool ok = write_json_atomic(dest_path, out_json);
+    free(out_json);
+    return ok;
+}
+
+bool settings_import_from_file(const wchar_t *src_path, AppSettings *out_settings, char *err_buf, size_t err_max) {
+    if (err_buf && err_max > 0) err_buf[0] = '\0';
+    if (!src_path || !*src_path || !out_settings) {
+        safe_copy_str(err_buf, err_max, "Invalid arguments.");
+        return false;
+    }
+
+    HANDLE hFile = CreateFileW(src_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        safe_copy_str(err_buf, err_max, "Could not open the selected file.");
+        return false;
+    }
+
+    DWORD file_size = GetFileSize(hFile, NULL);
+    if (file_size == 0 || file_size == INVALID_FILE_SIZE) {
+        CloseHandle(hFile);
+        safe_copy_str(err_buf, err_max, "The selected file is empty.");
+        return false;
+    }
+    if (file_size > 2 * 1024 * 1024) {
+        CloseHandle(hFile);
+        safe_copy_str(err_buf, err_max, "The selected file is too large (max 2 MB).");
+        return false;
+    }
+
+    char *buf = (char *)malloc(file_size + 1);
+    if (!buf) {
+        CloseHandle(hFile);
+        safe_copy_str(err_buf, err_max, "Out of memory reading file.");
+        return false;
+    }
+
+    DWORD bytes_read = 0;
+    BOOL read_ok = ReadFile(hFile, buf, file_size, &bytes_read, NULL);
+    CloseHandle(hFile);
+
+    if (!read_ok || bytes_read == 0) {
+        free(buf);
+        safe_copy_str(err_buf, err_max, "Failed to read file contents.");
+        return false;
+    }
+    buf[bytes_read] = '\0';
+
+    JsonValue *root = json_parse(buf);
+    free(buf);
+    if (!root || root->type != JSON_OBJECT) {
+        json_free(root);
+        safe_copy_str(err_buf, err_max, "The selected file is not valid JSON.");
+        return false;
+    }
+
+    AppSettings parsed;
+    if (!settings_parse_json(root, &parsed, true)) {
+        json_free(root);
+        safe_copy_str(err_buf, err_max, "The selected JSON does not contain recognized SmartTaskbar++ preferences.");
+        return false;
+    }
+    json_free(root);
+
+    *out_settings = parsed;
+    return true;
 }
 
 void settings_signal_ui_reload(void) {

@@ -148,17 +148,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         case WM_APP_RELOAD_SETTINGS:
             settings_lock();
             settings_load(&g_settings);
-            bool neg = g_settings.is_negative_enabled;
-            char eff[64];
-            strncpy(eff, g_settings.active_color_effect, sizeof(eff) - 1);
-            eff[sizeof(eff) - 1] = '\0';
-            AutoModeType am = g_settings.auto_mode;
+            AppSettings reloadSnap = g_settings;
             settings_unlock();
 
-            if (neg) mag_apply_effect(eff);
+            if (reloadSnap.is_negative_enabled) mag_apply_effect_with_settings(reloadSnap.active_color_effect, &reloadSnap);
             else mag_restore_default();
 
-            if (am == AUTO_MODE_NONE) taskbar_engine_restore(true);
+            if (reloadSnap.auto_mode == AUTO_MODE_NONE) taskbar_engine_restore(true);
             taskbar_engine_invalidate_cache();
             brightness_refresh_monitors();
             hotkeys_reload();
@@ -275,14 +271,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     /* 4. Load Settings & Apply Color Effect */
     settings_lock();
     settings_load(&g_settings);
-    bool negInit = g_settings.is_negative_enabled;
-    char effInit[64];
-    strncpy(effInit, g_settings.active_color_effect, sizeof(effInit) - 1);
-    effInit[sizeof(effInit) - 1] = '\0';
+    AppSettings initSnap = g_settings;
     settings_unlock();
 
-    if (negInit) {
-        mag_apply_effect(effInit);
+    if (initSnap.is_negative_enabled) {
+        mag_apply_effect_with_settings(initSnap.active_color_effect, &initSnap);
     }
 
     /* 5. Initialize Subsystems */

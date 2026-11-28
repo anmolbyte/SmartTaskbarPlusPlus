@@ -82,35 +82,36 @@ static void handle_tray_click(AppSettings *settings) {
     settings_lock();
     TrayClickAction act = settings->click_action;
     bool changed = false;
+    bool apply_color = false;
+    bool restore_color = false;
+    bool restore_tb = false;
+    bool hide_tb = false;
 
     switch (act) {
         case CLICK_ACTION_TOGGLE_INVERSION:
             settings->is_negative_enabled = !settings->is_negative_enabled;
-            if (settings->is_negative_enabled) {
-                mag_apply_effect(settings->active_color_effect);
-            } else {
-                mag_restore_default();
-            }
+            apply_color = settings->is_negative_enabled;
+            restore_color = !settings->is_negative_enabled;
             changed = true;
             break;
 
         case CLICK_ACTION_TOGGLE_AUTO_MODE:
             settings->auto_mode = (settings->auto_mode == AUTO_MODE_AUTO ? AUTO_MODE_NONE : AUTO_MODE_AUTO);
             if (settings->auto_mode == AUTO_MODE_NONE) {
-                taskbar_engine_restore(true);
+                restore_tb = true;
             }
             changed = true;
             break;
 
         case CLICK_ACTION_SET_SHOW_MODE:
             settings->auto_mode = AUTO_MODE_NONE;
-            taskbar_engine_restore(true);
+            restore_tb = true;
             changed = true;
             break;
 
         case CLICK_ACTION_SET_HIDE_MODE:
             settings->auto_mode = AUTO_MODE_NONE;
-            taskbar_engine_restore(false);
+            hide_tb = true;
             changed = true;
             break;
 
@@ -121,6 +122,17 @@ static void handle_tray_click(AppSettings *settings) {
 
     AppSettings snap = *settings;
     settings_unlock();
+
+    if (apply_color) {
+        mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+    } else if (restore_color) {
+        mag_restore_default();
+    }
+    if (restore_tb) {
+        taskbar_engine_restore(true);
+    } else if (hide_tb) {
+        taskbar_engine_restore(false);
+    }
 
     if (changed) {
         settings_save(&snap);

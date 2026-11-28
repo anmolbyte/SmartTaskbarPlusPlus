@@ -140,49 +140,128 @@ void mag_uninit(void) {
     }
 }
 
-void mag_get_matrix_by_name(const char *name, MAGCOLOREFFECT *out_effect) {
-    if (!out_effect) return;
+static const char * const g_builtinThemeNames[] = {
+    "Negative",
+    "GrayScale",
+    "Sepia",
+    "Red",
+    "HueShift180",
+    "NegativeGrayScale",
+    "NegativeSepia",
+    "NegativeRed",
+    "NegativeHueShift180",
+    "NegativeHueShift180Variation1",
+    "NegativeHueShift180Variation2",
+    "NegativeHueShift180Variation3",
+    "NegativeHueShift180Variation4"
+};
 
-    if (!name || strcmp(name, "Identity") == 0) {
+int mag_get_builtin_count(void) {
+    return (int)(sizeof(g_builtinThemeNames) / sizeof(g_builtinThemeNames[0]));
+}
+
+const char *mag_get_builtin_name(int index) {
+    if (index < 0 || index >= mag_get_builtin_count()) return NULL;
+    return g_builtinThemeNames[index];
+}
+
+bool mag_is_builtin_effect(const char *name) {
+    if (!name || !*name) return false;
+    if (_stricmp(name, "Identity") == 0) return true;
+    int n = mag_get_builtin_count();
+    for (int i = 0; i < n; i++) {
+        if (_stricmp(name, g_builtinThemeNames[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool get_builtin_matrix(const char *name, MAGCOLOREFFECT *out_effect) {
+    if (!out_effect) return false;
+    if (!name || _stricmp(name, "Identity") == 0) {
         memcpy(out_effect->transform, MAT_IDENTITY, sizeof(MAT_IDENTITY));
-    } else if (strcmp(name, "Negative") == 0) {
+        return true;
+    } else if (_stricmp(name, "Negative") == 0) {
         memcpy(out_effect->transform, MAT_NEGATIVE, sizeof(MAT_NEGATIVE));
-    } else if (strcmp(name, "GrayScale") == 0) {
+        return true;
+    } else if (_stricmp(name, "GrayScale") == 0) {
         memcpy(out_effect->transform, MAT_GRAYSCALE, sizeof(MAT_GRAYSCALE));
-    } else if (strcmp(name, "Sepia") == 0) {
+        return true;
+    } else if (_stricmp(name, "Sepia") == 0) {
         memcpy(out_effect->transform, MAT_SEPIA, sizeof(MAT_SEPIA));
-    } else if (strcmp(name, "Red") == 0) {
+        return true;
+    } else if (_stricmp(name, "Red") == 0) {
         matrix_multiply(MAT_GRAYSCALE, MAT_RED_BASE, out_effect->transform);
-    } else if (strcmp(name, "HueShift180") == 0) {
+        return true;
+    } else if (_stricmp(name, "HueShift180") == 0) {
         memcpy(out_effect->transform, MAT_HUESHIFT180, sizeof(MAT_HUESHIFT180));
-    } else if (strcmp(name, "NegativeGrayScale") == 0) {
+        return true;
+    } else if (_stricmp(name, "NegativeGrayScale") == 0) {
         matrix_multiply(MAT_NEGATIVE, MAT_GRAYSCALE, out_effect->transform);
-    } else if (strcmp(name, "NegativeSepia") == 0) {
+        return true;
+    } else if (_stricmp(name, "NegativeSepia") == 0) {
         matrix_multiply(MAT_NEGATIVE, MAT_SEPIA, out_effect->transform);
-    } else if (strcmp(name, "NegativeRed") == 0) {
+        return true;
+    } else if (_stricmp(name, "NegativeRed") == 0) {
         float neg_gray[5][5];
         matrix_multiply(MAT_NEGATIVE, MAT_GRAYSCALE, neg_gray);
         matrix_multiply(neg_gray, MAT_RED_BASE, out_effect->transform);
-    } else if (strcmp(name, "NegativeHueShift180") == 0) {
+        return true;
+    } else if (_stricmp(name, "NegativeHueShift180") == 0) {
         matrix_multiply(MAT_NEGATIVE, MAT_HUESHIFT180, out_effect->transform);
-    } else if (strcmp(name, "NegativeHueShift180Variation1") == 0) {
+        return true;
+    } else if (_stricmp(name, "NegativeHueShift180Variation1") == 0) {
         memcpy(out_effect->transform, MAT_SMART_1, sizeof(MAT_SMART_1));
-    } else if (strcmp(name, "NegativeHueShift180Variation2") == 0) {
+        return true;
+    } else if (_stricmp(name, "NegativeHueShift180Variation2") == 0) {
         memcpy(out_effect->transform, MAT_SMART_2, sizeof(MAT_SMART_2));
-    } else if (strcmp(name, "NegativeHueShift180Variation3") == 0) {
+        return true;
+    } else if (_stricmp(name, "NegativeHueShift180Variation3") == 0) {
         memcpy(out_effect->transform, MAT_SMART_3, sizeof(MAT_SMART_3));
-    } else if (strcmp(name, "NegativeHueShift180Variation4") == 0) {
+        return true;
+    } else if (_stricmp(name, "NegativeHueShift180Variation4") == 0) {
         memcpy(out_effect->transform, MAT_SMART_4, sizeof(MAT_SMART_4));
-    } else {
+        return true;
+    }
+    return false;
+}
+
+void mag_get_matrix_by_name(const char *name, MAGCOLOREFFECT *out_effect) {
+    if (!out_effect) return;
+    if (!get_builtin_matrix(name, out_effect)) {
         memcpy(out_effect->transform, MAT_IDENTITY, sizeof(MAT_IDENTITY));
     }
 }
 
-bool mag_apply_effect(const char *effect_name) {
+void mag_get_matrix_for_settings(const char *name, const AppSettings *settings, MAGCOLOREFFECT *out_effect) {
+    if (!out_effect) return;
+    if (get_builtin_matrix(name, out_effect)) return;
+
+    if (name && *name && settings) {
+        for (int i = 0; i < settings->custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
+            if (_stricmp(settings->custom_matrices[i].name, name) == 0) {
+                memcpy(out_effect->transform, settings->custom_matrices[i].matrix, sizeof(out_effect->transform));
+                return;
+            }
+        }
+    }
+    memcpy(out_effect->transform, MAT_IDENTITY, sizeof(MAT_IDENTITY));
+}
+
+bool mag_apply_matrix(const MAGCOLOREFFECT *effect) {
+    if (!effect) return false;
     if (!mag_init()) return false;
+    MAGCOLOREFFECT copy = *effect;
+    return g_pfnMagSetColorEffect(&copy) != FALSE;
+}
+
+bool mag_apply_effect_with_settings(const char *effect_name, const AppSettings *settings) {
     MAGCOLOREFFECT effect;
-    mag_get_matrix_by_name(effect_name, &effect);
-    return g_pfnMagSetColorEffect(&effect);
+    mag_get_matrix_for_settings(effect_name, settings, &effect);
+    return mag_apply_matrix(&effect);
+}
+
+bool mag_apply_effect(const char *effect_name) {
+    return mag_apply_effect_with_settings(effect_name, NULL);
 }
 
 bool mag_restore_default(void) {

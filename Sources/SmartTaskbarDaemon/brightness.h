@@ -44,6 +44,11 @@ bool brightness_get_info(int index, MonitorInfo *out_info);
 void brightness_set_direct(int index, int brightness);
 bool brightness_set_by_hardware_id(const char *hardware_id, int brightness);
 void brightness_adjust(const char *target_id, int action, int value);
+void brightness_adjust_feature(const char *target_id, int feature, int action, int value);
+
+int ddc_scale_from_raw(DWORD raw_cur, DWORD raw_max);
+DWORD ddc_scale_to_raw(int pct, DWORD raw_max);
+int ddc_compute_next_value(int current_val, int action, int value, int min_val, int max_val);
 
 int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count);
 bool brightness_set_nickname(const char *hardware_id, const wchar_t *nickname);

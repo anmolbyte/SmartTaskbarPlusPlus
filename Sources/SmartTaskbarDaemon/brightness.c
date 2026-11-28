@@ -28,6 +28,32 @@ static int g_targetBrightness[MAX_APP_MONITORS];
 static bool g_pendingWrite[MAX_APP_MONITORS];
 static volatile LONG g_monitorGeneration = 0;
 
+typedef struct {
+    bool has_contrast_cache;
+    int cached_contrast;
+    DWORD contrast_max;
+    ULONGLONG last_contrast_ms;
+    bool pending_contrast;
+    bool contrast_is_set;
+    int pending_contrast_val;
+
+    bool has_volume_cache;
+    int cached_volume;
+    DWORD volume_max;
+    ULONGLONG last_volume_ms;
+    bool pending_volume;
+    bool volume_is_set;
+    int pending_volume_val;
+
+    bool has_power_cache;
+    int cached_power;
+    bool pending_power;
+    int pending_power_action;
+    int pending_power_val;
+} DdcExtraState;
+
+static DdcExtraState g_extra[MAX_APP_MONITORS];
+
 static PHYSICAL_MONITOR g_allocatedPhys[MAX_APP_MONITORS * 4];
 static DWORD g_allocatedPhysCount = 0;
 
@@ -642,6 +668,7 @@ void brightness_refresh_monitors(void) {
     /* 4. Atomically publish new monitor array */
     EnterCriticalSection(&g_cs);
     memcpy(g_monitors, detected, sizeof(detected));
+    memset(g_extra, 0, sizeof(g_extra));
     g_monitorCount = detected_count;
     for (int i = 0; i < g_monitorCount; i++) {
         g_targetBrightness[i] = g_monitors[i].current_brightness;
@@ -812,6 +839,146 @@ static bool reacquire_physical_handle_locked(int monitor_idx, const wchar_t *dev
     return false;
 }
 
+int ddc_scale_from_raw(DWORD raw_cur, DWORD raw_max) {
+    if (raw_max == 0) return 50;
+    int val;
+    if (raw_max == 100) {
+        val = (int)raw_cur;
+    } else {
+        val = (int)(((unsigned long long)raw_cur * 100ULL + (raw_max / 2ULL)) / raw_max);
+    }
+    if (val < 0) val = 0;
+    if (val > 100) val = 100;
+    return val;
+}
+
+DWORD ddc_scale_to_raw(int pct, DWORD raw_max) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (raw_max == 0 || raw_max == 100) return (DWORD)pct;
+    return (DWORD)(((unsigned long long)pct * (unsigned long long)raw_max + 50ULL) / 100ULL);
+}
+
+int ddc_compute_next_value(int current_val, int action, int value, int min_val, int max_val) {
+    int next = current_val;
+    if (action == SHORTCUT_INCREASE) next = current_val + value;
+    else if (action == SHORTCUT_DECREASE) next = current_val - value;
+    else if (action == SHORTCUT_SET_TO) next = value;
+    if (next < min_val) next = min_val;
+    if (next > max_val) next = max_val;
+    return next;
+}
+
+static bool ddc_read_vcp_pct_locked(int mon_idx, HANDLE *io_phys, const wchar_t *dev_name, int phys_idx, LONG gen,
+                                    BYTE vcp_code, bool allow_contrast_hl, int *out_pct, DWORD *out_max) {
+    MC_VCP_CODE_TYPE pvct;
+    DWORD cur = 0, vmax = 0;
+    BOOL ok = GetVCPFeatureAndVCPFeatureReply(*io_phys, vcp_code, &pvct, &cur, &vmax);
+    if (!ok && allow_contrast_hl) {
+        DWORD minC = 0, curC = 0, maxC = 0;
+        if (GetMonitorContrast(*io_phys, &minC, &curC, &maxC) && maxC > minC) {
+            *out_pct = ddc_scale_from_raw(curC - minC, maxC - minC);
+            *out_max = 100;
+            return true;
+        }
+    }
+    if (!ok) {
+        HANDLE fresh = NULL;
+        if (reacquire_physical_handle_locked(mon_idx, dev_name, phys_idx, gen, &fresh)) {
+            *io_phys = fresh;
+            ok = GetVCPFeatureAndVCPFeatureReply(*io_phys, vcp_code, &pvct, &cur, &vmax);
+            if (!ok && allow_contrast_hl) {
+                DWORD minC = 0, curC = 0, maxC = 0;
+                if (GetMonitorContrast(*io_phys, &minC, &curC, &maxC) && maxC > minC) {
+                    *out_pct = ddc_scale_from_raw(curC - minC, maxC - minC);
+                    *out_max = 100;
+                    return true;
+                }
+            }
+        }
+    }
+    if (ok && vmax > 0) {
+        *out_pct = ddc_scale_from_raw(cur, vmax);
+        *out_max = vmax;
+        return true;
+    }
+    return false;
+}
+
+static bool ddc_write_vcp_pct_locked(int mon_idx, HANDLE *io_phys, const wchar_t *dev_name, int phys_idx, LONG gen,
+                                     BYTE vcp_code, bool allow_contrast_hl, int target_pct, DWORD vcp_max) {
+    DWORD raw = ddc_scale_to_raw(target_pct, vcp_max);
+    BOOL ok = SetVCPFeature(*io_phys, vcp_code, raw);
+    if (!ok && allow_contrast_hl) {
+        DWORD minC = 0, curC = 0, maxC = 100;
+        DWORD hl_target = (DWORD)target_pct;
+        if (GetMonitorContrast(*io_phys, &minC, &curC, &maxC) && maxC > minC) {
+            hl_target = minC + ddc_scale_to_raw(target_pct, maxC - minC);
+        }
+        ok = SetMonitorContrast(*io_phys, hl_target);
+    }
+    if (!ok) {
+        HANDLE fresh = NULL;
+        if (reacquire_physical_handle_locked(mon_idx, dev_name, phys_idx, gen, &fresh)) {
+            *io_phys = fresh;
+            ok = SetVCPFeature(*io_phys, vcp_code, raw);
+            if (!ok && allow_contrast_hl) {
+                DWORD minC = 0, curC = 0, maxC = 100;
+                DWORD hl_target = (DWORD)target_pct;
+                if (GetMonitorContrast(*io_phys, &minC, &curC, &maxC) && maxC > minC) {
+                    hl_target = minC + ddc_scale_to_raw(target_pct, maxC - minC);
+                }
+                ok = SetMonitorContrast(*io_phys, hl_target);
+            }
+        }
+    }
+    return ok != FALSE;
+}
+
+static void process_ddc_continuous_locked(int mon_idx, HANDLE *io_phys, const wchar_t *dev_name, int phys_idx, LONG gen,
+                                          BYTE vcp_code, const char *label, bool allow_contrast_hl,
+                                          bool has_cache, int cached_val, DWORD cached_max, ULONGLONG last_ms,
+                                          bool is_set, int pending_val,
+                                          int *out_new_val, DWORD *out_new_max, bool *out_updated) {
+    *out_updated = false;
+    ULONGLONG now = GetTickCount64();
+    DWORD vcp_max = (cached_max > 0) ? cached_max : 100;
+    int base_val = cached_val;
+
+    if (!is_set) {
+        if (!has_cache || (now - last_ms) > 2000ULL) {
+            int hw_pct = 0;
+            DWORD hw_max = 100;
+            if (ddc_read_vcp_pct_locked(mon_idx, io_phys, dev_name, phys_idx, gen, vcp_code, allow_contrast_hl, &hw_pct, &hw_max)) {
+                base_val = hw_pct;
+                vcp_max = hw_max;
+            } else if (!has_cache) {
+                daemon_log("BrightnessWorker: mon[%d] %s VCP 0x%02X read unsupported/failed", mon_idx, label, vcp_code);
+                return;
+            }
+        }
+    } else if (!has_cache) {
+        int hw_pct = 0;
+        DWORD hw_max = 100;
+        if (ddc_read_vcp_pct_locked(mon_idx, io_phys, dev_name, phys_idx, gen, vcp_code, allow_contrast_hl, &hw_pct, &hw_max)) {
+            vcp_max = hw_max;
+        }
+    }
+
+    int target = is_set ? pending_val : (base_val + pending_val);
+    if (target < 0) target = 0;
+    if (target > 100) target = 100;
+
+    bool ok = ddc_write_vcp_pct_locked(mon_idx, io_phys, dev_name, phys_idx, gen, vcp_code, allow_contrast_hl, target, vcp_max);
+    daemon_log("BrightnessWorker: mon[%d] %s (0x%02X) target=%d ok=%d", mon_idx, label, vcp_code, target, ok);
+    if (ok) {
+        *out_new_val = target;
+        *out_new_max = vcp_max;
+        *out_updated = true;
+    }
+    Sleep(30);
+}
+
 static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
     (void)lpParam;
     HDESK hDesk = OpenDesktopW(L"Default", 0, FALSE, GENERIC_ALL);
@@ -824,8 +991,8 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
         for (int i = 0; i < MAX_APP_MONITORS; i++) {
             if (InterlockedCompareExchange(&g_workerStop, 0, 0)) break;
 
-            bool pending = false;
-            int target = 50;
+            bool pending_bri = false;
+            int target_bri = 50;
             bool is_internal = false;
             bool has_phys = false;
             HANDLE phys = NULL;
@@ -833,49 +1000,184 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
             int phys_idx = 0;
             LONG gen = 0;
 
+            bool pending_con = false, con_is_set = false, has_con_cache = false;
+            int con_pending_val = 0, con_cached_val = 50;
+            DWORD con_max = 100;
+            ULONGLONG con_last_ms = 0;
+
+            bool pending_vol = false, vol_is_set = false, has_vol_cache = false;
+            int vol_pending_val = 0, vol_cached_val = 50;
+            DWORD vol_max = 100;
+            ULONGLONG vol_last_ms = 0;
+
+            bool pending_pwr = false, has_pwr_cache = false;
+            int pwr_action = SHORTCUT_SET_TO, pwr_val = 4, pwr_cached = 1;
+
             EnterCriticalSection(&g_cs);
-            if (i < g_monitorCount && g_pendingWrite[i]) {
-                pending = true;
-                target = g_targetBrightness[i];
+            if (i < g_monitorCount) {
                 is_internal = g_monitors[i].is_internal;
                 has_phys = g_monitors[i].has_physical_handle;
                 phys = g_monitors[i].physical_handle;
                 wcsncpy(dev_name, g_monitors[i].device_name, 255);
                 phys_idx = g_monitors[i].physical_index;
                 gen = g_monitorGeneration;
-                g_pendingWrite[i] = false;
+
+                if (g_pendingWrite[i]) {
+                    pending_bri = true;
+                    target_bri = g_targetBrightness[i];
+                    g_pendingWrite[i] = false;
+                }
+                if (g_extra[i].pending_contrast) {
+                    pending_con = true;
+                    con_is_set = g_extra[i].contrast_is_set;
+                    con_pending_val = g_extra[i].pending_contrast_val;
+                    has_con_cache = g_extra[i].has_contrast_cache;
+                    con_cached_val = g_extra[i].cached_contrast;
+                    con_max = g_extra[i].contrast_max;
+                    con_last_ms = g_extra[i].last_contrast_ms;
+                    g_extra[i].pending_contrast = false;
+                }
+                if (g_extra[i].pending_volume) {
+                    pending_vol = true;
+                    vol_is_set = g_extra[i].volume_is_set;
+                    vol_pending_val = g_extra[i].pending_volume_val;
+                    has_vol_cache = g_extra[i].has_volume_cache;
+                    vol_cached_val = g_extra[i].cached_volume;
+                    vol_max = g_extra[i].volume_max;
+                    vol_last_ms = g_extra[i].last_volume_ms;
+                    g_extra[i].pending_volume = false;
+                }
+                if (g_extra[i].pending_power) {
+                    pending_pwr = true;
+                    pwr_action = g_extra[i].pending_power_action;
+                    pwr_val = g_extra[i].pending_power_val;
+                    has_pwr_cache = g_extra[i].has_power_cache;
+                    pwr_cached = g_extra[i].cached_power;
+                    g_extra[i].pending_power = false;
+                }
             }
             LeaveCriticalSection(&g_cs);
 
-            if (pending) {
-                EnterCriticalSection(&g_physLock);
-                if (InterlockedCompareExchange(&g_monitorGeneration, 0, 0) == gen) {
+            if (!pending_bri && !pending_con && !pending_vol && !pending_pwr) {
+                continue;
+            }
+
+            EnterCriticalSection(&g_physLock);
+            if (InterlockedCompareExchange(&g_monitorGeneration, 0, 0) == gen) {
+                if (pending_bri) {
                     if (is_internal) {
-                        daemon_log("BrightnessWorker: setting WMI brightness=%d", target);
-                        set_wmi_brightness_val(target);
+                        daemon_log("BrightnessWorker: setting WMI brightness=%d", target_bri);
+                        set_wmi_brightness_val(target_bri);
                     } else if (has_phys) {
-                        BOOL ok = SetVCPFeature(phys, 0x10, (DWORD)target);
+                        BOOL ok = SetVCPFeature(phys, 0x10, (DWORD)target_bri);
                         DWORD err1 = ok ? 0 : GetLastError();
                         DWORD err2 = 0;
                         if (!ok) {
-                            ok = SetMonitorBrightness(phys, (DWORD)target);
+                            ok = SetMonitorBrightness(phys, (DWORD)target_bri);
                             err2 = ok ? 0 : GetLastError();
                         }
                         if (!ok) {
                             HANDLE fresh = NULL;
                             if (reacquire_physical_handle_locked(i, dev_name, phys_idx, gen, &fresh)) {
-                                ok = SetVCPFeature(fresh, 0x10, (DWORD)target);
-                                if (!ok) ok = SetMonitorBrightness(fresh, (DWORD)target);
+                                phys = fresh;
+                                ok = SetVCPFeature(fresh, 0x10, (DWORD)target_bri);
+                                if (!ok) ok = SetMonitorBrightness(fresh, (DWORD)target_bri);
                                 daemon_log("BrightnessWorker: reacquired handle=%p retry=%d", fresh, ok);
                             }
                         }
                         daemon_log("BrightnessWorker: mon[%d] phys=%p target=%d ok=%d (err1=%lu err2=%lu)",
-                                   i, phys, target, ok, err1, err2);
+                                   i, phys, target_bri, ok, err1, err2);
                         Sleep(30);
                     }
                 }
-                LeaveCriticalSection(&g_physLock);
+
+                if (!is_internal && has_phys && pending_con) {
+                    int new_con = 0;
+                    DWORD new_max = 100;
+                    bool updated = false;
+                    process_ddc_continuous_locked(i, &phys, dev_name, phys_idx, gen,
+                                                  0x12, "Contrast", true,
+                                                  has_con_cache, con_cached_val, con_max, con_last_ms,
+                                                  con_is_set, con_pending_val,
+                                                  &new_con, &new_max, &updated);
+                    if (updated) {
+                        EnterCriticalSection(&g_cs);
+                        if (InterlockedCompareExchange(&g_monitorGeneration, 0, 0) == gen && i < g_monitorCount) {
+                            g_extra[i].has_contrast_cache = true;
+                            g_extra[i].cached_contrast = new_con;
+                            g_extra[i].contrast_max = new_max;
+                            g_extra[i].last_contrast_ms = GetTickCount64();
+                        }
+                        LeaveCriticalSection(&g_cs);
+                    }
+                }
+
+                if (!is_internal && has_phys && pending_vol) {
+                    int new_vol = 0;
+                    DWORD new_max = 100;
+                    bool updated = false;
+                    process_ddc_continuous_locked(i, &phys, dev_name, phys_idx, gen,
+                                                  0x62, "Speaker Volume", false,
+                                                  has_vol_cache, vol_cached_val, vol_max, vol_last_ms,
+                                                  vol_is_set, vol_pending_val,
+                                                  &new_vol, &new_max, &updated);
+                    if (updated) {
+                        EnterCriticalSection(&g_cs);
+                        if (InterlockedCompareExchange(&g_monitorGeneration, 0, 0) == gen && i < g_monitorCount) {
+                            g_extra[i].has_volume_cache = true;
+                            g_extra[i].cached_volume = new_vol;
+                            g_extra[i].volume_max = new_max;
+                            g_extra[i].last_volume_ms = GetTickCount64();
+                        }
+                        LeaveCriticalSection(&g_cs);
+                    }
+                }
+
+                if (!is_internal && has_phys && pending_pwr) {
+                    int target_mode = pwr_val;
+                    if (target_mode < 1 || target_mode > 5) target_mode = 4;
+
+                    if (pwr_action == SHORTCUT_TOGGLE) {
+                        MC_VCP_CODE_TYPE pvct;
+                        DWORD cur = 0, vmax = 0;
+                        BOOL rok = GetVCPFeatureAndVCPFeatureReply(phys, 0xD6, &pvct, &cur, &vmax);
+                        if (!rok) {
+                            HANDLE fresh = NULL;
+                            if (reacquire_physical_handle_locked(i, dev_name, phys_idx, gen, &fresh)) {
+                                phys = fresh;
+                                rok = GetVCPFeatureAndVCPFeatureReply(phys, 0xD6, &pvct, &cur, &vmax);
+                            }
+                        }
+                        if (rok) {
+                            target_mode = (cur == 1) ? 4 : 1;
+                        } else if (has_pwr_cache) {
+                            target_mode = (pwr_cached == 1) ? 4 : 1;
+                        } else {
+                            target_mode = 4;
+                        }
+                    }
+
+                    BOOL ok = SetVCPFeature(phys, 0xD6, (DWORD)target_mode);
+                    if (!ok) {
+                        HANDLE fresh = NULL;
+                        if (reacquire_physical_handle_locked(i, dev_name, phys_idx, gen, &fresh)) {
+                            phys = fresh;
+                            ok = SetVCPFeature(phys, 0xD6, (DWORD)target_mode);
+                        }
+                    }
+                    daemon_log("BrightnessWorker: mon[%d] PowerMode (0xD6) mode=%d ok=%d", i, target_mode, ok);
+                    if (ok) {
+                        EnterCriticalSection(&g_cs);
+                        if (InterlockedCompareExchange(&g_monitorGeneration, 0, 0) == gen && i < g_monitorCount) {
+                            g_extra[i].has_power_cache = true;
+                            g_extra[i].cached_power = target_mode;
+                        }
+                        LeaveCriticalSection(&g_cs);
+                    }
+                    Sleep(30);
+                }
             }
+            LeaveCriticalSection(&g_physLock);
         }
     }
 
@@ -998,7 +1300,31 @@ bool brightness_set_by_hardware_id(const char *hardware_id, int brightness) {
     return false;
 }
 
-void brightness_adjust(const char *target_id, int action, int value) {
+static void queue_extra_continuous(bool *pending, bool *is_set, int *pending_val, int action, int value) {
+    if (action == SHORTCUT_SET_TO) {
+        int clamped = value;
+        if (clamped < 0) clamped = 0;
+        if (clamped > 100) clamped = 100;
+        *is_set = true;
+        *pending_val = clamped;
+        *pending = true;
+    } else {
+        int delta = (action == SHORTCUT_DECREASE) ? -value : value;
+        if (*pending) {
+            *pending_val += delta;
+            if (*is_set) {
+                if (*pending_val < 0) *pending_val = 0;
+                if (*pending_val > 100) *pending_val = 100;
+            }
+        } else {
+            *is_set = false;
+            *pending_val = delta;
+            *pending = true;
+        }
+    }
+}
+
+void brightness_adjust_feature(const char *target_id, int feature, int action, int value) {
     ensure_bri_locks();
     typedef struct {
         char hw_id[128];
@@ -1006,6 +1332,7 @@ void brightness_adjust(const char *target_id, int action, int value) {
     } AdjEvent;
     AdjEvent updated[MAX_APP_MONITORS];
     int updated_count = 0;
+    bool queued_any = false;
 
     EnterCriticalSection(&g_cs);
     bool match_all = (!target_id || !*target_id || _stricmp(target_id, "ALL") == 0);
@@ -1015,37 +1342,62 @@ void brightness_adjust(const char *target_id, int action, int value) {
             _stricmp(g_monitors[i].hardware_id, target_id) == 0 ||
             (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_id) == 0)) {
 
-            int cur = g_monitors[i].current_brightness;
-            int next = cur;
-            if (action == 0) next = cur + value;
-            else if (action == 1) next = cur - value;
-            else if (action == 2) next = value;
+            if (feature == DDC_FEATURE_BRIGHTNESS) {
+                int cur = g_monitors[i].current_brightness;
+                int next = ddc_compute_next_value(cur, action, value, 0, 100);
+                daemon_log("brightness_adjust: mon[%d] '%ls' %d -> %d", i, g_monitors[i].display_name, cur, next);
+                g_monitors[i].current_brightness = next;
+                g_targetBrightness[i] = next;
+                g_pendingWrite[i] = true;
 
-            if (next < 0) next = 0;
-            if (next > 100) next = 100;
-
-            daemon_log("brightness_adjust: mon[%d] '%ls' %d -> %d", i, g_monitors[i].display_name, cur, next);
-            g_monitors[i].current_brightness = next;
-            g_targetBrightness[i] = next;
-            g_pendingWrite[i] = true;
-
-            settings_copy_str(updated[updated_count].hw_id, sizeof(updated[updated_count].hw_id), g_monitors[i].hardware_id);
-            updated[updated_count].val = next;
-            updated_count++;
+                settings_copy_str(updated[updated_count].hw_id, sizeof(updated[updated_count].hw_id), g_monitors[i].hardware_id);
+                updated[updated_count].val = next;
+                updated_count++;
+                queued_any = true;
+            } else if (!g_monitors[i].is_internal && g_monitors[i].has_physical_handle) {
+                if (feature == DDC_FEATURE_CONTRAST) {
+                    queue_extra_continuous(&g_extra[i].pending_contrast,
+                                           &g_extra[i].contrast_is_set,
+                                           &g_extra[i].pending_contrast_val,
+                                           action, value);
+                    queued_any = true;
+                    daemon_log("brightness_adjust_feature: mon[%d] Contrast queued action=%d val=%d", i, action, value);
+                } else if (feature == DDC_FEATURE_VOLUME) {
+                    queue_extra_continuous(&g_extra[i].pending_volume,
+                                           &g_extra[i].volume_is_set,
+                                           &g_extra[i].pending_volume_val,
+                                           action, value);
+                    queued_any = true;
+                    daemon_log("brightness_adjust_feature: mon[%d] Volume queued action=%d val=%d", i, action, value);
+                } else if (feature == DDC_FEATURE_POWER_MODE) {
+                    g_extra[i].pending_power = true;
+                    g_extra[i].pending_power_action = action;
+                    g_extra[i].pending_power_val = (value >= 1 && value <= 5) ? value : 4;
+                    queued_any = true;
+                    daemon_log("brightness_adjust_feature: mon[%d] PowerMode queued action=%d val=%d", i, action, value);
+                }
+            }
         }
     }
-    if (updated_count == 0) {
-        daemon_log("brightness_adjust: NO monitor matched target_id='%s' (count=%d)",
-                   target_id ? target_id : "(null)", g_monitorCount);
-    } else {
+
+    if (!queued_any) {
+        daemon_log("brightness_adjust_feature: NO compatible monitor matched feature=%d target_id='%s' (count=%d)",
+                   feature, target_id ? target_id : "(null)", g_monitorCount);
+    } else if (g_hWriteEvent) {
         SetEvent(g_hWriteEvent);
     }
     LeaveCriticalSection(&g_cs);
 
-    flyout_update_values();
-    for (int u = 0; u < updated_count; u++) {
-        settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
+    if (updated_count > 0) {
+        flyout_update_values();
+        for (int u = 0; u < updated_count; u++) {
+            settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
+        }
     }
+}
+
+void brightness_adjust(const char *target_id, int action, int value) {
+    brightness_adjust_feature(target_id, DDC_FEATURE_BRIGHTNESS, action, value);
 }
 
 static int compare_known_views(const void *a, const void *b) {

@@ -257,6 +257,320 @@ int test_corrupted_json_fallback(void) {
     return 0;
 }
 
+int test_multimonitor_taskbar_engine(void) {
+    printf("[TEST] Multi-monitor taskbar geometry & decision logic...\n");
+    RECT pri = { 0, 0, 1920, 1080 };
+    RECT sec_upper = { 0, -1080, 1920, 0 };
+    RECT sec_right = { 1920, 0, 3840, 1080 };
+
+    TaskbarPosition pos = TASKBAR_POS_TOP;
+    bool is_show = false;
+    RECT out = { 0 };
+
+    /* Bottom shown & hidden on primary */
+    RECT tb_bot_show = { 0, 1032, 1920, 1080 };
+    ASSERT_TRUE(taskbar_compute_geometry(&tb_bot_show, &pri, &pos, &is_show, &out));
+    ASSERT_TRUE(pos == TASKBAR_POS_BOTTOM && is_show == true && out.top == 1032 && out.bottom == 1080);
+
+    RECT tb_bot_hide = { 0, 1078, 1920, 1118 };
+    ASSERT_TRUE(taskbar_compute_geometry(&tb_bot_hide, &pri, &pos, &is_show, &out));
+    ASSERT_TRUE(pos == TASKBAR_POS_BOTTOM && is_show == false && out.top == 1040 && out.bottom == 1080);
+
+    /* Top, Left, Right orientations */
+    RECT tb_top_hide = { 0, -38, 1920, 2 };
+    ASSERT_TRUE(taskbar_compute_geometry(&tb_top_hide, &pri, &pos, &is_show, &out));
+    ASSERT_TRUE(pos == TASKBAR_POS_TOP && is_show == false && out.top == 0 && out.bottom == 40);
+
+    RECT tb_left_show = { 0, 0, 64, 1080 };
+    ASSERT_TRUE(taskbar_compute_geometry(&tb_left_show, &pri, &pos, &is_show, &out));
+    ASSERT_TRUE(pos == TASKBAR_POS_LEFT && is_show == true && out.right == 64);
+
+    RECT tb_right_hide = { 3838, 0, 3878, 1080 };
+    ASSERT_TRUE(taskbar_compute_geometry(&tb_right_hide, &sec_right, &pos, &is_show, &out));
+    ASSERT_TRUE(pos == TASKBAR_POS_RIGHT && is_show == false && out.left == 3800 && out.right == 3840);
+
+    /* Stacked upper monitor hidden bottom taskbar extending 38px into primary */
+    RECT tb_upper_bot_hide = { 0, -2, 1920, 38 };
+    ASSERT_TRUE(taskbar_compute_geometry(&tb_upper_bot_hide, &sec_upper, &pos, &is_show, &out));
+    ASSERT_TRUE(pos == TASKBAR_POS_BOTTOM && is_show == false && out.top == -40 && out.bottom == 0);
+
+    /* Invalid zero-size rects rejected */
+    RECT bad_rect = { 0, 0, 0, 0 };
+    ASSERT_TRUE(!taskbar_compute_geometry(&bad_rect, &pri, &pos, &is_show, &out));
+
+    /* Multi-monitor show/hide coordination decision */
+    HMONITOR hMon1 = (HMONITOR)(INT_PTR)0x1001;
+    HMONITOR hMon2 = (HMONITOR)(INT_PTR)0x2002;
+    TaskbarInfo tbs[2];
+    memset(tbs, 0, sizeof(tbs));
+    tbs[0].monitor = hMon1;
+    tbs[0].is_primary = true;
+    tbs[0].is_show = false;
+    tbs[1].monitor = hMon2;
+    tbs[1].is_primary = false;
+    tbs[1].is_show = false;
+
+    /* Secondary clear, primary obscured -> show secondary */
+    bool want_show[2] = { false, true };
+    bool hover[2] = { false, false };
+    TaskbarMultiAction act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon1);
+    ASSERT_TRUE(act.send_show && !act.send_hide && act.show_monitor == hMon2);
+
+    /* Secondary currently shown & now obscured, primary hidden -> hide */
+    tbs[1].is_show = true;
+    want_show[1] = false;
+    act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon2);
+    ASSERT_TRUE(!act.send_show && act.send_hide);
+
+    /* Mouse hovering on secondary -> do nothing (never yank taskbar under cursor) */
+    hover[1] = true;
+    act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon1);
+    ASSERT_TRUE(!act.send_show && !act.send_hide);
+
+    /* Both clear, preferred is secondary -> prefer secondary */
+    hover[1] = false;
+    tbs[0].is_show = true;
+    tbs[1].is_show = false;
+    want_show[0] = true;
+    want_show[1] = true;
+    act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon2);
+    ASSERT_TRUE(act.send_show && !act.send_hide && act.show_monitor == hMon2);
+
+    /* Edge case: empty input */
+    act = taskbar_decide_multi_action(NULL, want_show, hover, 0, NULL);
+    ASSERT_TRUE(!act.send_show && !act.send_hide);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
+int test_ddc_features_and_rules(void) {
+    printf("[TEST] Extended DDC/CI features (Contrast, Volume, PowerMode) & scaling...\n");
+    /* Scaling roundtrip with non-100 VCP max (e.g., max=255 or max=64 or 0) */
+    ASSERT_TRUE(ddc_scale_from_raw(0, 255) == 0);
+    ASSERT_TRUE(ddc_scale_from_raw(255, 255) == 100);
+    ASSERT_TRUE(ddc_scale_from_raw(32, 64) == 50);
+    ASSERT_TRUE(ddc_scale_from_raw(10, 0) == 50); /* div-by-zero guard */
+    ASSERT_TRUE(ddc_scale_to_raw(0, 255) == 0);
+    ASSERT_TRUE(ddc_scale_to_raw(100, 255) == 255);
+    ASSERT_TRUE(ddc_scale_to_raw(-5, 100) == 0);
+    ASSERT_TRUE(ddc_scale_to_raw(150, 100) == 100);
+
+    /* Next-value computation & clamping */
+    ASSERT_TRUE(ddc_compute_next_value(95, SHORTCUT_INCREASE, 10, 0, 100) == 100);
+    ASSERT_TRUE(ddc_compute_next_value(5, SHORTCUT_DECREASE, 10, 0, 100) == 0);
+    ASSERT_TRUE(ddc_compute_next_value(80, SHORTCUT_SET_TO, 0, 0, 100) == 0);
+    ASSERT_TRUE(ddc_compute_next_value(1, SHORTCUT_SET_TO, 99, 1, 5) == 5);
+
+    /* Save + load roundtrip with Contrast, Volume, PowerMode + Toggle + SetTo 0 */
+    AppSettings orig;
+    settings_get_default(&orig);
+    orig.shortcut_count = 4;
+
+    settings_copy_str(orig.shortcuts[0].id, 64, "r-bri");
+    settings_copy_str(orig.shortcuts[0].accelerator, 128, "Ctrl+Alt+Up");
+    settings_copy_str(orig.shortcuts[0].target_monitor_id, 128, "ALL");
+    orig.shortcuts[0].feature = DDC_FEATURE_BRIGHTNESS;
+    orig.shortcuts[0].action = SHORTCUT_INCREASE;
+    orig.shortcuts[0].value = 10;
+    settings_copy_str(orig.shortcuts[0].unit, 16, "%");
+    orig.shortcuts[0].enabled = true;
+
+    settings_copy_str(orig.shortcuts[1].id, 64, "r-con");
+    settings_copy_str(orig.shortcuts[1].accelerator, 128, "Ctrl+Alt+Right");
+    settings_copy_str(orig.shortcuts[1].target_monitor_id, 128, "MON_EXT");
+    orig.shortcuts[1].feature = DDC_FEATURE_CONTRAST;
+    orig.shortcuts[1].action = SHORTCUT_SET_TO;
+    orig.shortcuts[1].value = 0; /* Edge case: explicit 0 */
+    settings_copy_str(orig.shortcuts[1].unit, 16, "%");
+    orig.shortcuts[1].enabled = true;
+
+    settings_copy_str(orig.shortcuts[2].id, 64, "r-vol");
+    settings_copy_str(orig.shortcuts[2].accelerator, 128, "Ctrl+Alt+Left");
+    settings_copy_str(orig.shortcuts[2].target_monitor_id, 128, "MON_EXT");
+    orig.shortcuts[2].feature = DDC_FEATURE_VOLUME;
+    orig.shortcuts[2].action = SHORTCUT_DECREASE;
+    orig.shortcuts[2].value = 5;
+    settings_copy_str(orig.shortcuts[2].unit, 16, "%");
+    orig.shortcuts[2].enabled = false;
+
+    settings_copy_str(orig.shortcuts[3].id, 64, "r-pwr");
+    settings_copy_str(orig.shortcuts[3].accelerator, 128, "Ctrl+Alt+P");
+    settings_copy_str(orig.shortcuts[3].target_monitor_id, 128, "MON_EXT");
+    orig.shortcuts[3].feature = DDC_FEATURE_POWER_MODE;
+    orig.shortcuts[3].action = SHORTCUT_TOGGLE;
+    orig.shortcuts[3].value = 4;
+    settings_copy_str(orig.shortcuts[3].unit, 16, "");
+    orig.shortcuts[3].enabled = true;
+
+    ASSERT_TRUE(settings_save(&orig));
+    AppSettings loaded;
+    ASSERT_TRUE(settings_load(&loaded));
+    ASSERT_TRUE(loaded.shortcut_count == 4);
+    ASSERT_TRUE(loaded.shortcuts[0].feature == DDC_FEATURE_BRIGHTNESS);
+    ASSERT_TRUE(loaded.shortcuts[1].feature == DDC_FEATURE_CONTRAST);
+    ASSERT_TRUE(loaded.shortcuts[1].action == SHORTCUT_SET_TO && loaded.shortcuts[1].value == 0);
+    ASSERT_TRUE(loaded.shortcuts[2].feature == DDC_FEATURE_VOLUME && loaded.shortcuts[2].enabled == false);
+    ASSERT_TRUE(loaded.shortcuts[3].feature == DDC_FEATURE_POWER_MODE && loaded.shortcuts[3].action == SHORTCUT_TOGGLE);
+
+    /* Legacy JSON omitting Feature defaults to Brightness */
+    wchar_t path[MAX_PATH];
+    settings_get_path(path, MAX_PATH);
+    FILE *f = _wfopen(path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("{\"BrightnessShortcuts\":[{\"Id\":\"legacy\",\"Accelerator\":\"Ctrl+Up\",\"TargetMonitorId\":\"ALL\",\"Action\":\"Increase\",\"Value\":10,\"Unit\":\"%\",\"Enabled\":true}]}", f);
+    fclose(f);
+    ASSERT_TRUE(settings_load(&loaded));
+    ASSERT_TRUE(loaded.shortcut_count == 1);
+    ASSERT_TRUE(loaded.shortcuts[0].feature == DDC_FEATURE_BRIGHTNESS);
+    ASSERT_TRUE(loaded.shortcuts[0].action == SHORTCUT_INCREASE);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
+int test_custom_color_matrices(void) {
+    printf("[TEST] Custom 5x5 color matrices (JSON, lookup, validation, edge cases)...\n");
+    AppSettings s;
+    settings_get_default(&s);
+    s.custom_matrix_count = 1;
+    settings_copy_str(s.custom_matrices[0].name, 64, "WarmAmber");
+    memset(s.custom_matrices[0].matrix, 0, sizeof(s.custom_matrices[0].matrix));
+    s.custom_matrices[0].matrix[0][0] = 1.0f;
+    s.custom_matrices[0].matrix[1][1] = 0.82f;
+    s.custom_matrices[0].matrix[2][2] = 0.55f;
+    s.custom_matrices[0].matrix[3][3] = 1.0f;
+    s.custom_matrices[0].matrix[4][0] = 0.05f;
+    s.custom_matrices[0].matrix[4][4] = 1.0f;
+    settings_copy_str(s.active_color_effect, 64, "WarmAmber");
+
+    ASSERT_TRUE(settings_save(&s));
+    AppSettings loaded;
+    ASSERT_TRUE(settings_load(&loaded));
+    ASSERT_TRUE(loaded.custom_matrix_count == 1);
+    ASSERT_STR_EQ(loaded.custom_matrices[0].name, "WarmAmber");
+    ASSERT_STR_EQ(loaded.active_color_effect, "WarmAmber");
+    ASSERT_FLOAT_NEAR(loaded.custom_matrices[0].matrix[1][1], 0.82f);
+    ASSERT_FLOAT_NEAR(loaded.custom_matrices[0].matrix[2][2], 0.55f);
+    ASSERT_FLOAT_NEAR(loaded.custom_matrices[0].matrix[4][0], 0.05f);
+
+    MAGCOLOREFFECT fx;
+    mag_get_matrix_for_settings("WarmAmber", &loaded, &fx);
+    ASSERT_FLOAT_NEAR(fx.transform[1][1], 0.82f);
+    ASSERT_FLOAT_NEAR(fx.transform[2][2], 0.55f);
+    ASSERT_FLOAT_NEAR(fx.transform[4][0], 0.05f);
+
+    /* Builtin takes precedence and Unknown falls back to Identity */
+    ASSERT_TRUE(mag_is_builtin_effect("Negative"));
+    ASSERT_TRUE(!mag_is_builtin_effect("WarmAmber"));
+    mag_get_matrix_for_settings("DoesNotExist", &loaded, &fx);
+    ASSERT_FLOAT_NEAR(fx.transform[0][0], 1.0f);
+    ASSERT_FLOAT_NEAR(fx.transform[4][0], 0.0f);
+
+    /* Flat 25-float matrix array & malformed/builtin-collision rejection */
+    wchar_t path[MAX_PATH];
+    settings_get_path(path, MAX_PATH);
+    FILE *f = _wfopen(path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("{\"ActiveColorEffect\":\"FlatCustom\",\"CustomColorMatrices\":["
+          "{\"Name\":\"Negative\",\"Matrix\":[1,0,0,0,0, 0,1,0,0,0, 0,0,1,0,0, 0,0,0,1,0, 0,0,0,0,1]},"
+          "{\"Name\":\"BadCount\",\"Matrix\":[1,2,3]},"
+          "{\"Name\":\"FlatCustom\",\"Matrix\":[0.9,0,0,0,0, 0,0.8,0,0,0, 0,0,0.7,0,0, 0,0,0,1,0, 0,0,0,0,1]}"
+          "]}", f);
+    fclose(f);
+    ASSERT_TRUE(settings_load(&loaded));
+    ASSERT_TRUE(loaded.custom_matrix_count == 1);
+    ASSERT_STR_EQ(loaded.custom_matrices[0].name, "FlatCustom");
+    ASSERT_FLOAT_NEAR(loaded.custom_matrices[0].matrix[0][0], 0.9f);
+    ASSERT_FLOAT_NEAR(loaded.custom_matrices[0].matrix[2][2], 0.7f);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
+int test_preferences_export_import(void) {
+    printf("[TEST] Preferences export & import roundtrip + invalid-file rejection...\n");
+    wchar_t temp_dir[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, temp_dir);
+    ASSERT_TRUE(n > 0 && n < MAX_PATH - 64);
+
+    wchar_t export_path[MAX_PATH], bad_path[MAX_PATH], empty_path[MAX_PATH], empty_obj_path[MAX_PATH];
+    swprintf(export_path, MAX_PATH, L"%lsstpp_unit_export.json", temp_dir);
+    swprintf(bad_path, MAX_PATH, L"%lsstpp_unit_bad.json", temp_dir);
+    swprintf(empty_path, MAX_PATH, L"%lsstpp_unit_empty.json", temp_dir);
+    swprintf(empty_obj_path, MAX_PATH, L"%lsstpp_unit_empty_obj.json", temp_dir);
+
+    AppSettings src;
+    settings_get_default(&src);
+    src.auto_mode = AUTO_MODE_NONE;
+    src.large_screen_threshold = 34.5;
+    src.is_negative_enabled = true;
+    src.click_action = CLICK_ACTION_TOGGLE_AUTO_MODE;
+    src.use_points_for_brightness = true;
+    src.custom_matrix_count = 1;
+    settings_copy_str(src.custom_matrices[0].name, 64, "ExportedFX");
+    src.custom_matrices[0].matrix[0][0] = 0.5f;
+    src.custom_matrices[0].matrix[1][1] = 0.5f;
+    src.custom_matrices[0].matrix[2][2] = 0.5f;
+    src.custom_matrices[0].matrix[3][3] = 1.0f;
+    src.custom_matrices[0].matrix[4][4] = 1.0f;
+    settings_copy_str(src.active_color_effect, 64, "ExportedFX");
+    src.shortcut_count = 1;
+    settings_copy_str(src.shortcuts[0].id, 64, "exp-1");
+    settings_copy_str(src.shortcuts[0].accelerator, 128, "Ctrl+Alt+V");
+    settings_copy_str(src.shortcuts[0].target_monitor_id, 128, "ALL");
+    src.shortcuts[0].feature = DDC_FEATURE_VOLUME;
+    src.shortcuts[0].action = SHORTCUT_INCREASE;
+    src.shortcuts[0].value = 8;
+    settings_copy_str(src.shortcuts[0].unit, 16, "pts");
+    src.shortcuts[0].enabled = true;
+
+    ASSERT_TRUE(settings_export_to_file(&src, export_path));
+
+    AppSettings imported;
+    char err[256];
+    ASSERT_TRUE(settings_import_from_file(export_path, &imported, err, sizeof(err)));
+    ASSERT_TRUE(imported.auto_mode == AUTO_MODE_NONE);
+    ASSERT_TRUE(imported.is_negative_enabled == true);
+    ASSERT_TRUE(imported.click_action == CLICK_ACTION_TOGGLE_AUTO_MODE);
+    ASSERT_TRUE(imported.use_points_for_brightness == true);
+    ASSERT_TRUE(imported.custom_matrix_count == 1);
+    ASSERT_STR_EQ(imported.custom_matrices[0].name, "ExportedFX");
+    ASSERT_STR_EQ(imported.active_color_effect, "ExportedFX");
+    ASSERT_TRUE(imported.shortcut_count == 1 && imported.shortcuts[0].feature == DDC_FEATURE_VOLUME);
+
+    /* Reject unrelated valid JSON */
+    FILE *f = _wfopen(bad_path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("{\"unrelated_key\": 123}", f);
+    fclose(f);
+    ASSERT_TRUE(!settings_import_from_file(bad_path, &imported, err, sizeof(err)));
+
+    /* Reject empty object JSON */
+    f = _wfopen(empty_obj_path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("{}", f);
+    fclose(f);
+    ASSERT_TRUE(!settings_import_from_file(empty_obj_path, &imported, err, sizeof(err)));
+
+    /* Reject empty file and missing file */
+    f = _wfopen(empty_path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fclose(f);
+    ASSERT_TRUE(!settings_import_from_file(empty_path, &imported, err, sizeof(err)));
+
+    wchar_t missing_path[MAX_PATH];
+    swprintf(missing_path, MAX_PATH, L"%lsstpp_unit_does_not_exist_999.json", temp_dir);
+    ASSERT_TRUE(!settings_import_from_file(missing_path, &imported, err, sizeof(err)));
+
+    DeleteFileW(export_path);
+    DeleteFileW(bad_path);
+    DeleteFileW(empty_path);
+    DeleteFileW(empty_obj_path);
+    printf("  -> PASS\n");
+    return 0;
+}
+
 int main(void) {
     printf("===========================================\n");
     printf("SmartTaskbar++ Pure Win32 Unit Tests\n");
@@ -276,6 +590,10 @@ int main(void) {
     res |= test_settings_save_and_load();
     res |= test_empty_json_handling();
     res |= test_corrupted_json_fallback();
+    res |= test_multimonitor_taskbar_engine();
+    res |= test_ddc_features_and_rules();
+    res |= test_custom_color_matrices();
+    res |= test_preferences_export_import();
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);

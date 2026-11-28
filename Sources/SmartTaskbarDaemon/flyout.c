@@ -18,11 +18,11 @@ void settings_ui_refresh(void);
 
 #define FLYOUT_CLASS_NAME  L"SmartTaskbar_Brightness_Flyout_Class"
 #define SUBMENU_CLASS_NAME L"SmartTaskbar_Submenu_Flyout_Class"
-#define MAX_MENU_ROWS      24
+#define MAX_MENU_ROWS      48
 
 typedef struct {
     UINT id;
-    wchar_t text[48];
+    wchar_t text[72];
     bool is_separator;
     bool is_checked;
     bool is_bold;
@@ -138,9 +138,9 @@ static void clear_controls(void) {
     g_controlCount = 0;
 }
 
-static void add_menu_row(MenuRow *rows, int *count, UINT id, const wchar_t *text,
-                         bool is_sep, bool is_checked, bool is_bold, bool has_submenu,
-                         int width, int *curY, UINT dpi) {
+static void add_menu_row_h(MenuRow *rows, int *count, UINT id, const wchar_t *text,
+                           bool is_sep, bool is_checked, bool is_bold, bool has_submenu,
+                           int width, int *curY, UINT dpi, int itemDipH) {
     if (*count >= MAX_MENU_ROWS) return;
     MenuRow *r = &rows[*count];
     memset(r, 0, sizeof(MenuRow));
@@ -153,7 +153,7 @@ static void add_menu_row(MenuRow *rows, int *count, UINT id, const wchar_t *text
         wcsncpy(r->text, text, (sizeof(r->text) / sizeof(wchar_t)) - 1);
     }
 
-    int rowH = is_sep ? ui_dip(9, dpi) : ui_dip(32, dpi);
+    int rowH = is_sep ? ui_dip(9, dpi) : ui_dip(itemDipH, dpi);
     int insetX = ui_dip(5, dpi);
     r->rect.left = insetX;
     r->rect.top = *curY;
@@ -162,6 +162,12 @@ static void add_menu_row(MenuRow *rows, int *count, UINT id, const wchar_t *text
 
     *curY += rowH;
     (*count)++;
+}
+
+static void add_menu_row(MenuRow *rows, int *count, UINT id, const wchar_t *text,
+                         bool is_sep, bool is_checked, bool is_bold, bool has_submenu,
+                         int width, int *curY, UINT dpi) {
+    add_menu_row_h(rows, count, id, text, is_sep, is_checked, is_bold, has_submenu, width, curY, dpi, 32);
 }
 
 static int hit_test_rows(const MenuRow *rows, int count, POINT pt) {
@@ -288,17 +294,43 @@ static void submenu_hide(void) {
 static void build_submenu_rows(int width, UINT dpi) {
     g_subRowCount = 0;
     int curY = ui_dip(6, dpi);
-    bool enabled = g_settings ? g_settings->is_negative_enabled : false;
-    const char *activeEff = g_settings ? g_settings->active_color_effect : "";
+    bool enabled = false;
+    char activeEff[64] = "";
+    CustomColorMatrix customs[MAX_CUSTOM_MATRICES];
+    int customCount = 0;
 
-    add_menu_row(g_subRows, &g_subRowCount, IDM_EFFECT_TOGGLE, L"Enabled", false, enabled, true, false, width, &curY, dpi);
-    add_menu_row(g_subRows, &g_subRowCount, 0, NULL, true, false, false, false, width, &curY, dpi);
+    if (g_settings) {
+        settings_lock();
+        enabled = g_settings->is_negative_enabled;
+        settings_copy_str(activeEff, sizeof(activeEff), g_settings->active_color_effect);
+        customCount = g_settings->custom_matrix_count;
+        if (customCount > MAX_CUSTOM_MATRICES) customCount = MAX_CUSTOM_MATRICES;
+        if (customCount > 0) {
+            memcpy(customs, g_settings->custom_matrices, sizeof(CustomColorMatrix) * (size_t)customCount);
+        }
+        settings_unlock();
+    }
+
+    int itemDipH = (customCount > 6) ? 26 : 32;
+    add_menu_row_h(g_subRows, &g_subRowCount, IDM_EFFECT_TOGGLE, L"Enabled", false, enabled, true, false, width, &curY, dpi, itemDipH);
+    add_menu_row_h(g_subRows, &g_subRowCount, 0, NULL, true, false, false, false, width, &curY, dpi, itemDipH);
 
     int numEffects = (int)(sizeof(g_effectDefs) / sizeof(g_effectDefs[0]));
     for (int i = 0; i < numEffects; i++) {
-        bool checked = (strcmp(activeEff, g_effectDefs[i].effect_name) == 0);
-        add_menu_row(g_subRows, &g_subRowCount, g_effectDefs[i].id, g_effectDefs[i].title,
-                     false, checked, false, false, width, &curY, dpi);
+        bool checked = (_stricmp(activeEff, g_effectDefs[i].effect_name) == 0);
+        add_menu_row_h(g_subRows, &g_subRowCount, g_effectDefs[i].id, g_effectDefs[i].title,
+                       false, checked, false, false, width, &curY, dpi, itemDipH);
+    }
+
+    if (customCount > 0) {
+        add_menu_row_h(g_subRows, &g_subRowCount, 0, NULL, true, false, false, false, width, &curY, dpi, itemDipH);
+        for (int i = 0; i < customCount; i++) {
+            wchar_t titleW[72];
+            utf8_to_wide(customs[i].name, titleW, 72);
+            bool checked = (_stricmp(activeEff, customs[i].name) == 0);
+            add_menu_row_h(g_subRows, &g_subRowCount, (UINT)(IDM_EFFECT_CUSTOM_BASE + i), titleW,
+                           false, checked, false, false, width, &curY, dpi, itemDipH);
+        }
     }
 }
 
@@ -408,13 +440,10 @@ static void execute_menu_command(UINT cmd) {
                 settings_lock();
                 g_settings->is_negative_enabled = !g_settings->is_negative_enabled;
                 bool enabled = g_settings->is_negative_enabled;
-                char eff[64];
-                strncpy(eff, g_settings->active_color_effect, sizeof(eff) - 1);
-                eff[sizeof(eff) - 1] = '\0';
                 AppSettings snap = *g_settings;
                 settings_unlock();
 
-                if (enabled) mag_apply_effect(eff);
+                if (enabled) mag_apply_effect_with_settings(snap.active_color_effect, &snap);
                 else mag_restore_default();
 
                 settings_save(&snap);
@@ -432,6 +461,28 @@ static void execute_menu_command(UINT cmd) {
             break;
 
         default: {
+            if (cmd >= IDM_EFFECT_CUSTOM_BASE && cmd < IDM_EFFECT_CUSTOM_BASE + MAX_CUSTOM_MATRICES && g_settings) {
+                int cidx = (int)(cmd - IDM_EFFECT_CUSTOM_BASE);
+                settings_lock();
+                bool valid = (cidx >= 0 && cidx < g_settings->custom_matrix_count);
+                AppSettings snap;
+                if (valid) {
+                    settings_copy_str(g_settings->active_color_effect,
+                                      sizeof(g_settings->active_color_effect),
+                                      g_settings->custom_matrices[cidx].name);
+                    g_settings->is_negative_enabled = true;
+                    snap = *g_settings;
+                }
+                settings_unlock();
+
+                if (valid) {
+                    mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+                    settings_save(&snap);
+                    settings_ui_refresh();
+                }
+                break;
+            }
+
             int numEffects = (int)(sizeof(g_effectDefs) / sizeof(g_effectDefs[0]));
             for (int i = 0; i < numEffects; i++) {
                 if (g_effectDefs[i].id == cmd && g_settings) {
@@ -443,7 +494,7 @@ static void execute_menu_command(UINT cmd) {
                     AppSettings snap = *g_settings;
                     settings_unlock();
 
-                    mag_apply_effect(snap.active_color_effect);
+                    mag_apply_effect_with_settings(snap.active_color_effect, &snap);
                     settings_save(&snap);
                     settings_ui_refresh();
                     break;

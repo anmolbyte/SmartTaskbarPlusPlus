@@ -2,7 +2,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <shellapi.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +46,13 @@ void daemon_log(const char *fmt, ...);
 
 #define IDC_CLR_ENABLE           2001
 #define IDC_CLR_THEME_LIST       2002
+#define IDC_CLR_NEW_CUSTOM       2003
+#define IDC_CLR_CLONE_CUSTOM     2004
+#define IDC_CLR_DEL_CUSTOM       2005
+#define IDC_CLR_MAT_NAME         2006
+#define IDC_CLR_MAT_SAVE         2007
+#define IDC_CLR_MAT_RESET        2008
+#define IDC_CLR_CELL_BASE        2100
 
 #define IDC_BRI_UNIT_COMBO       3001
 #define IDC_BRI_ADD_HOTKEY       3002
@@ -61,11 +70,22 @@ void daemon_log(const char *fmt, ...);
 #define IDC_HK_VAL_BASE          3800
 #define IDC_HK_UPDOWN_BASE       3880
 #define IDC_HK_UNIT_BASE         3950
+#define IDC_HK_FEATURE_BASE      4100
+#define IDC_HK_POWER_BASE        4200
 
 #define IDC_UPD_AUTO_CHECK       5001
 #define IDC_UPD_FREQ_COMBO       5002
 #define IDC_UPD_CHECK_NOW        5003
 #define IDC_UPD_LAST_LABEL       5004
+
+#define IDC_IMP_EXPORT_BTN       6001
+#define IDC_IMP_IMPORT_BTN       6002
+#define IDC_IMP_RESET_BTN        6003
+#define IDC_IMP_OPEN_DIR         6004
+#define IDC_IMP_STATUS           6005
+#define IDC_IMP_PATH_EDIT        6006
+
+#define NUM_SETTINGS_TABS        5
 
 typedef struct {
     char hardware_id[128];
@@ -83,11 +103,13 @@ typedef struct {
     HWND hClearBtn;
     HWND hStatusLabel;
     HWND hDeleteBtn;
+    HWND hFeatureCombo;
     HWND hTargetCombo;
     HWND hActionCombo;
     HWND hValEdit;
     HWND hUpDown;
     HWND hUnitCombo;
+    HWND hPowerCombo;
     char target_ids[MAX_KNOWN_MONITORS + 3][128];
     int target_count;
 } HotkeyCardCtrls;
@@ -96,27 +118,12 @@ typedef struct {
     RECT card_rect;
 } PaintedCardRect;
 
-static const char * const g_themeNames[] = {
-    "Negative",
-    "GrayScale",
-    "Sepia",
-    "Red",
-    "HueShift180",
-    "NegativeGrayScale",
-    "NegativeSepia",
-    "NegativeRed",
-    "NegativeHueShift180",
-    "NegativeHueShift180Variation1",
-    "NegativeHueShift180Variation2",
-    "NegativeHueShift180Variation3",
-    "NegativeHueShift180Variation4"
-};
-
-static const wchar_t * const g_tabTitles[4] = {
+static const wchar_t * const g_tabTitles[NUM_SETTINGS_TABS] = {
     L"General",
     L"Color Effects",
     L"Brightness",
-    L"Updates"
+    L"Updates",
+    L"Import / Export"
 };
 
 static HINSTANCE g_hInstance = NULL;
@@ -163,10 +170,22 @@ static HWND g_hThreshSlider = NULL;
 static HWND g_hDetectCombo = NULL;
 static HWND g_hClrEnableCheck = NULL;
 static HWND g_hClrThemeList = NULL;
+static HWND g_hClrNewBtn = NULL;
+static HWND g_hClrCloneBtn = NULL;
+static HWND g_hClrDelBtn = NULL;
+static HWND g_hClrMatName = NULL;
+static HWND g_hClrMatSaveBtn = NULL;
+static HWND g_hClrMatResetBtn = NULL;
+static HWND g_hClrCells[5][5];
+static int g_clrListCustomIdx = -1; /* -1 if built-in selected, else 0..custom_matrix_count-1 */
+static int g_clrCachedCustomCount = -1;
 static HWND g_hUpdCheckBtn = NULL;
 static HWND g_hUpdLastLabel = NULL;
 static HWND g_hUpdAutoCheck = NULL;
 static HWND g_hUpdFreqCombo = NULL;
+static HWND g_hImpStatusLabel = NULL;
+static wchar_t g_impStatusText[512] = L"Ready to export or import preferences.";
+static bool g_impStatusIsError = false;
 
 static void settings_save_locked_snapshot(void) {
     if (!g_settings) return;
@@ -528,10 +547,18 @@ static void destroy_all_page_children(void) {
     g_hDetectCombo = NULL;
     g_hClrEnableCheck = NULL;
     g_hClrThemeList = NULL;
+    g_hClrNewBtn = NULL;
+    g_hClrCloneBtn = NULL;
+    g_hClrDelBtn = NULL;
+    g_hClrMatName = NULL;
+    g_hClrMatSaveBtn = NULL;
+    g_hClrMatResetBtn = NULL;
+    memset(g_hClrCells, 0, sizeof(g_hClrCells));
     g_hUpdCheckBtn = NULL;
     g_hUpdLastLabel = NULL;
     g_hUpdAutoCheck = NULL;
     g_hUpdFreqCombo = NULL;
+    g_hImpStatusLabel = NULL;
 }
 
 static int find_rule_index_by_id(const char *rule_id) {
@@ -721,44 +748,179 @@ static void build_general_page(int pageW) {
     g_contentHeight = y + g_scrollY;
 }
 
+static void populate_matrix_editor(const char *effect_name, int custom_idx, const AppSettings *snap) {
+    g_clrListCustomIdx = custom_idx;
+    bool is_custom = (custom_idx >= 0 && snap && custom_idx < snap->custom_matrix_count);
+
+    MAGCOLOREFFECT eff;
+    mag_get_matrix_for_settings(effect_name, snap, &eff);
+
+    if (g_hClrMatName) {
+        wchar_t nameW[64] = L"";
+        if (effect_name) utf8_to_wide(effect_name, nameW, 64);
+        SetWindowTextW(g_hClrMatName, nameW);
+        SendMessageW(g_hClrMatName, EM_SETREADONLY, is_custom ? FALSE : TRUE, 0);
+    }
+
+    for (int r = 0; r < 5; r++) {
+        for (int c = 0; c < 5; c++) {
+            if (!g_hClrCells[r][c]) continue;
+            float v = eff.transform[r][c];
+            if (fabsf(v) < 0.00001f) v = 0.0f;
+            wchar_t vbuf[32];
+            swprintf(vbuf, 32, L"%.4g", (double)v);
+            SetWindowTextW(g_hClrCells[r][c], vbuf);
+            SendMessageW(g_hClrCells[r][c], EM_SETREADONLY, is_custom ? FALSE : TRUE, 0);
+            InvalidateRect(g_hClrCells[r][c], NULL, TRUE);
+        }
+    }
+
+    if (g_hClrMatName) InvalidateRect(g_hClrMatName, NULL, TRUE);
+    if (g_hClrDelBtn) EnableWindow(g_hClrDelBtn, is_custom ? TRUE : FALSE);
+    if (g_hClrMatSaveBtn) EnableWindow(g_hClrMatSaveBtn, is_custom ? TRUE : FALSE);
+    if (g_hClrMatResetBtn) EnableWindow(g_hClrMatResetBtn, is_custom ? TRUE : FALSE);
+}
+
 static void build_color_page(int pageW) {
     int padX = ui_dip(24, g_dpi);
     int y = ui_dip(18, g_dpi) - g_scrollY;
     int colW = pageW - padX * 2;
+    if (colW < ui_dip(520, g_dpi)) colW = ui_dip(520, g_dpi);
 
     settings_lock();
-    bool neg = g_settings->is_negative_enabled;
-    char eff[64];
-    strncpy(eff, g_settings->active_color_effect, sizeof(eff) - 1);
-    eff[sizeof(eff) - 1] = '\0';
+    AppSettings snap = *g_settings;
     settings_unlock();
 
+    g_clrCachedCustomCount = snap.custom_matrix_count;
+
     make_label(g_hPageWnd, L"Screen Inversion", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
-    y += ui_dip(32, g_dpi);
-
-    g_hClrEnableCheck = make_checkbox(g_hPageWnd, L"Enable Color Transformation",
-                                      padX, y, colW, ui_dip(24, g_dpi), IDC_CLR_ENABLE, neg);
-    y += ui_dip(40, g_dpi);
-
-    make_label(g_hPageWnd, L"Active Theme", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(30, g_dpi);
 
+    g_hClrEnableCheck = make_checkbox(g_hPageWnd, L"Enable Color Transformation",
+                                      padX, y, colW, ui_dip(24, g_dpi), IDC_CLR_ENABLE, snap.is_negative_enabled);
+    y += ui_dip(34, g_dpi);
+
+    make_label(g_hPageWnd, L"Active Theme & Custom Matrices", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(28, g_dpi);
+
+    int listW = ui_dip(330, g_dpi);
+    int listH = ui_dip(185, g_dpi);
     g_hClrThemeList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | WS_VSCROLL | LBS_NOINTEGRALHEIGHT,
-                                      padX, y, ui_dip(420, g_dpi), ui_dip(310, g_dpi),
+                                      padX, y, listW, listH,
                                       g_hPageWnd, (HMENU)IDC_CLR_THEME_LIST, g_hInstance, NULL);
     SendMessageW(g_hClrThemeList, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
 
-    int numThemes = (int)(sizeof(g_themeNames) / sizeof(g_themeNames[0]));
+    int builtinCount = mag_get_builtin_count();
     int selIdx = 0;
-    for (int i = 0; i < numThemes; i++) {
+    int selCustomIdx = -1;
+    for (int i = 0; i < builtinCount; i++) {
+        const char *bname = mag_get_builtin_name(i);
         wchar_t tw[64];
-        utf8_to_wide(g_themeNames[i], tw, 64);
+        utf8_to_wide(bname, tw, 64);
         SendMessageW(g_hClrThemeList, LB_ADDSTRING, 0, (LPARAM)tw);
-        if (_stricmp(eff, g_themeNames[i]) == 0) selIdx = i;
+        if (_stricmp(snap.active_color_effect, bname) == 0) {
+            selIdx = i;
+            selCustomIdx = -1;
+        }
+    }
+    for (int i = 0; i < snap.custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
+        wchar_t cw[64], itemW[96];
+        utf8_to_wide(snap.custom_matrices[i].name, cw, 64);
+        swprintf(itemW, 96, L"[Custom] %ls", cw);
+        SendMessageW(g_hClrThemeList, LB_ADDSTRING, 0, (LPARAM)itemW);
+        if (_stricmp(snap.active_color_effect, snap.custom_matrices[i].name) == 0) {
+            selIdx = builtinCount + i;
+            selCustomIdx = i;
+        }
     }
     SendMessageW(g_hClrThemeList, LB_SETCURSEL, (WPARAM)selIdx, 0);
-    y += ui_dip(330, g_dpi);
+
+    int btnX = padX + listW + ui_dip(16, g_dpi);
+    int btnW = ui_dip(155, g_dpi);
+    int btnH = ui_dip(30, g_dpi);
+
+    g_hClrNewBtn = CreateWindowExW(0, L"BUTTON", L"+ New Custom",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                   btnX, y, btnW, btnH,
+                                   g_hPageWnd, (HMENU)IDC_CLR_NEW_CUSTOM, g_hInstance, NULL);
+    SendMessageW(g_hClrNewBtn, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+
+    g_hClrCloneBtn = CreateWindowExW(0, L"BUTTON", L"Clone Selected",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     btnX, y + ui_dip(38, g_dpi), btnW, btnH,
+                                     g_hPageWnd, (HMENU)IDC_CLR_CLONE_CUSTOM, g_hInstance, NULL);
+    SendMessageW(g_hClrCloneBtn, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+
+    g_hClrDelBtn = CreateWindowExW(0, L"BUTTON", L"Delete Custom",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                   btnX, y + ui_dip(76, g_dpi), btnW, btnH,
+                                   g_hPageWnd, (HMENU)IDC_CLR_DEL_CUSTOM, g_hInstance, NULL);
+    SendMessageW(g_hClrDelBtn, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+
+    make_label(g_hPageWnd, L"Built-in presets are read-only. Clone any preset or create a new custom 5x5 matrix.",
+               btnX, y + ui_dip(116, g_dpi), colW - (btnX - padX), ui_dip(68, g_dpi), g_fSmall, 0, 0);
+
+    y += listH + ui_dip(18, g_dpi);
+
+    make_label(g_hPageWnd, L"5x5 Color Transformation Matrix", padX, y, colW, ui_dip(24, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(28, g_dpi);
+
+    make_label(g_hPageWnd, L"Name:", padX, y + ui_dip(4, g_dpi), ui_dip(48, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hClrMatName = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                    padX + ui_dip(52, g_dpi), y, ui_dip(220, g_dpi), ui_dip(25, g_dpi),
+                                    g_hPageWnd, (HMENU)IDC_CLR_MAT_NAME, g_hInstance, NULL);
+    SendMessageW(g_hClrMatName, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    SendMessageW(g_hClrMatName, EM_LIMITTEXT, 60, 0);
+
+    g_hClrMatSaveBtn = CreateWindowExW(0, L"BUTTON", L"Save Matrix",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                       padX + ui_dip(284, g_dpi), y - ui_dip(1, g_dpi), ui_dip(116, g_dpi), ui_dip(27, g_dpi),
+                                       g_hPageWnd, (HMENU)IDC_CLR_MAT_SAVE, g_hInstance, NULL);
+    SendMessageW(g_hClrMatSaveBtn, WM_SETFONT, (WPARAM)g_fBold, FALSE);
+
+    g_hClrMatResetBtn = CreateWindowExW(0, L"BUTTON", L"Identity",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        padX + ui_dip(408, g_dpi), y - ui_dip(1, g_dpi), ui_dip(92, g_dpi), ui_dip(27, g_dpi),
+                                        g_hPageWnd, (HMENU)IDC_CLR_MAT_RESET, g_hInstance, NULL);
+    SendMessageW(g_hClrMatResetBtn, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+    y += ui_dip(34, g_dpi);
+
+    int rowLblW = ui_dip(54, g_dpi);
+    int cellW = ui_dip(82, g_dpi);
+    int cellGap = ui_dip(8, g_dpi);
+    int cellH = ui_dip(24, g_dpi);
+    static const wchar_t * const colHdrs[5] = { L"R", L"G", L"B", L"A", L"W" };
+    static const wchar_t * const rowHdrs[5] = { L"Row R", L"Row G", L"Row B", L"Row A", L"Offset" };
+
+    for (int c = 0; c < 5; c++) {
+        int cx = padX + rowLblW + c * (cellW + cellGap);
+        make_label(g_hPageWnd, colHdrs[c], cx, y, cellW, ui_dip(18, g_dpi), g_fSmall, 0, SS_CENTER);
+    }
+    y += ui_dip(20, g_dpi);
+
+    for (int r = 0; r < 5; r++) {
+        make_label(g_hPageWnd, rowHdrs[r], padX, y + ui_dip(3, g_dpi), rowLblW - ui_dip(4, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+        for (int c = 0; c < 5; c++) {
+            int cx = padX + rowLblW + c * (cellW + cellGap);
+            UINT cid = (UINT)(IDC_CLR_CELL_BASE + r * 5 + c);
+            g_hClrCells[r][c] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0",
+                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_CENTER,
+                                                cx, y, cellW, cellH,
+                                                g_hPageWnd, (HMENU)(UINT_PTR)cid, g_hInstance, NULL);
+            SendMessageW(g_hClrCells[r][c], WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+        }
+        y += ui_dip(29, g_dpi);
+    }
+
+    y += ui_dip(4, g_dpi);
+    make_label(g_hPageWnd, L"Output [R',G',B',A',1] = [R,G,B,A,1] * M. Offset row shifts RGB brightness/inversion.",
+               padX, y, colW, ui_dip(32, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(38, g_dpi);
+
+    const char *initEff = (selCustomIdx >= 0) ? snap.custom_matrices[selCustomIdx].name : mag_get_builtin_name(selIdx);
+    populate_matrix_editor(initEff ? initEff : "Negative", selCustomIdx, &snap);
 
     g_contentHeight = y + g_scrollY;
 }
@@ -877,7 +1039,7 @@ static void build_brightness_page(int pageW) {
         int cardW = ui_dip(600, g_dpi);
         if (colW > cardW) cardW = colW;
         if (cardW > pageW - padX * 2) cardW = pageW - padX * 2;
-        int cardH = ui_dip(78, g_dpi);
+        int cardH = ui_dip(108, g_dpi);
 
         for (int i = 0; i < s.shortcut_count && i < MAX_SHORTCUT_RULES; i++) {
             const BrightnessShortcutRule *r = &s.shortcuts[i];
@@ -897,7 +1059,7 @@ static void build_brightness_page(int pageW) {
             int inX = padX + ui_dip(10, g_dpi);
             int row1Y = y + ui_dip(9, g_dpi);
 
-            /* Hotkey Input Box */
+            /* Row 1: Hotkey Input Box, Clear, Status, Delete */
             cc->hHotkeyBox = CreateWindowExW(0, HOTKEYBOX_CLASS, L"",
                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                              inX, row1Y, ui_dip(170, g_dpi), ui_dip(25, g_dpi),
@@ -930,16 +1092,36 @@ static void build_brightness_page(int pageW) {
                                              g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_DELETE_BASE + i), g_hInstance, NULL);
             SendMessageW(cc->hDeleteBtn, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
 
-            /* Row 2: Target, Action, Amount, Unit */
-            int row2Y = y + ui_dip(43, g_dpi);
+            /* Row 2: Control (Feature) & Target Monitor */
+            int row2Y = y + ui_dip(40, g_dpi);
             int curX = inX;
 
-            make_label(g_hPageWnd, L"Target:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(48, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+            make_label(g_hPageWnd, L"Control:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(48, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
             curX += ui_dip(50, g_dpi);
 
+            cc->hFeatureCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                                curX, row2Y, ui_dip(136, g_dpi), ui_dip(140, g_dpi),
+                                                g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_FEATURE_BASE + i), g_hInstance, NULL);
+            SendMessageW(cc->hFeatureCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+            SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Brightness");
+            SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Contrast");
+            SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Speaker Volume");
+            SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Power Mode");
+            int featSel = (int)r->feature;
+            if (featSel < 0 || featSel > 3) featSel = 0;
+            SendMessageW(cc->hFeatureCombo, CB_SETCURSEL, (WPARAM)featSel, 0);
+            curX += ui_dip(148, g_dpi);
+
+            make_label(g_hPageWnd, L"Target:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(46, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+            curX += ui_dip(48, g_dpi);
+
+            int targetW = rcCard.right - ui_dip(10, g_dpi) - curX;
+            if (targetW < ui_dip(145, g_dpi)) targetW = ui_dip(145, g_dpi);
+            if (targetW > ui_dip(260, g_dpi)) targetW = ui_dip(260, g_dpi);
             cc->hTargetCombo = CreateWindowExW(0, L"COMBOBOX", L"",
                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                               curX, row2Y, ui_dip(145, g_dpi), ui_dip(180, g_dpi),
+                                               curX, row2Y, targetW, ui_dip(180, g_dpi),
                                                g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_TARGET_BASE + i), g_hInstance, NULL);
             SendMessageW(cc->hTargetCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
 
@@ -973,48 +1155,83 @@ static void build_brightness_page(int pageW) {
                 cc->target_count++;
             }
             SendMessageW(cc->hTargetCombo, CB_SETCURSEL, (WPARAM)selTgt, 0);
-            curX += ui_dip(155, g_dpi);
 
-            make_label(g_hPageWnd, L"Action:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(46, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
-            curX += ui_dip(48, g_dpi);
+            /* Row 3: Action + Value/Unit OR Power Mode selector */
+            int row3Y = y + ui_dip(72, g_dpi);
+            curX = inX;
 
-            cc->hActionCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                               curX, row2Y, ui_dip(106, g_dpi), ui_dip(120, g_dpi),
-                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_ACTION_BASE + i), g_hInstance, NULL);
-            SendMessageW(cc->hActionCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
-            SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Increase (+)");
-            SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Decrease (-)");
-            SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Set to (=)");
-            SendMessageW(cc->hActionCombo, CB_SETCURSEL, (WPARAM)r->action, 0);
-            curX += ui_dip(116, g_dpi);
+            make_label(g_hPageWnd, L"Action:", curX, row3Y + ui_dip(4, g_dpi), ui_dip(48, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+            curX += ui_dip(50, g_dpi);
 
-            make_label(g_hPageWnd, L"Amount:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(52, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
-            curX += ui_dip(54, g_dpi);
+            if (r->feature == DDC_FEATURE_POWER_MODE) {
+                cc->hActionCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                                   curX, row3Y, ui_dip(136, g_dpi), ui_dip(120, g_dpi),
+                                                   g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_ACTION_BASE + i), g_hInstance, NULL);
+                SendMessageW(cc->hActionCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Set to (=)");
+                SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Toggle (On/Off)");
+                int pActSel = (r->action == SHORTCUT_TOGGLE) ? 1 : 0;
+                SendMessageW(cc->hActionCombo, CB_SETCURSEL, (WPARAM)pActSel, 0);
+                curX += ui_dip(148, g_dpi);
 
-            cc->hValEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
-                                           curX, row2Y, ui_dip(54, g_dpi), ui_dip(23, g_dpi),
-                                           g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_VAL_BASE + i), g_hInstance, NULL);
-            SendMessageW(cc->hValEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                make_label(g_hPageWnd, L"Mode:", curX, row3Y + ui_dip(4, g_dpi), ui_dip(42, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+                curX += ui_dip(46, g_dpi);
 
-            cc->hUpDown = CreateWindowExW(0, UPDOWN_CLASSW, L"",
-                                          WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
-                                          0, 0, 0, 0,
-                                          g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_UPDOWN_BASE + i), g_hInstance, NULL);
-            SendMessageW(cc->hUpDown, UDM_SETBUDDY, (WPARAM)cc->hValEdit, 0);
-            SendMessageW(cc->hUpDown, UDM_SETRANGE32, 1, 100);
-            SendMessageW(cc->hUpDown, UDM_SETPOS32, 0, r->value);
-            curX += ui_dip(60, g_dpi);
+                cc->hPowerCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                                  curX, row3Y, ui_dip(160, g_dpi), ui_dip(150, g_dpi),
+                                                  g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_POWER_BASE + i), g_hInstance, NULL);
+                SendMessageW(cc->hPowerCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"On (0x01)");
+                SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"Standby (0x02)");
+                SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"Suspend (0x03)");
+                SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"Off / DPMS (0x04)");
+                SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"Hard Off (0x05)");
+                int pModeSel = (r->value >= 1 && r->value <= 5) ? (r->value - 1) : 3;
+                SendMessageW(cc->hPowerCombo, CB_SETCURSEL, (WPARAM)pModeSel, 0);
+                EnableWindow(cc->hPowerCombo, (pActSel == 0) ? TRUE : FALSE);
+            } else {
+                cc->hActionCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                                   curX, row3Y, ui_dip(112, g_dpi), ui_dip(120, g_dpi),
+                                                   g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_ACTION_BASE + i), g_hInstance, NULL);
+                SendMessageW(cc->hActionCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Increase (+)");
+                SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Decrease (-)");
+                SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Set to (=)");
+                int actSel = (int)r->action;
+                if (actSel < 0 || actSel > 2) actSel = 0;
+                SendMessageW(cc->hActionCombo, CB_SETCURSEL, (WPARAM)actSel, 0);
+                curX += ui_dip(124, g_dpi);
 
-            cc->hUnitCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                             curX, row2Y, ui_dip(54, g_dpi), ui_dip(90, g_dpi),
-                                             g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_UNIT_BASE + i), g_hInstance, NULL);
-            SendMessageW(cc->hUnitCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
-            SendMessageW(cc->hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"%");
-            SendMessageW(cc->hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"pts");
-            SendMessageW(cc->hUnitCombo, CB_SETCURSEL, (strcmp(r->unit, "pts") == 0) ? 1 : 0, 0);
+                make_label(g_hPageWnd, L"Amount:", curX, row3Y + ui_dip(4, g_dpi), ui_dip(52, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+                curX += ui_dip(54, g_dpi);
+
+                cc->hValEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
+                                               curX, row3Y, ui_dip(56, g_dpi), ui_dip(23, g_dpi),
+                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_VAL_BASE + i), g_hInstance, NULL);
+                SendMessageW(cc->hValEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+
+                cc->hUpDown = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                              WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                                              0, 0, 0, 0,
+                                              g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_UPDOWN_BASE + i), g_hInstance, NULL);
+                SendMessageW(cc->hUpDown, UDM_SETBUDDY, (WPARAM)cc->hValEdit, 0);
+                SendMessageW(cc->hUpDown, UDM_SETRANGE32, (r->action == SHORTCUT_SET_TO) ? 0 : 1, 100);
+                SendMessageW(cc->hUpDown, UDM_SETPOS32, 0, r->value);
+                curX += ui_dip(64, g_dpi);
+
+                cc->hUnitCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                                 curX, row3Y, ui_dip(56, g_dpi), ui_dip(90, g_dpi),
+                                                 g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_UNIT_BASE + i), g_hInstance, NULL);
+                SendMessageW(cc->hUnitCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(cc->hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"%");
+                SendMessageW(cc->hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"pts");
+                SendMessageW(cc->hUnitCombo, CB_SETCURSEL, (strcmp(r->unit, "pts") == 0) ? 1 : 0, 0);
+            }
 
             y += cardH + ui_dip(10, g_dpi);
         }
@@ -1098,6 +1315,99 @@ static void build_updates_page(int pageW) {
     g_contentHeight = y + g_scrollY;
 }
 
+typedef BOOL (WINAPI *pfnGetFileNameW)(LPOPENFILENAMEW);
+
+static bool run_file_dialog(HWND owner, bool is_save, wchar_t *io_path, size_t max_chars) {
+    HMODULE hComDlg = LoadLibraryW(L"comdlg32.dll");
+    if (!hComDlg) return false;
+
+    FARPROC p = GetProcAddress(hComDlg, is_save ? "GetSaveFileNameW" : "GetOpenFileNameW");
+    pfnGetFileNameW fn = NULL;
+    memcpy(&fn, &p, sizeof(fn));
+
+    bool ok = false;
+    if (fn) {
+        OPENFILENAMEW ofn;
+        memset(&ofn, 0, sizeof(ofn));
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = L"JSON Preferences (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFile = io_path;
+        ofn.nMaxFile = (DWORD)max_chars;
+        ofn.lpstrDefExt = L"json";
+        ofn.lpstrTitle = is_save ? L"Export SmartTaskbar++ Preferences" : L"Import SmartTaskbar++ Preferences";
+        ofn.Flags = OFN_NOCHANGEDIR | OFN_EXPLORER |
+                    (is_save ? (OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT)
+                             : (OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST));
+        ok = (fn(&ofn) != FALSE);
+    }
+
+    FreeLibrary(hComDlg);
+    return ok;
+}
+
+static void build_import_export_page(int pageW) {
+    int padX = ui_dip(24, g_dpi);
+    int y = ui_dip(18, g_dpi) - g_scrollY;
+    int colW = pageW - padX * 2;
+    if (colW < ui_dip(480, g_dpi)) colW = ui_dip(480, g_dpi);
+
+    make_label(g_hPageWnd, L"Preferences Backup (Import & Export)", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(30, g_dpi);
+
+    make_label(g_hPageWnd,
+               L"Export all preferences, custom color matrices, monitor nicknames, and hotkeys to a portable JSON file, or import an existing backup.",
+               padX, y, colW, ui_dip(38, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(44, g_dpi);
+
+    HWND hExportBtn = CreateWindowExW(0, L"BUTTON", L"Export Preferences...",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                      padX, y, ui_dip(190, g_dpi), ui_dip(36, g_dpi),
+                                      g_hPageWnd, (HMENU)IDC_IMP_EXPORT_BTN, g_hInstance, NULL);
+    SendMessageW(hExportBtn, WM_SETFONT, (WPARAM)g_fBold, FALSE);
+
+    HWND hImportBtn = CreateWindowExW(0, L"BUTTON", L"Import Preferences...",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                      padX + ui_dip(206, g_dpi), y, ui_dip(190, g_dpi), ui_dip(36, g_dpi),
+                                      g_hPageWnd, (HMENU)IDC_IMP_IMPORT_BTN, g_hInstance, NULL);
+    SendMessageW(hImportBtn, WM_SETFONT, (WPARAM)g_fBold, FALSE);
+    y += ui_dip(48, g_dpi);
+
+    g_hImpStatusLabel = make_label(g_hPageWnd, g_impStatusText, padX, y, colW, ui_dip(36, g_dpi),
+                                   g_fSmall, IDC_IMP_STATUS, 0);
+    y += ui_dip(48, g_dpi);
+
+    make_label(g_hPageWnd, L"Configuration File & Reset", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(30, g_dpi);
+
+    make_label(g_hPageWnd, L"Active settings file:", padX, y, colW, ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    y += ui_dip(22, g_dpi);
+
+    wchar_t cfgPath[MAX_PATH] = L"";
+    settings_get_path(cfgPath, MAX_PATH);
+    HWND hPathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", cfgPath,
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL,
+                                     padX, y, colW, ui_dip(25, g_dpi),
+                                     g_hPageWnd, (HMENU)IDC_IMP_PATH_EDIT, g_hInstance, NULL);
+    SendMessageW(hPathEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+    y += ui_dip(38, g_dpi);
+
+    HWND hOpenDirBtn = CreateWindowExW(0, L"BUTTON", L"Open Settings Folder",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                       padX, y, ui_dip(190, g_dpi), ui_dip(32, g_dpi),
+                                       g_hPageWnd, (HMENU)IDC_IMP_OPEN_DIR, g_hInstance, NULL);
+    SendMessageW(hOpenDirBtn, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+
+    HWND hResetBtn = CreateWindowExW(0, L"BUTTON", L"Reset All to Defaults",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     padX + ui_dip(206, g_dpi), y, ui_dip(190, g_dpi), ui_dip(32, g_dpi),
+                                     g_hPageWnd, (HMENU)IDC_IMP_RESET_BTN, g_hInstance, NULL);
+    SendMessageW(hResetBtn, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    y += ui_dip(48, g_dpi);
+
+    g_contentHeight = y + g_scrollY;
+}
+
 static void rebuild_current_page(bool reset_scroll) {
     if (!g_hPageWnd || !IsWindow(g_hPageWnd)) return;
 
@@ -1116,6 +1426,7 @@ static void rebuild_current_page(bool reset_scroll) {
         case 1: build_color_page(pageW); break;
         case 2: build_brightness_page(pageW); break;
         case 3: build_updates_page(pageW); break;
+        case 4: build_import_export_page(pageW); break;
         default: build_general_page(pageW); break;
     }
 
@@ -1195,6 +1506,68 @@ static void save_pending_nicknames_and_sync_combos(void) {
         }
         g_suppressEvents = false;
     }
+}
+
+static bool custom_matrix_name_exists(const AppSettings *s, const char *name, int skip_idx) {
+    if (!s || !name || !*name) return false;
+    if (mag_is_builtin_effect(name)) return true;
+    for (int i = 0; i < s->custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
+        if (i == skip_idx) continue;
+        if (_stricmp(s->custom_matrices[i].name, name) == 0) return true;
+    }
+    return false;
+}
+
+static void generate_unique_custom_name(const AppSettings *s, const char *base, char *out, size_t max_len) {
+    char clean[64];
+    settings_copy_str(clean, sizeof(clean), (base && *base) ? base : "Custom Matrix");
+    if (!custom_matrix_name_exists(s, clean, -1)) {
+        settings_copy_str(out, max_len, clean);
+        return;
+    }
+    for (int n = 2; n < 200; n++) {
+        char candidate[64];
+        char suffix[16];
+        snprintf(suffix, sizeof(suffix), " %d", n);
+        size_t slen = strlen(suffix);
+        size_t keep = (sizeof(candidate) - 1 > slen) ? (sizeof(candidate) - 1 - slen) : 0;
+        snprintf(candidate, sizeof(candidate), "%.*s%s", (int)keep, clean, suffix);
+        if (!custom_matrix_name_exists(s, candidate, -1)) {
+            settings_copy_str(out, max_len, candidate);
+            return;
+        }
+    }
+    settings_copy_str(out, max_len, "Custom");
+}
+
+static void trim_wide_inplace(wchar_t *s) {
+    if (!s) return;
+    wchar_t *p = s;
+    while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') p++;
+    if (p != s) memmove(s, p, (wcslen(p) + 1) * sizeof(wchar_t));
+    size_t len = wcslen(s);
+    while (len > 0 && (s[len - 1] == L' ' || s[len - 1] == L'\t' || s[len - 1] == L'\r' || s[len - 1] == L'\n')) {
+        s[--len] = L'\0';
+    }
+}
+
+static void apply_full_settings_snapshot(const AppSettings *snap) {
+    if (!snap) return;
+    startup_set(snap->start_on_login);
+
+    if (snap->is_negative_enabled) {
+        mag_apply_effect_with_settings(snap->active_color_effect, snap);
+    } else {
+        mag_restore_default();
+    }
+
+    if (snap->auto_mode == AUTO_MODE_NONE) {
+        taskbar_engine_restore(true);
+    }
+    taskbar_engine_invalidate_cache();
+    brightness_refresh_monitors();
+    hotkeys_reload();
+    flyout_update_values();
 }
 
 /* ================= Page Window Procedure ================= */
@@ -1293,6 +1666,15 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             HDC hdc = (HDC)wParam;
             HWND hCtrl = (HWND)lParam;
             UINT id = (UINT)GetDlgCtrlID(hCtrl);
+
+            if ((id >= IDC_CLR_CELL_BASE && id < IDC_CLR_CELL_BASE + 25) ||
+                id == IDC_CLR_MAT_NAME || id == IDC_IMP_PATH_EDIT) {
+                SetBkMode(hdc, OPAQUE);
+                SetBkColor(hdc, RGB(248, 249, 250));
+                SetTextColor(hdc, RGB(60, 65, 75));
+                return (LRESULT)g_brCard;
+            }
+
             bool inCard = false;
 
             RECT rcCtrl;
@@ -1326,6 +1708,8 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             }
             if (id == IDC_UPD_LAST_LABEL) {
                 textCol = RGB(110, 115, 125);
+            } else if (id == IDC_IMP_STATUS) {
+                textCol = g_impStatusIsError ? RGB(196, 43, 28) : RGB(16, 124, 16);
             }
             SetTextColor(hdc, textCol);
             return (LRESULT)(inCard ? g_brCard : g_brPage);
@@ -1446,28 +1830,171 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 settings_lock();
                 g_settings->is_negative_enabled = chk;
-                char eff[64];
-                strncpy(eff, g_settings->active_color_effect, sizeof(eff) - 1);
-                eff[sizeof(eff) - 1] = '\0';
+                AppSettings snap = *g_settings;
                 settings_unlock();
-                if (chk) mag_apply_effect(eff);
+                if (chk) mag_apply_effect_with_settings(snap.active_color_effect, &snap);
                 else mag_restore_default();
                 settings_save_locked_snapshot();
                 return 0;
             }
             if (id == IDC_CLR_THEME_LIST && code == LBN_SELCHANGE) {
                 int sel = (int)SendMessageW(hCtrl, LB_GETCURSEL, 0, 0);
-                int numThemes = (int)(sizeof(g_themeNames) / sizeof(g_themeNames[0]));
-                if (sel >= 0 && sel < numThemes) {
-                    settings_lock();
-                    strncpy(g_settings->active_color_effect, g_themeNames[sel],
-                            sizeof(g_settings->active_color_effect) - 1);
-                    g_settings->active_color_effect[sizeof(g_settings->active_color_effect) - 1] = '\0';
-                    bool enabled = g_settings->is_negative_enabled;
-                    settings_unlock();
-                    if (enabled) mag_apply_effect(g_themeNames[sel]);
+                int builtinCount = mag_get_builtin_count();
+                settings_lock();
+                int customIdx = -1;
+                bool validSel = false;
+                if (sel >= 0 && sel < builtinCount) {
+                    const char *bname = mag_get_builtin_name(sel);
+                    if (bname) {
+                        settings_copy_str(g_settings->active_color_effect, sizeof(g_settings->active_color_effect), bname);
+                        validSel = true;
+                    }
+                } else if (sel >= builtinCount) {
+                    int cidx = sel - builtinCount;
+                    if (cidx >= 0 && cidx < g_settings->custom_matrix_count) {
+                        settings_copy_str(g_settings->active_color_effect, sizeof(g_settings->active_color_effect),
+                                          g_settings->custom_matrices[cidx].name);
+                        customIdx = cidx;
+                        validSel = true;
+                    }
+                }
+                AppSettings snap = *g_settings;
+                settings_unlock();
+                if (validSel) {
+                    g_suppressEvents = true;
+                    populate_matrix_editor(snap.active_color_effect, customIdx, &snap);
+                    g_suppressEvents = false;
+                    if (snap.is_negative_enabled) {
+                        mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+                    }
                     settings_save_locked_snapshot();
                 }
+                return 0;
+            }
+            if ((id == IDC_CLR_NEW_CUSTOM || id == IDC_CLR_CLONE_CUSTOM) && code == BN_CLICKED) {
+                bool is_clone = (id == IDC_CLR_CLONE_CUSTOM);
+                settings_lock();
+                if (g_settings->custom_matrix_count >= MAX_CUSTOM_MATRICES) {
+                    settings_unlock();
+                    MessageBoxW(g_hSettingsWnd, L"Maximum of 16 custom color matrices reached.", L"Custom Matrix Limit", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
+                CustomColorMatrix *cm = &g_settings->custom_matrices[g_settings->custom_matrix_count];
+                memset(cm, 0, sizeof(*cm));
+                if (is_clone) {
+                    char base[64];
+                    snprintf(base, sizeof(base), "%.56s Copy", g_settings->active_color_effect);
+                    generate_unique_custom_name(g_settings, base, cm->name, sizeof(cm->name));
+                    MAGCOLOREFFECT srcEff;
+                    mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &srcEff);
+                    memcpy(cm->matrix, srcEff.transform, sizeof(cm->matrix));
+                } else {
+                    generate_unique_custom_name(g_settings, "Custom Matrix", cm->name, sizeof(cm->name));
+                    for (int i = 0; i < 5; i++) cm->matrix[i][i] = 1.0f;
+                }
+                g_settings->custom_matrix_count++;
+                settings_copy_str(g_settings->active_color_effect, sizeof(g_settings->active_color_effect), cm->name);
+                AppSettings snap = *g_settings;
+                settings_unlock();
+
+                if (snap.is_negative_enabled) {
+                    mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+                }
+                settings_save(&snap);
+                PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                return 0;
+            }
+            if (id == IDC_CLR_DEL_CUSTOM && code == BN_CLICKED) {
+                settings_lock();
+                int idx = g_clrListCustomIdx;
+                if (idx >= 0 && idx < g_settings->custom_matrix_count) {
+                    bool was_active = (_stricmp(g_settings->active_color_effect, g_settings->custom_matrices[idx].name) == 0);
+                    memmove(&g_settings->custom_matrices[idx],
+                            &g_settings->custom_matrices[idx + 1],
+                            sizeof(CustomColorMatrix) * (size_t)(g_settings->custom_matrix_count - idx - 1));
+                    g_settings->custom_matrix_count--;
+                    if (was_active) {
+                        settings_copy_str(g_settings->active_color_effect, sizeof(g_settings->active_color_effect), "Negative");
+                    }
+                }
+                AppSettings snap = *g_settings;
+                settings_unlock();
+
+                if (snap.is_negative_enabled) {
+                    mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+                }
+                settings_save(&snap);
+                PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                return 0;
+            }
+            if (id == IDC_CLR_MAT_RESET && code == BN_CLICKED) {
+                g_suppressEvents = true;
+                for (int r = 0; r < 5; r++) {
+                    for (int c = 0; c < 5; c++) {
+                        if (g_hClrCells[r][c]) {
+                            SetWindowTextW(g_hClrCells[r][c], (r == c) ? L"1" : L"0");
+                        }
+                    }
+                }
+                g_suppressEvents = false;
+                return 0;
+            }
+            if (id == IDC_CLR_MAT_SAVE && code == BN_CLICKED) {
+                if (g_clrListCustomIdx < 0) return 0;
+                wchar_t nameW[128] = L"";
+                if (g_hClrMatName) GetWindowTextW(g_hClrMatName, nameW, 128);
+                trim_wide_inplace(nameW);
+                char newName[64] = "";
+                wide_to_utf8(nameW, newName, sizeof(newName));
+                if (!newName[0]) {
+                    MessageBoxW(g_hSettingsWnd, L"Please enter a non-empty name for the custom matrix.", L"Invalid Matrix Name", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                if (mag_is_builtin_effect(newName)) {
+                    MessageBoxW(g_hSettingsWnd, L"That name is reserved for a built-in preset. Please choose another name.", L"Invalid Matrix Name", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+
+                float parsedMat[5][5];
+                for (int r = 0; r < 5; r++) {
+                    for (int c = 0; c < 5; c++) {
+                        wchar_t cbuf[64] = L"";
+                        if (g_hClrCells[r][c]) GetWindowTextW(g_hClrCells[r][c], cbuf, 64);
+                        trim_wide_inplace(cbuf);
+                        wchar_t *endptr = NULL;
+                        double dv = wcstod(cbuf, &endptr);
+                        if (!cbuf[0] || endptr == cbuf || *endptr != L'\0' || !isfinite(dv)) {
+                            wchar_t msg[128];
+                            swprintf(msg, 128, L"Invalid number at Row %d, Column %d.", r + 1, c + 1);
+                            MessageBoxW(g_hSettingsWnd, msg, L"Invalid Matrix Value", MB_OK | MB_ICONWARNING);
+                            return 0;
+                        }
+                        parsedMat[r][c] = (float)dv;
+                    }
+                }
+
+                settings_lock();
+                if (g_clrListCustomIdx >= g_settings->custom_matrix_count) {
+                    settings_unlock();
+                    return 0;
+                }
+                if (custom_matrix_name_exists(g_settings, newName, g_clrListCustomIdx)) {
+                    settings_unlock();
+                    MessageBoxW(g_hSettingsWnd, L"Another custom matrix already uses that name.", L"Duplicate Matrix Name", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                CustomColorMatrix *cm = &g_settings->custom_matrices[g_clrListCustomIdx];
+                settings_copy_str(cm->name, sizeof(cm->name), newName);
+                memcpy(cm->matrix, parsedMat, sizeof(parsedMat));
+                settings_copy_str(g_settings->active_color_effect, sizeof(g_settings->active_color_effect), cm->name);
+                AppSettings snap = *g_settings;
+                settings_unlock();
+
+                if (snap.is_negative_enabled) {
+                    mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+                }
+                settings_save(&snap);
+                PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
                 return 0;
             }
 
@@ -1653,20 +2180,66 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 return 0;
             }
 
-            if (id >= IDC_HK_ACTION_BASE && id < IDC_HK_ACTION_BASE + MAX_SHORTCUT_RULES && code == CBN_SELCHANGE) {
-                int idx = (int)(id - IDC_HK_ACTION_BASE);
+            if (id >= IDC_HK_FEATURE_BASE && id < IDC_HK_FEATURE_BASE + MAX_SHORTCUT_RULES && code == CBN_SELCHANGE) {
+                int idx = (int)(id - IDC_HK_FEATURE_BASE);
                 if (idx >= 0 && idx < g_cardCtrlCount) {
                     int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
-                    if (sel >= 0 && sel <= 2) {
+                    if (sel >= 0 && sel <= 3) {
                         settings_lock();
                         int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
                         if (rIdx >= 0) {
-                            g_settings->shortcuts[rIdx].action = (ShortcutAction)sel;
+                            BrightnessShortcutRule *r = &g_settings->shortcuts[rIdx];
+                            r->feature = (DdcFeatureType)sel;
+                            if (r->feature == DDC_FEATURE_POWER_MODE) {
+                                if (r->action != SHORTCUT_SET_TO && r->action != SHORTCUT_TOGGLE) {
+                                    r->action = SHORTCUT_SET_TO;
+                                }
+                                if (r->value < 1 || r->value > 5) r->value = 4;
+                            } else {
+                                if (r->action == SHORTCUT_TOGGLE) r->action = SHORTCUT_SET_TO;
+                                if (r->action != SHORTCUT_SET_TO && r->value < 1) r->value = 5;
+                                if (r->value > 100) r->value = 100;
+                            }
                         }
                         settings_unlock();
                         settings_save_locked_snapshot();
                         hotkeys_reload();
+                        PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
                     }
+                }
+                return 0;
+            }
+
+            if (id >= IDC_HK_ACTION_BASE && id < IDC_HK_ACTION_BASE + MAX_SHORTCUT_RULES && code == CBN_SELCHANGE) {
+                int idx = (int)(id - IDC_HK_ACTION_BASE);
+                if (idx >= 0 && idx < g_cardCtrlCount) {
+                    int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                    settings_lock();
+                    int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
+                    bool rebuild = false;
+                    if (rIdx >= 0) {
+                        BrightnessShortcutRule *r = &g_settings->shortcuts[rIdx];
+                        if (r->feature == DDC_FEATURE_POWER_MODE) {
+                            r->action = (sel == 1) ? SHORTCUT_TOGGLE : SHORTCUT_SET_TO;
+                            if (g_cardCtrls[idx].hPowerCombo) {
+                                EnableWindow(g_cardCtrls[idx].hPowerCombo, (r->action == SHORTCUT_SET_TO) ? TRUE : FALSE);
+                            }
+                        } else if (sel >= 0 && sel <= 2) {
+                            r->action = (ShortcutAction)sel;
+                            if (r->action != SHORTCUT_SET_TO && r->value < 1) {
+                                r->value = 1;
+                                rebuild = true;
+                            }
+                            if (g_cardCtrls[idx].hUpDown) {
+                                SendMessageW(g_cardCtrls[idx].hUpDown, UDM_SETRANGE32,
+                                             (r->action == SHORTCUT_SET_TO) ? 0 : 1, 100);
+                            }
+                        }
+                    }
+                    settings_unlock();
+                    settings_save_locked_snapshot();
+                    hotkeys_reload();
+                    if (rebuild) PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
                 }
                 return 0;
             }
@@ -1677,16 +2250,35 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     wchar_t numBuf[16] = L"";
                     GetWindowTextW(hCtrl, numBuf, 16);
                     int v = _wtoi(numBuf);
-                    if (v < 1) v = 1;
-                    if (v > 100) v = 100;
                     settings_lock();
                     int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
                     if (rIdx >= 0) {
+                        int minV = (g_settings->shortcuts[rIdx].action == SHORTCUT_SET_TO) ? 0 : 1;
+                        if (v < minV) v = minV;
+                        if (v > 100) v = 100;
                         g_settings->shortcuts[rIdx].value = v;
                     }
                     settings_unlock();
                     settings_save_locked_snapshot();
                     hotkeys_reload();
+                }
+                return 0;
+            }
+
+            if (id >= IDC_HK_POWER_BASE && id < IDC_HK_POWER_BASE + MAX_SHORTCUT_RULES && code == CBN_SELCHANGE) {
+                int idx = (int)(id - IDC_HK_POWER_BASE);
+                if (idx >= 0 && idx < g_cardCtrlCount) {
+                    int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0 && sel <= 4) {
+                        settings_lock();
+                        int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
+                        if (rIdx >= 0) {
+                            g_settings->shortcuts[rIdx].value = sel + 1;
+                        }
+                        settings_unlock();
+                        settings_save_locked_snapshot();
+                        hotkeys_reload();
+                    }
                 }
                 return 0;
             }
@@ -1707,6 +2299,111 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 }
                 return 0;
             }
+
+            /* Import / Export Tab */
+            if (id == IDC_IMP_EXPORT_BTN && code == BN_CLICKED) {
+                SYSTEMTIME st;
+                GetLocalTime(&st);
+                wchar_t filePath[MAX_PATH];
+                swprintf(filePath, MAX_PATH, L"SmartTaskbar_Preferences_%04d-%02d-%02d.json",
+                         st.wYear, st.wMonth, st.wDay);
+
+                if (run_file_dialog(g_hSettingsWnd, true, filePath, MAX_PATH)) {
+                    settings_lock();
+                    AppSettings snap = *g_settings;
+                    settings_unlock();
+                    if (settings_export_to_file(&snap, filePath)) {
+                        g_impStatusIsError = false;
+                        swprintf(g_impStatusText, 512, L"Exported preferences to:\n%ls", filePath);
+                    } else {
+                        g_impStatusIsError = true;
+                        wcsncpy(g_impStatusText, L"Failed to export preferences file.", 511);
+                        g_impStatusText[511] = L'\0';
+                        MessageBoxW(g_hSettingsWnd, L"Could not write the exported preferences file.", L"Export Error", MB_OK | MB_ICONERROR);
+                    }
+                    if (g_hImpStatusLabel) {
+                        SetWindowTextW(g_hImpStatusLabel, g_impStatusText);
+                        InvalidateRect(g_hImpStatusLabel, NULL, TRUE);
+                    }
+                }
+                return 0;
+            }
+
+            if (id == IDC_IMP_IMPORT_BTN && code == BN_CLICKED) {
+                wchar_t filePath[MAX_PATH] = L"";
+                if (run_file_dialog(g_hSettingsWnd, false, filePath, MAX_PATH)) {
+                    AppSettings imported;
+                    char errA[256] = "";
+                    if (!settings_import_from_file(filePath, &imported, errA, sizeof(errA))) {
+                        wchar_t errW[256];
+                        utf8_to_wide(errA[0] ? errA : "Invalid preferences file.", errW, 256);
+                        g_impStatusIsError = true;
+                        swprintf(g_impStatusText, 512, L"Import failed: %ls", errW);
+                        if (g_hImpStatusLabel) {
+                            SetWindowTextW(g_hImpStatusLabel, g_impStatusText);
+                            InvalidateRect(g_hImpStatusLabel, NULL, TRUE);
+                        }
+                        MessageBoxW(g_hSettingsWnd, errW, L"Import Failed", MB_OK | MB_ICONWARNING);
+                        return 0;
+                    }
+
+                    settings_lock();
+                    if (strncmp(imported.last_update_check, "0001-", 5) == 0 &&
+                        strncmp(g_settings->last_update_check, "0001-", 5) != 0) {
+                        settings_copy_str(imported.last_update_check, sizeof(imported.last_update_check),
+                                          g_settings->last_update_check);
+                    }
+                    *g_settings = imported;
+                    AppSettings snap = *g_settings;
+                    settings_unlock();
+
+                    settings_save(&snap);
+                    apply_full_settings_snapshot(&snap);
+
+                    g_impStatusIsError = false;
+                    swprintf(g_impStatusText, 512, L"Imported and applied preferences from:\n%ls", filePath);
+                    if (g_hImpStatusLabel) {
+                        SetWindowTextW(g_hImpStatusLabel, g_impStatusText);
+                        InvalidateRect(g_hImpStatusLabel, NULL, TRUE);
+                    }
+                    MessageBoxW(g_hSettingsWnd, L"Preferences imported and applied successfully.", L"Import Complete", MB_OK | MB_ICONINFORMATION);
+                }
+                return 0;
+            }
+
+            if (id == IDC_IMP_OPEN_DIR && code == BN_CLICKED) {
+                wchar_t path[MAX_PATH] = L"";
+                if (settings_get_path(path, MAX_PATH)) {
+                    wchar_t *slash = wcsrchr(path, L'\\');
+                    if (slash) *slash = L'\0';
+                    ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+                }
+                return 0;
+            }
+
+            if (id == IDC_IMP_RESET_BTN && code == BN_CLICKED) {
+                int ans = MessageBoxW(g_hSettingsWnd,
+                                      L"Reset all SmartTaskbar++ settings, custom color matrices, and hotkeys back to defaults?",
+                                      L"Reset Preferences", MB_YESNO | MB_ICONWARNING);
+                if (ans == IDYES) {
+                    settings_lock();
+                    settings_get_default(g_settings);
+                    AppSettings snap = *g_settings;
+                    settings_unlock();
+
+                    settings_save(&snap);
+                    apply_full_settings_snapshot(&snap);
+
+                    g_impStatusIsError = false;
+                    wcsncpy(g_impStatusText, L"All preferences reset to defaults.", 511);
+                    g_impStatusText[511] = L'\0';
+                    if (g_hImpStatusLabel) {
+                        SetWindowTextW(g_hImpStatusLabel, g_impStatusText);
+                        InvalidateRect(g_hImpStatusLabel, NULL, TRUE);
+                    }
+                }
+                return 0;
+            }
             break;
         }
     }
@@ -1721,9 +2418,9 @@ static int hit_test_tab_bar(HWND hwnd, POINT pt) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     int padL = ui_dip(16, g_dpi);
-    int tabW = ui_dip(128, g_dpi);
+    int tabW = ui_dip(116, g_dpi);
     int idx = (pt.x - padL) / tabW;
-    if (pt.x >= padL && idx >= 0 && idx < 4) {
+    if (pt.x >= padL && idx >= 0 && idx < NUM_SETTINGS_TABS) {
         return idx;
     }
     (void)rc;
@@ -1745,13 +2442,13 @@ static void draw_tab_bar(HWND hwnd, HDC targetDC) {
     FillRect(hdc, &barRect, g_brTabBar);
 
     int padL = ui_dip(16, g_dpi);
-    int tabW = ui_dip(128, g_dpi);
+    int tabW = ui_dip(116, g_dpi);
     int indH = ui_dip(3, g_dpi);
 
     SetBkMode(hdc, TRANSPARENT);
     HFONT oldF = g_fTab ? (HFONT)SelectObject(hdc, g_fTab) : NULL;
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < NUM_SETTINGS_TABS; i++) {
         RECT tr = { padL + i * tabW, 0, padL + (i + 1) * tabW, barH - 1 };
         if (i == g_activeTab) {
             FillRect(hdc, &tr, g_brPage);
@@ -2061,13 +2758,32 @@ void settings_ui_refresh(void) {
         }
     } else if (g_activeTab == 1) {
         if (g_hClrEnableCheck) SendMessageW(g_hClrEnableCheck, BM_SETCHECK, s.is_negative_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-        if (g_hClrThemeList) {
-            int numThemes = (int)(sizeof(g_themeNames) / sizeof(g_themeNames[0]));
-            for (int i = 0; i < numThemes; i++) {
-                if (_stricmp(s.active_color_effect, g_themeNames[i]) == 0) {
-                    SendMessageW(g_hClrThemeList, LB_SETCURSEL, (WPARAM)i, 0);
+        if (s.custom_matrix_count != g_clrCachedCustomCount) {
+            PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+        } else if (g_hClrThemeList) {
+            int builtinCount = mag_get_builtin_count();
+            int targetSel = -1;
+            int targetCustom = -1;
+            for (int i = 0; i < builtinCount; i++) {
+                const char *bname = mag_get_builtin_name(i);
+                if (bname && _stricmp(s.active_color_effect, bname) == 0) {
+                    targetSel = i;
                     break;
                 }
+            }
+            if (targetSel < 0) {
+                for (int i = 0; i < s.custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
+                    if (_stricmp(s.active_color_effect, s.custom_matrices[i].name) == 0) {
+                        targetSel = builtinCount + i;
+                        targetCustom = i;
+                        break;
+                    }
+                }
+            }
+            int curSel = (int)SendMessageW(g_hClrThemeList, LB_GETCURSEL, 0, 0);
+            if (targetSel >= 0 && targetSel != curSel) {
+                SendMessageW(g_hClrThemeList, LB_SETCURSEL, (WPARAM)targetSel, 0);
+                populate_matrix_editor(s.active_color_effect, targetCustom, &s);
             }
         }
     } else if (g_activeTab == 2) {

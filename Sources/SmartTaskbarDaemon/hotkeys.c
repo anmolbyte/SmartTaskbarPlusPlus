@@ -276,8 +276,8 @@ void hotkeys_reload(void) {
                 g_regMap[g_regCount].id = id;
                 g_regMap[g_regCount].rule_index = i;
                 g_regCount++;
-                daemon_log("hotkeys: registered id=0x%X accel='%s' vk=0x%X mods=0x%X action=%d val=%d target='%s'",
-                           id, r->accelerator, vk, mods, (int)r->action, r->value, r->target_monitor_id);
+                daemon_log("hotkeys: registered id=0x%X accel='%s' vk=0x%X mods=0x%X feat=%d action=%d val=%d target='%s'",
+                           id, r->accelerator, vk, mods, (int)r->feature, (int)r->action, r->value, r->target_monitor_id);
             } else {
                 daemon_log("hotkeys: FAILED RegisterHotKey accel='%s' vk=0x%X mods=0x%X err=%lu",
                            r->accelerator, vk, mods, GetLastError());
@@ -293,6 +293,7 @@ void hotkeys_handle_message(WPARAM wParam, LPARAM lParam) {
     int id = (int)wParam;
     bool matched = false;
     char target_id[128] = "";
+    int feature = 0;
     int action = 0;
     int value = 0;
 
@@ -302,6 +303,7 @@ void hotkeys_handle_message(WPARAM wParam, LPARAM lParam) {
             int idx = g_regMap[i].rule_index;
             if (idx >= 0 && idx < g_settings->shortcut_count && g_settings->shortcuts[idx].is_registered) {
                 strncpy(target_id, g_settings->shortcuts[idx].target_monitor_id, sizeof(target_id) - 1);
+                feature = (int)g_settings->shortcuts[idx].feature;
                 action = (int)g_settings->shortcuts[idx].action;
                 value = g_settings->shortcuts[idx].value;
                 matched = true;
@@ -312,9 +314,9 @@ void hotkeys_handle_message(WPARAM wParam, LPARAM lParam) {
     settings_unlock();
 
     if (matched) {
-        daemon_log("hotkeys_handle_message: matched id=0x%X -> action=%d val=%d target='%s'",
-                   id, action, value, target_id);
-        brightness_adjust(target_id, action, value);
+        daemon_log("hotkeys_handle_message: matched id=0x%X -> feat=%d action=%d val=%d target='%s'",
+                   id, feature, action, value, target_id);
+        brightness_adjust_feature(target_id, feature, action, value);
     } else {
         daemon_log("hotkeys_handle_message: unmatched id=0x%X (regCount=%d)", id, g_regCount);
     }

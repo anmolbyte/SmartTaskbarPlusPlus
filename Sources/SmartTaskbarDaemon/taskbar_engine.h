@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include "settings.h"
 
+#define MAX_TASKBARS 16
+
 typedef enum {
     TASKBAR_POS_BOTTOM = 0,
     TASKBAR_POS_TOP = 1,
@@ -15,6 +17,7 @@ typedef struct {
     HWND handle;
     RECT rect;
     bool is_show;
+    bool is_primary;
     TaskbarPosition position;
     HMONITOR monitor;
 } TaskbarInfo;
@@ -26,8 +29,20 @@ typedef enum {
     TASKBAR_BEHAVIOR_HIDE = 3
 } TaskbarBehavior;
 
+typedef struct {
+    HMONITOR show_monitor;
+    bool send_show;
+    bool send_hide;
+} TaskbarMultiAction;
+
 void taskbar_engine_init(HWND hwnd_main);
 void taskbar_engine_tick(const AppSettings *settings);
 void taskbar_engine_stop(const AppSettings *settings);
 void taskbar_engine_restore(bool show_taskbar);
 void taskbar_engine_invalidate_cache(void);
+
+bool taskbar_compute_geometry(const RECT *raw_rect, const RECT *mon_bounds,
+                              TaskbarPosition *out_pos, bool *out_is_show, RECT *out_rect);
+TaskbarMultiAction taskbar_decide_multi_action(const TaskbarInfo *taskbars, const bool *want_show,
+                                               const bool *mouse_hover, int count,
+                                               HMONITOR preferred_monitor);

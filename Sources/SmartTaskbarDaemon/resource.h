@@ -28,6 +28,7 @@
 #define IDM_EFFECT_SMART_2              2111
 #define IDM_EFFECT_SMART_3              2112
 #define IDM_EFFECT_SMART_4              2113
+#define IDM_EFFECT_CUSTOM_BASE          2200
 
 // Tray and daemon messages
 #define WM_APP_TRAYMSG                  (WM_APP + 1)

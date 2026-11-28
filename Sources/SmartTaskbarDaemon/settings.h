@@ -15,6 +15,7 @@
 
 #define MAX_SHORTCUT_RULES 64
 #define MAX_KNOWN_MONITORS 32
+#define MAX_CUSTOM_MATRICES 16
 
 typedef enum {
     AUTO_MODE_NONE = 0,
@@ -42,15 +43,24 @@ typedef enum {
 } UpdateFrequency;
 
 typedef enum {
+    DDC_FEATURE_BRIGHTNESS = 0,
+    DDC_FEATURE_CONTRAST   = 1,
+    DDC_FEATURE_VOLUME     = 2,
+    DDC_FEATURE_POWER_MODE = 3
+} DdcFeatureType;
+
+typedef enum {
     SHORTCUT_INCREASE = 0,
     SHORTCUT_DECREASE = 1,
-    SHORTCUT_SET_TO = 2
+    SHORTCUT_SET_TO = 2,
+    SHORTCUT_TOGGLE = 3
 } ShortcutAction;
 
 typedef struct {
     char id[64];
     char accelerator[128];
     char target_monitor_id[128];
+    DdcFeatureType feature;
     ShortcutAction action;
     int value;
     char unit[16];
@@ -60,6 +70,11 @@ typedef struct {
     bool is_registered; /* Runtime only */
     bool is_valid;      /* Runtime only */
 } BrightnessShortcutRule;
+
+typedef struct {
+    char name[64];
+    float matrix[5][5];
+} CustomColorMatrix;
 
 typedef struct {
     char hardware_id[128];
@@ -94,6 +109,9 @@ typedef struct {
 
     KnownMonitorEntry known_monitors[MAX_KNOWN_MONITORS];
     int known_monitor_count;
+
+    CustomColorMatrix custom_matrices[MAX_CUSTOM_MATRICES];
+    int custom_matrix_count;
 } AppSettings;
 
 void settings_lock(void);
@@ -103,6 +121,8 @@ void settings_get_default(AppSettings *settings);
 bool settings_get_path(wchar_t *out_path, size_t max_len);
 bool settings_load(AppSettings *settings);
 bool settings_save(const AppSettings *settings);
+bool settings_export_to_file(const AppSettings *settings, const wchar_t *dest_path);
+bool settings_import_from_file(const wchar_t *src_path, AppSettings *out_settings, char *err_buf, size_t err_max);
 void settings_signal_reload(void);
 void settings_signal_ui_reload(void);
 void settings_signal_daemon_reload(void);
