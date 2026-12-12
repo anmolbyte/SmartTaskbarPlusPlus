@@ -377,15 +377,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
     daemon_log("wWinMain: starting SmartTaskbar++ (Pure Win32 v%s)", APP_VERSION_A);
 
+    bool is_silent = (lpCmdLine && (wcsstr(lpCmdLine, L"--startup") ||
+                                    wcsstr(lpCmdLine, L"--silent") ||
+                                    wcsstr(lpCmdLine, L"--background")));
+
     /* 1. Single Instance Check */
     g_hDaemonMutex = CreateMutexW(NULL, TRUE, DAEMON_MUTEX_NAME);
     if (!g_hDaemonMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         daemon_log("wWinMain: another instance already exists (error %lu)", GetLastError());
         if (g_hDaemonMutex) CloseHandle(g_hDaemonMutex);
 
-        bool is_silent = (lpCmdLine && (wcsstr(lpCmdLine, L"--startup") ||
-                                        wcsstr(lpCmdLine, L"--silent") ||
-                                        wcsstr(lpCmdLine, L"--background")));
         if (!is_silent) {
             HWND hExisting = FindWindowW(L"SmartTaskbar_Daemon_Class", L"SmartTaskbar Daemon");
             daemon_log("wWinMain: signaling existing daemon %p to open settings", (void *)hExisting);
@@ -447,8 +448,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     install_shell_hooks(hwnd);
     sync_engine_timer(hwnd);
 
-    /* If explicitly launched with --settings on cold start, open Settings window */
-    if (lpCmdLine && wcsstr(lpCmdLine, L"--settings")) {
+    /* Open Settings on cold start unless launched silently, or if --settings is explicitly passed */
+    if (!is_silent || (lpCmdLine && wcsstr(lpCmdLine, L"--settings"))) {
         settings_ui_show(hwnd);
     }
 

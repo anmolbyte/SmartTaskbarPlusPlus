@@ -42,9 +42,16 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "publish_lite\SmartTaskbarDaemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\SmartTaskbar++"; Filename: "{app}\SmartTaskbarDaemon.exe"
-Name: "{group}\SmartTaskbar++ Settings"; Filename: "{app}\SmartTaskbarDaemon.exe"; Parameters: "--settings"
+Name: "{autoprograms}\SmartTaskbar++"; Filename: "{app}\SmartTaskbarDaemon.exe"
 Name: "{commondesktop}\SmartTaskbar++"; Filename: "{app}\SmartTaskbarDaemon.exe"; Tasks: desktopicon
+
+[InstallDelete]
+Type: files; Name: "{group}\SmartTaskbar++.lnk"
+Type: files; Name: "{group}\SmartTaskbar++ Settings.lnk"
+Type: dirifempty; Name: "{group}"
+Type: files; Name: "{commonprograms}\SmartTaskbar++\SmartTaskbar++.lnk"
+Type: files; Name: "{commonprograms}\SmartTaskbar++\SmartTaskbar++ Settings.lnk"
+Type: dirifempty; Name: "{commonprograms}\SmartTaskbar++"
 
 [Run]
 Filename: "{app}\SmartTaskbarDaemon.exe"; Description: "{cm:LaunchProgram,SmartTaskbar++}"; Flags: nowait postinstall skipifsilent
