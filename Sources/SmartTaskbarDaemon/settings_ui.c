@@ -110,7 +110,7 @@ typedef struct {
     HWND hUpDown;
     HWND hUnitCombo;
     HWND hPowerCombo;
-    char target_ids[MAX_KNOWN_MONITORS + 3][128];
+    char extra_target_id[128]; /* Only used if rule targets an unknown/deleted monitor */
     int target_count;
 } HotkeyCardCtrls;
 
@@ -151,12 +151,45 @@ static HBRUSH g_brPage = NULL;
 static HBRUSH g_brCard = NULL;
 static HBRUSH g_brTabBar = NULL;
 
-static MonRowCtrls g_monCtrls[MAX_KNOWN_MONITORS];
+static MonRowCtrls *g_monCtrls = NULL;
 static int g_monCtrlCount = 0;
-static HotkeyCardCtrls g_cardCtrls[MAX_SHORTCUT_RULES];
+static HotkeyCardCtrls *g_cardCtrls = NULL;
 static int g_cardCtrlCount = 0;
-static PaintedCardRect g_cardRects[MAX_SHORTCUT_RULES];
+static PaintedCardRect *g_cardRects = NULL;
 static int g_cardRectCount = 0;
+static char (*g_sharedTargetIds)[128] = NULL;
+static int g_sharedTargetCount = 0;
+static bool g_commonCtrlsInit = false;
+
+static void ensure_common_controls(void) {
+    if (g_commonCtrlsInit) return;
+    INITCOMMONCONTROLSEX icc;
+    memset(&icc, 0, sizeof(icc));
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS;
+    InitCommonControlsEx(&icc);
+    g_commonCtrlsInit = true;
+}
+
+static const char *get_card_target_id(const HotkeyCardCtrls *cc, int sel) {
+    if (!cc || sel < 0 || sel >= cc->target_count) return "ALL";
+    if (g_sharedTargetIds && sel < g_sharedTargetCount) {
+        return g_sharedTargetIds[sel];
+    }
+    if (cc->extra_target_id[0]) {
+        return cc->extra_target_id;
+    }
+    return "ALL";
+}
+
+static void populate_shared_targets(const KnownMonitorView *known, int knownCount) {
+    if (!g_sharedTargetIds) return;
+    g_sharedTargetCount = 0;
+    settings_copy_str(g_sharedTargetIds[g_sharedTargetCount++], 128, "ALL");
+    for (int m = 0; m < knownCount && g_sharedTargetCount < MAX_KNOWN_MONITORS + 1; m++) {
+        settings_copy_str(g_sharedTargetIds[g_sharedTargetCount++], 128, known[m].hardware_id);
+    }
+}
 
 /* Cached per-tab control HWNDs for live refresh */
 static HWND g_hAutoModeCheck = NULL;
@@ -926,6 +959,7 @@ static void build_color_page(int pageW) {
 }
 
 static void build_brightness_page(int pageW) {
+    if (!g_monCtrls || !g_cardCtrls || !g_cardRects || !g_sharedTargetIds) return;
     int padX = ui_dip(24, g_dpi);
     int y = ui_dip(18, g_dpi) - g_scrollY;
     int colW = pageW - padX * 2;
@@ -955,6 +989,7 @@ static void build_brightness_page(int pageW) {
 
     KnownMonitorView known[MAX_KNOWN_MONITORS];
     int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
+    populate_shared_targets(known, knownCount);
 
     if (knownCount == 0) {
         make_label(g_hPageWnd,
@@ -1125,12 +1160,11 @@ static void build_brightness_page(int pageW) {
                                                g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_TARGET_BASE + i), g_hInstance, NULL);
             SendMessageW(cc->hTargetCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
 
-            strncpy(cc->target_ids[cc->target_count], "ALL", 127);
             SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)L"All Displays");
             int selTgt = (_stricmp(r->target_monitor_id, "ALL") == 0 || !r->target_monitor_id[0]) ? 0 : -1;
-            cc->target_count++;
+            cc->target_count = 1;
 
-            for (int m = 0; m < knownCount && cc->target_count < MAX_KNOWN_MONITORS + 1; m++) {
+            for (int m = 0; m < knownCount && cc->target_count < g_sharedTargetCount; m++) {
                 wchar_t label[160];
                 if (known[m].is_connected) {
                     wcsncpy(label, known[m].display_name, 159);
@@ -1138,7 +1172,6 @@ static void build_brightness_page(int pageW) {
                 } else {
                     swprintf(label, 160, L"%ls (Offline)", known[m].display_name);
                 }
-                settings_copy_str(cc->target_ids[cc->target_count], sizeof(cc->target_ids[0]), known[m].hardware_id);
                 SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)label);
                 if (selTgt == -1 && _stricmp(r->target_monitor_id, known[m].hardware_id) == 0) {
                     selTgt = cc->target_count;
@@ -1149,7 +1182,7 @@ static void build_brightness_page(int pageW) {
                 wchar_t unk[160], hwW[128];
                 utf8_to_wide(r->target_monitor_id, hwW, 128);
                 swprintf(unk, 160, L"Display (%ls)", hwW);
-                strncpy(cc->target_ids[cc->target_count], r->target_monitor_id, 127);
+                settings_copy_str(cc->extra_target_id, sizeof(cc->extra_target_id), r->target_monitor_id);
                 SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)unk);
                 selTgt = cc->target_count;
                 cc->target_count++;
@@ -1469,6 +1502,7 @@ static void save_pending_nicknames_and_sync_combos(void) {
         /* Update Target ComboBox display labels in-place without destroying focus */
         KnownMonitorView known[MAX_KNOWN_MONITORS];
         int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
+        populate_shared_targets(known, knownCount);
 
         g_suppressEvents = true;
         for (int c = 0; c < g_cardCtrlCount; c++) {
@@ -1476,19 +1510,15 @@ static void save_pending_nicknames_and_sync_combos(void) {
             if (!cc->hTargetCombo || !IsWindow(cc->hTargetCombo)) continue;
             int prevSel = (int)SendMessageW(cc->hTargetCombo, CB_GETCURSEL, 0, 0);
             char selId[128] = "ALL";
-            if (prevSel >= 0 && prevSel < cc->target_count) {
-                strncpy(selId, cc->target_ids[prevSel], sizeof(selId) - 1);
-            }
+            settings_copy_str(selId, sizeof(selId), get_card_target_id(cc, prevSel));
 
             SendMessageW(cc->hTargetCombo, CB_RESETCONTENT, 0, 0);
-            cc->target_count = 0;
-
-            strncpy(cc->target_ids[0], "ALL", 127);
+            cc->extra_target_id[0] = '\0';
             SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)L"All Displays");
             int newSel = (_stricmp(selId, "ALL") == 0) ? 0 : -1;
             cc->target_count = 1;
 
-            for (int m = 0; m < knownCount && cc->target_count < MAX_KNOWN_MONITORS + 1; m++) {
+            for (int m = 0; m < knownCount && cc->target_count < g_sharedTargetCount; m++) {
                 wchar_t label[160];
                 if (known[m].is_connected) {
                     wcsncpy(label, known[m].display_name, 159);
@@ -1496,7 +1526,6 @@ static void save_pending_nicknames_and_sync_combos(void) {
                 } else {
                     swprintf(label, 160, L"%ls (Offline)", known[m].display_name);
                 }
-                settings_copy_str(cc->target_ids[cc->target_count], sizeof(cc->target_ids[0]), known[m].hardware_id);
                 SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)label);
                 if (newSel == -1 && _stricmp(selId, known[m].hardware_id) == 0) newSel = cc->target_count;
                 cc->target_count++;
@@ -1568,6 +1597,7 @@ static void apply_full_settings_snapshot(const AppSettings *snap) {
     brightness_refresh_monitors();
     hotkeys_reload();
     flyout_update_values();
+    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
 }
 
 /* ================= Page Window Procedure ================= */
@@ -1767,6 +1797,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 settings_unlock();
                 if (!chk) taskbar_engine_restore(true);
                 settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
                 return 0;
             }
             if (id == IDC_GEN_FULLSCREEN && code == BN_CLICKED) {
@@ -2162,15 +2193,16 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
 
             if (id >= IDC_HK_TARGET_BASE && id < IDC_HK_TARGET_BASE + MAX_SHORTCUT_RULES && code == CBN_SELCHANGE) {
                 int idx = (int)(id - IDC_HK_TARGET_BASE);
-                if (idx >= 0 && idx < g_cardCtrlCount) {
+                if (g_cardCtrls && idx >= 0 && idx < g_cardCtrlCount) {
                     int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
                     if (sel >= 0 && sel < g_cardCtrls[idx].target_count) {
+                        const char *tid = get_card_target_id(&g_cardCtrls[idx], sel);
                         settings_lock();
                         int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
                         if (rIdx >= 0) {
                             settings_copy_str(g_settings->shortcuts[rIdx].target_monitor_id,
                                               sizeof(g_settings->shortcuts[rIdx].target_monitor_id),
-                                              g_cardCtrls[idx].target_ids[sel]);
+                                              tid);
                         }
                         settings_unlock();
                         settings_save_locked_snapshot();
@@ -2498,6 +2530,11 @@ static void resize_page_child(HWND hwnd) {
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
         case WM_CREATE: {
+            g_monCtrls = (MonRowCtrls *)calloc(MAX_KNOWN_MONITORS, sizeof(MonRowCtrls));
+            g_cardCtrls = (HotkeyCardCtrls *)calloc(MAX_SHORTCUT_RULES, sizeof(HotkeyCardCtrls));
+            g_cardRects = (PaintedCardRect *)calloc(MAX_SHORTCUT_RULES, sizeof(PaintedCardRect));
+            g_sharedTargetIds = (char (*)[128])calloc(MAX_KNOWN_MONITORS + 1, sizeof(*g_sharedTargetIds));
+
             g_dpi = ui_get_window_dpi(hwnd);
             create_ui_fonts(g_dpi);
             g_brPage = CreateSolidBrush(RGB(255, 255, 255));
@@ -2628,8 +2665,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
                 destroy_all_page_children();
                 g_hPageWnd = NULL;
             }
+            free(g_monCtrls);        g_monCtrls = NULL;
+            free(g_cardCtrls);       g_cardCtrls = NULL;
+            free(g_cardRects);       g_cardRects = NULL;
+            free(g_sharedTargetIds); g_sharedTargetIds = NULL;
+            g_sharedTargetCount = 0;
             free_ui_resources();
             g_hSettingsWnd = NULL;
+            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
             return 0;
     }
 
@@ -2642,12 +2685,6 @@ void settings_ui_init(HINSTANCE hInstance, HWND hDaemonWnd, AppSettings *setting
     g_hInstance = hInstance;
     g_hDaemonWnd = hDaemonWnd;
     g_settings = settings;
-
-    INITCOMMONCONTROLSEX icc;
-    memset(&icc, 0, sizeof(icc));
-    icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS;
-    InitCommonControlsEx(&icc);
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -2689,6 +2726,7 @@ void settings_ui_cleanup(void) {
 }
 
 void settings_ui_show(HWND hDaemonWnd) {
+    ensure_common_controls();
     if (hDaemonWnd) g_hDaemonWnd = hDaemonWnd;
 
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {

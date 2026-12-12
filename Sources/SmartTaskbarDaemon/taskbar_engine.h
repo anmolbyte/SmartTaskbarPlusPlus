@@ -40,6 +40,8 @@ void taskbar_engine_tick(const AppSettings *settings);
 void taskbar_engine_stop(const AppSettings *settings);
 void taskbar_engine_restore(bool show_taskbar);
 void taskbar_engine_invalidate_cache(void);
+void taskbar_engine_on_shell_event(void);
+bool taskbar_engine_needs_fast_tick(void);
 
 bool taskbar_compute_geometry(const RECT *raw_rect, const RECT *mon_bounds,
                               TaskbarPosition *out_pos, bool *out_is_show, RECT *out_rect);

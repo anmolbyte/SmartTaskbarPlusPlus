@@ -10,8 +10,8 @@ IDI_LOGO_BLACK  ICON  "Resources\\Logo-Black.ico"
 
 // Version Information
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     2,2,0,0
-PRODUCTVERSION  2,2,0,0
+FILEVERSION     2,3,1,0
+PRODUCTVERSION  2,3,1,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
 FILEFLAGS       VS_FF_DEBUG
@@ -28,12 +28,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "anmolbyte\0"
             VALUE "FileDescription", "SmartTaskbar++ Pure Win32 Application\0"
-            VALUE "FileVersion", "2.2.0.0\0"
+            VALUE "FileVersion", "2.3.1.0\0"
             VALUE "InternalName", "SmartTaskbarDaemon\0"
             VALUE "LegalCopyright", "Copyright (c) anmolbyte\0"
             VALUE "OriginalFilename", "SmartTaskbarDaemon.exe\0"
             VALUE "ProductName", "SmartTaskbar++\0"
-            VALUE "ProductVersion", "2.2.0.0\0"
+            VALUE "ProductVersion", "2.3.1.0\0"
         END
     END
     BLOCK "VarFileInfo"

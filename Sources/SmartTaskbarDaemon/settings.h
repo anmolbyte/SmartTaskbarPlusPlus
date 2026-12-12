@@ -4,8 +4,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define APP_VERSION_A "2.2.0"
-#define APP_VERSION_W L"2.2.0"
+#define APP_VERSION_A "2.3.1"
+#define APP_VERSION_W L"2.3.1"
 
 #define SETTINGS_FILE_MUTEX_NAME      L"SmartTaskbar_Settings_File_Mutex"
 #define SETTINGS_RELOAD_EVENT_NAME    L"SmartTaskbar_ReloadSettings"

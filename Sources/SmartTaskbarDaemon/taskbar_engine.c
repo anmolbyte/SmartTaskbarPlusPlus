@@ -9,10 +9,15 @@
 #define MAX_HANDLES             128
 #define MAX_STACK               64
 #define MAX_ENUM_WINDOWS        128
+#define HIDE_GRACE_MS           350ULL
+#define MSG_THROTTLE_MS         500ULL
+#define FLYOUT_WND_CLASS        L"SmartTaskbar_Brightness_Flyout_Class"
+#define SUBMENU_WND_CLASS       L"SmartTaskbar_Submenu_Flyout_Class"
 
 typedef HRESULT (WINAPI *pfnDwmGetWindowAttribute)(HWND, DWORD, PVOID, DWORD);
 static pfnDwmGetWindowAttribute g_pfnDwmGetWindowAttribute = NULL;
 static HMODULE g_hDwmapi = NULL;
+static bool g_ownsDwmapiRef = false;
 
 typedef struct {
     HWND items[MAX_HANDLES];
@@ -85,6 +90,11 @@ typedef struct {
 } MonBounds;
 
 typedef struct {
+    MonBounds items[MAX_TASKBARS];
+    int count;
+} MonBoundsList;
+
+typedef struct {
     HWND hwnd;
     RECT rect;
     HMONITOR monitor;
@@ -95,6 +105,7 @@ typedef struct {
 static int g_timerCount = 0;
 static TaskbarState g_taskbars[MAX_TASKBARS];
 static int g_taskbarCount = 0;
+static MonBoundsList g_cachedMons;
 
 static HandleSet g_nonMouseOverShowHandleSet;
 static HandleSet g_nonDesktopShowHandleSet;
@@ -104,9 +115,24 @@ static HandleSet g_desktopHandleSet;
 static double g_cachedPrimaryDiagonal = 0.0;
 static double g_cachedMaxDiagonal = 0.0;
 
+static bool g_needDiscovery = true;
+static bool g_fastTickRequested = true;
+static ULONGLONG g_lastHoverOrMenuTick = 0;
+static ULONGLONG g_lastMsgTick = 0;
+static int g_lastMsgKind = 0; /* 0 = none, 1 = show, 2 = hide */
+static HMONITOR g_lastMsgMonitor = NULL;
+static bool g_lastAutoHideChecked = false;
+static bool g_wasFullscreenPaused = false;
+
 void taskbar_engine_invalidate_cache(void) {
     g_cachedPrimaryDiagonal = 0.0;
     g_cachedMaxDiagonal = 0.0;
+    g_needDiscovery = true;
+    g_fastTickRequested = true;
+    g_lastMsgKind = 0;
+    g_lastMsgTick = 0;
+    g_lastMsgMonitor = NULL;
+    g_lastAutoHideChecked = false;
     set_clear(&g_nonMouseOverShowHandleSet);
     set_clear(&g_nonDesktopShowHandleSet);
     set_clear(&g_nonForegroundShowHandleSet);
@@ -117,14 +143,32 @@ void taskbar_engine_invalidate_cache(void) {
     }
 }
 
+void taskbar_engine_on_shell_event(void) {
+    g_fastTickRequested = true;
+}
+
+bool taskbar_engine_needs_fast_tick(void) {
+    if (g_fastTickRequested || g_needDiscovery) return true;
+    if (g_lastHoverOrMenuTick != 0 && (GetTickCount64() - g_lastHoverOrMenuTick) < (HIDE_GRACE_MS + 250ULL)) {
+        return true;
+    }
+    return false;
+}
+
 void taskbar_engine_init(HWND hwnd_main) {
     (void)hwnd_main;
     memset(g_taskbars, 0, sizeof(g_taskbars));
+    memset(&g_cachedMons, 0, sizeof(g_cachedMons));
     g_taskbarCount = 0;
     taskbar_engine_invalidate_cache();
 
-    if (!g_hDwmapi) {
-        g_hDwmapi = LoadLibraryW(L"dwmapi.dll");
+    if (!g_pfnDwmGetWindowAttribute) {
+        HMODULE hMod = GetModuleHandleW(L"dwmapi.dll");
+        if (!hMod) {
+            hMod = LoadLibraryW(L"dwmapi.dll");
+            g_ownsDwmapiRef = (hMod != NULL);
+        }
+        g_hDwmapi = hMod;
         if (g_hDwmapi) {
             FARPROC proc = GetProcAddress(g_hDwmapi, "DwmGetWindowAttribute");
             memcpy(&g_pfnDwmGetWindowAttribute, &proc, sizeof(proc));
@@ -133,6 +177,11 @@ void taskbar_engine_init(HWND hwnd_main) {
 }
 
 static HWND get_main_taskbar_handle(void) {
+    for (int i = 0; i < g_taskbarCount; i++) {
+        if (g_taskbars[i].info.is_primary && IsWindow(g_taskbars[i].info.handle)) {
+            return g_taskbars[i].info.handle;
+        }
+    }
     return FindWindowW(L"Shell_TrayWnd", NULL);
 }
 
@@ -181,24 +230,25 @@ static bool compute_geometry_scored(const RECT *raw_rect, const RECT *mon_bounds
     int tbHeight = raw_rect->bottom - raw_rect->top;
     if (monWidth <= 0 || monHeight <= 0 || tbWidth <= 0 || tbHeight <= 0) return false;
 
-    if (tbWidth >= tbHeight && abs(tbWidth - monWidth) <= 4 && abs(raw_rect->left - mon_bounds->left) <= 4) {
-        if (abs(raw_rect->bottom - mon_bounds->bottom) <= 2 && raw_rect->top >= mon_bounds->top - 2) {
+    /* Horizontal taskbars (Bottom / Top) with DPI-safe tolerance */
+    if (tbWidth >= tbHeight && abs(tbWidth - monWidth) <= 8 && abs(raw_rect->left - mon_bounds->left) <= 8) {
+        if (abs(raw_rect->bottom - mon_bounds->bottom) <= 3 && raw_rect->top >= mon_bounds->top - 3) {
             *out_rect = *raw_rect;
             *out_is_show = true;
             *out_pos = TASKBAR_POS_BOTTOM;
             if (out_inward) *out_inward = tbHeight;
             return true;
         }
-        if (abs(raw_rect->top - mon_bounds->top) <= 2 && raw_rect->bottom <= mon_bounds->bottom + 2) {
+        if (abs(raw_rect->top - mon_bounds->top) <= 3 && raw_rect->bottom <= mon_bounds->bottom + 3) {
             *out_rect = *raw_rect;
             *out_is_show = true;
             *out_pos = TASKBAR_POS_TOP;
             if (out_inward) *out_inward = tbHeight;
             return true;
         }
-        if (raw_rect->bottom > mon_bounds->bottom &&
+        if (raw_rect->bottom > mon_bounds->bottom + 3 &&
             raw_rect->top >= mon_bounds->bottom - tbHeight &&
-            raw_rect->top <= mon_bounds->bottom + 2) {
+            raw_rect->top <= mon_bounds->bottom + 8) {
             int delta = raw_rect->bottom - mon_bounds->bottom;
             out_rect->left = raw_rect->left;
             out_rect->top = raw_rect->top - delta;
@@ -209,9 +259,9 @@ static bool compute_geometry_scored(const RECT *raw_rect, const RECT *mon_bounds
             if (out_inward) *out_inward = mon_bounds->bottom - raw_rect->top;
             return true;
         }
-        if (raw_rect->top < mon_bounds->top &&
+        if (raw_rect->top < mon_bounds->top - 3 &&
             raw_rect->bottom <= mon_bounds->top + tbHeight &&
-            raw_rect->bottom >= mon_bounds->top - 2) {
+            raw_rect->bottom >= mon_bounds->top - 8) {
             int delta = raw_rect->top - mon_bounds->top;
             out_rect->left = raw_rect->left;
             out_rect->top = raw_rect->top - delta;
@@ -225,24 +275,25 @@ static bool compute_geometry_scored(const RECT *raw_rect, const RECT *mon_bounds
         return false;
     }
 
-    if (tbHeight > tbWidth && abs(tbHeight - monHeight) <= 4 && abs(raw_rect->top - mon_bounds->top) <= 4) {
-        if (abs(raw_rect->left - mon_bounds->left) <= 2 && raw_rect->right <= mon_bounds->right + 2) {
+    /* Vertical taskbars (Left / Right) */
+    if (tbHeight > tbWidth && abs(tbHeight - monHeight) <= 8 && abs(raw_rect->top - mon_bounds->top) <= 8) {
+        if (abs(raw_rect->left - mon_bounds->left) <= 3 && raw_rect->right <= mon_bounds->right + 3) {
             *out_rect = *raw_rect;
             *out_is_show = true;
             *out_pos = TASKBAR_POS_LEFT;
             if (out_inward) *out_inward = tbWidth;
             return true;
         }
-        if (abs(raw_rect->right - mon_bounds->right) <= 2 && raw_rect->left >= mon_bounds->left - 2) {
+        if (abs(raw_rect->right - mon_bounds->right) <= 3 && raw_rect->left >= mon_bounds->left - 3) {
             *out_rect = *raw_rect;
             *out_is_show = true;
             *out_pos = TASKBAR_POS_RIGHT;
             if (out_inward) *out_inward = tbWidth;
             return true;
         }
-        if (raw_rect->left < mon_bounds->left &&
+        if (raw_rect->left < mon_bounds->left - 3 &&
             raw_rect->right <= mon_bounds->left + tbWidth &&
-            raw_rect->right >= mon_bounds->left - 2) {
+            raw_rect->right >= mon_bounds->left - 8) {
             int delta = raw_rect->left - mon_bounds->left;
             out_rect->left = raw_rect->left - delta;
             out_rect->top = raw_rect->top;
@@ -253,9 +304,9 @@ static bool compute_geometry_scored(const RECT *raw_rect, const RECT *mon_bounds
             if (out_inward) *out_inward = raw_rect->right - mon_bounds->left;
             return true;
         }
-        if (raw_rect->right > mon_bounds->right &&
+        if (raw_rect->right > mon_bounds->right + 3 &&
             raw_rect->left >= mon_bounds->right - tbWidth &&
-            raw_rect->left <= mon_bounds->right + 2) {
+            raw_rect->left <= mon_bounds->right + 8) {
             int delta = raw_rect->right - mon_bounds->right;
             out_rect->left = raw_rect->left - delta;
             out_rect->top = raw_rect->top;
@@ -275,11 +326,6 @@ bool taskbar_compute_geometry(const RECT *raw_rect, const RECT *mon_bounds,
                               TaskbarPosition *out_pos, bool *out_is_show, RECT *out_rect) {
     return compute_geometry_scored(raw_rect, mon_bounds, out_pos, out_is_show, out_rect, NULL);
 }
-
-typedef struct {
-    MonBounds items[MAX_TASKBARS];
-    int count;
-} MonBoundsList;
 
 static BOOL CALLBACK collect_mon_bounds_proc(HMONITOR hMon, HDC hdcMon, LPRECT lprc, LPARAM dwData) {
     (void)hdcMon; (void)lprc;
@@ -318,7 +364,7 @@ static bool init_single_taskbar_info(HWND handle, bool is_primary, const MonBoun
             int rank;
             if (is_show) {
                 rank = 0;
-            } else if (inward <= 6) {
+            } else if (inward <= 10) {
                 rank = 10 + (inward < 0 ? -inward : inward);
             } else if (prev_mon && mons->items[i].handle == prev_mon) {
                 rank = 100;
@@ -357,15 +403,15 @@ static bool init_single_taskbar_info(HWND handle, bool is_primary, const MonBoun
     out_tb->monitor = mon;
     out_tb->is_primary = is_primary;
 
-    if (abs((rect.right - rect.left) - monWidth) <= 2) {
+    if (abs((rect.right - rect.left) - monWidth) <= 8) {
         int bottomDelta = rect.bottom - mi.rcMonitor.bottom;
-        if (bottomDelta == 0) {
+        if (abs(bottomDelta) <= 3) {
             out_tb->rect = rect;
             out_tb->is_show = true;
             out_tb->position = TASKBAR_POS_BOTTOM;
             return true;
         }
-        if (bottomDelta > 0) {
+        if (bottomDelta > 3) {
             out_tb->rect.left = rect.left;
             out_tb->rect.top = rect.top - bottomDelta;
             out_tb->rect.right = rect.right;
@@ -379,19 +425,19 @@ static bool init_single_taskbar_info(HWND handle, bool is_primary, const MonBoun
         out_tb->rect.top = rect.top - topDelta;
         out_tb->rect.right = rect.right;
         out_tb->rect.bottom = rect.bottom - topDelta;
-        out_tb->is_show = (topDelta == 0);
+        out_tb->is_show = (abs(topDelta) <= 3);
         out_tb->position = TASKBAR_POS_TOP;
         return true;
     }
 
     int leftDelta = rect.left - mi.rcMonitor.left;
-    if (leftDelta == 0) {
+    if (abs(leftDelta) <= 3) {
         out_tb->rect = rect;
         out_tb->is_show = true;
         out_tb->position = TASKBAR_POS_LEFT;
         return true;
     }
-    if (leftDelta < 0) {
+    if (leftDelta < -3) {
         out_tb->rect.left = rect.left - leftDelta;
         out_tb->rect.top = rect.top;
         out_tb->rect.right = rect.right - leftDelta;
@@ -406,7 +452,7 @@ static bool init_single_taskbar_info(HWND handle, bool is_primary, const MonBoun
     out_tb->rect.top = rect.top;
     out_tb->rect.right = rect.right - rightDelta;
     out_tb->rect.bottom = rect.bottom;
-    out_tb->is_show = (rightDelta == 0);
+    out_tb->is_show = (abs(rightDelta) <= 3);
     out_tb->position = TASKBAR_POS_RIGHT;
     return true;
 }
@@ -438,9 +484,8 @@ static BOOL CALLBACK enum_taskbars_proc(HWND hwnd, LPARAM lParam) {
 }
 
 static void refresh_all_taskbars(void) {
-    MonBoundsList mons;
-    memset(&mons, 0, sizeof(mons));
-    EnumDisplayMonitors(NULL, NULL, collect_mon_bounds_proc, (LPARAM)&mons);
+    memset(&g_cachedMons, 0, sizeof(g_cachedMons));
+    EnumDisplayMonitors(NULL, NULL, collect_mon_bounds_proc, (LPARAM)&g_cachedMons);
 
     DiscoveredTaskbars dt;
     memset(&dt, 0, sizeof(dt));
@@ -456,7 +501,6 @@ static void refresh_all_taskbars(void) {
         for (int i = 0; i < dt.count && next_count < MAX_TASKBARS; i++) {
             if (dt.is_primary[i] != want_primary) continue;
 
-            /* Find prior state for this HWND to preserve hiding stack & monitor */
             int old_idx = -1;
             for (int k = 0; k < g_taskbarCount; k++) {
                 if (g_taskbars[k].info.handle == dt.handles[i]) {
@@ -466,7 +510,7 @@ static void refresh_all_taskbars(void) {
             }
             HMONITOR prev_mon = (old_idx >= 0) ? g_taskbars[old_idx].info.monitor : NULL;
             TaskbarInfo info;
-            if (init_single_taskbar_info(dt.handles[i], dt.is_primary[i], &mons, prev_mon, &info)) {
+            if (init_single_taskbar_info(dt.handles[i], dt.is_primary[i], &g_cachedMons, prev_mon, &info)) {
                 next_states[next_count].info = info;
                 if (old_idx >= 0) {
                     next_states[next_count].hiding_windows = g_taskbars[old_idx].hiding_windows;
@@ -479,6 +523,25 @@ static void refresh_all_taskbars(void) {
 
     memcpy(g_taskbars, next_states, sizeof(next_states));
     g_taskbarCount = next_count;
+    g_needDiscovery = false;
+}
+
+/* Fast per-tick rect refresh without EnumWindows / EnumDisplayMonitors */
+static bool refresh_taskbar_rects_fast(void) {
+    if (g_taskbarCount <= 0 || g_cachedMons.count <= 0) return false;
+    for (int i = 0; i < g_taskbarCount; i++) {
+        HWND h = g_taskbars[i].info.handle;
+        if (!IsWindow(h) || !IsWindowVisible(h)) {
+            return false;
+        }
+        TaskbarInfo updated;
+        if (!init_single_taskbar_info(h, g_taskbars[i].info.is_primary, &g_cachedMons,
+                                      g_taskbars[i].info.monitor, &updated)) {
+            return false;
+        }
+        g_taskbars[i].info = updated;
+    }
+    return true;
 }
 
 static double get_primary_display_diagonal_inches(void) {
@@ -521,23 +584,47 @@ static double get_max_display_diagonal_inches(void) {
     return g_cachedMaxDiagonal;
 }
 
+static bool is_taskbar_popup_class(const wchar_t *cls) {
+    if (!cls || !*cls) return false;
+    return wcscmp(cls, L"#32768") == 0 ||
+           wcscmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+           wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+           wcscmp(cls, L"TaskListThumbnailWnd") == 0 ||
+           wcscmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0 ||
+           wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+           wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+           wcscmp(cls, L"PopupHost") == 0 ||
+           wcscmp(cls, L"Shell_LightDismissOverlay") == 0 ||
+           wcscmp(cls, FLYOUT_WND_CLASS) == 0 ||
+           wcscmp(cls, SUBMENU_WND_CLASS) == 0;
+}
+
 static bool is_ignored_shell_class(const wchar_t *cls) {
     if (!cls || !*cls) return false;
+    if (is_taskbar_popup_class(cls)) return true;
     return wcscmp(cls, L"Progman") == 0 ||
            wcscmp(cls, L"WorkerW") == 0 ||
            wcscmp(cls, L"Shell_TrayWnd") == 0 ||
            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-           wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-           wcscmp(cls, L"TaskListThumbnailWnd") == 0 ||
            wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
            wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0 ||
            wcscmp(cls, L"StartMenuExperienceHost") == 0 ||
            wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
            wcscmp(cls, L"TaskSwitcherWnd") == 0 ||
            wcscmp(cls, L"#32771") == 0 ||
-           wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
            wcscmp(cls, L"ForegroundStaging") == 0 ||
            wcscmp(cls, L"DV2ControlHost") == 0;
+}
+
+static bool is_window_invisible(HWND hwnd) {
+    if (!IsWindowVisible(hwnd)) return true;
+    if (g_pfnDwmGetWindowAttribute) {
+        BOOL cloaked = FALSE;
+        if (SUCCEEDED(g_pfnDwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool get_effective_window_rect(HWND hwnd, RECT *out_rect, bool *out_had_frame) {
@@ -556,73 +643,140 @@ static bool get_effective_window_rect(HWND hwnd, RECT *out_rect, bool *out_had_f
     return GetWindowRect(hwnd, out_rect) != FALSE;
 }
 
-static bool is_foreground_fullscreen_on_monitor(HMONITOR taskbarMonitor) {
-    if (!taskbarMonitor) return false;
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
+/* Returns the monitor if the foreground app is borderless fullscreen on it, else NULL */
+static HMONITOR get_foreground_fullscreen_monitor(HWND fg) {
+    if (!fg) return NULL;
 
     wchar_t cls[128];
     if (GetClassNameW(fg, cls, 128) > 0 && is_ignored_shell_class(cls)) {
-        return false;
+        return NULL;
     }
 
     HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    if (mon != taskbarMonitor) return false;
+    if (!mon) return NULL;
 
     WINDOWPLACEMENT wp;
     memset(&wp, 0, sizeof(WINDOWPLACEMENT));
     wp.length = sizeof(WINDOWPLACEMENT);
-    if (GetWindowPlacement(fg, &wp)) {
-        if (wp.showCmd == SW_SHOWMAXIMIZED) return false;
+    if (GetWindowPlacement(fg, &wp) && wp.showCmd == SW_SHOWMAXIMIZED) {
+        return NULL;
     }
 
     LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-    if ((style & WS_CAPTION) == WS_CAPTION) return false;
+    if ((style & WS_CAPTION) == WS_CAPTION) return NULL;
 
     RECT rect;
-    if (!get_effective_window_rect(fg, &rect, NULL)) return false;
+    if (!get_effective_window_rect(fg, &rect, NULL)) return NULL;
 
     MONITORINFO mi;
     memset(&mi, 0, sizeof(MONITORINFO));
     mi.cbSize = sizeof(MONITORINFO);
-    if (!GetMonitorInfoW(mon, &mi)) return false;
+    if (!GetMonitorInfoW(mon, &mi)) return NULL;
 
     if (rect.left <= mi.rcMonitor.left &&
         rect.top <= mi.rcMonitor.top &&
         rect.right >= mi.rcMonitor.right &&
         rect.bottom >= mi.rcMonitor.bottom) {
-        return true;
+        return mon;
     }
-
-    return false;
+    return NULL;
 }
 
-static bool is_any_taskbar_monitor_fullscreen(void) {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
-    HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    if (!fgMon) return false;
+static bool is_taskbar_interaction_active(HWND fg, POINT cursorPt, bool hasCursor) {
+    /* 1. Our own flyout or submenu is open */
+    HWND hFly = FindWindowW(FLYOUT_WND_CLASS, NULL);
+    if (hFly && IsWindowVisible(hFly)) return true;
+    HWND hSub = FindWindowW(SUBMENU_WND_CLASS, NULL);
+    if (hSub && IsWindowVisible(hSub)) return true;
 
+    HWND hMain = get_main_taskbar_handle();
+    DWORD shellPid = 0;
+    if (hMain) {
+        GetWindowThreadProcessId(hMain, &shellPid);
+    }
+
+    /* 2. Classic Win32 modal menu active on any taskbar thread */
     for (int i = 0; i < g_taskbarCount; i++) {
-        if (g_taskbars[i].info.monitor == fgMon) {
-            return is_foreground_fullscreen_on_monitor(fgMon);
+        DWORD tid = GetWindowThreadProcessId(g_taskbars[i].info.handle, NULL);
+        if (tid) {
+            GUITHREADINFO gti;
+            memset(&gti, 0, sizeof(gti));
+            gti.cbSize = sizeof(gti);
+            if (GetGUIThreadInfo(tid, &gti) &&
+                (gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE))) {
+                return true;
+            }
         }
     }
 
-    HMONITOR mainMon = get_main_taskbar_monitor();
-    if (mainMon == fgMon) {
-        return is_foreground_fullscreen_on_monitor(mainMon);
+    /* 3. Any visible classic Win32 popup menu (#32768) while taskbar is visible */
+    HWND hMenu = FindWindowW(L"#32768", NULL);
+    if (hMenu && !is_window_invisible(hMenu)) {
+        return true;
     }
+
+    /* 4. Visible Windows 11 XAML popup menu / Jump List owned by Explorer */
+    if (shellPid != 0) {
+        HWND hPopup = NULL;
+        while ((hPopup = FindWindowExW(NULL, hPopup, L"Xaml_WindowedPopupClass", NULL)) != NULL) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hPopup, &pid);
+            if (pid == shellPid && !is_window_invisible(hPopup)) {
+                RECT pr;
+                if (GetWindowRect(hPopup, &pr) && pr.right > pr.left && pr.bottom > pr.top) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    /* 5. Visible Win11/Win10 tray overflow flyout */
+    HWND hOverflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", NULL);
+    if (hOverflow && !is_window_invisible(hOverflow)) return true;
+    HWND hOldOverflow = FindWindowW(L"NotifyIconOverflowWindow", NULL);
+    if (hOldOverflow && !is_window_invisible(hOldOverflow)) return true;
+
+    /* 6. Foreground window is Start / Search / Quick Settings / Input Switcher */
+    if (fg) {
+        wchar_t cls[128];
+        if (GetClassNameW(fg, cls, 128) > 0) {
+            if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+                wcscmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0 ||
+                wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+                wcscmp(cls, L"NotifyIconOverflowWindow") == 0) {
+                return true;
+            }
+        }
+    }
+
+    /* 7. Cursor is over a taskbar popup / thumbnail / flyout */
+    if (hasCursor) {
+        HWND over = WindowFromPoint(cursorPt);
+        HWND root = over ? GetAncestor(over, GA_ROOT) : NULL;
+        if (root) {
+            wchar_t cls[128];
+            if (GetClassNameW(root, cls, 128) > 0 && is_taskbar_popup_class(cls)) {
+                if (wcscmp(cls, L"Xaml_WindowedPopupClass") != 0) {
+                    return true;
+                }
+                DWORD pid = 0;
+                GetWindowThreadProcessId(root, &pid);
+                if (pid == shellPid) {
+                    return true;
+                }
+            }
+        }
+    }
+
     return false;
 }
 
-static TaskbarBehavior check_if_mouse_over(const TaskbarInfo *tb, const AppSettings *settings) {
-    if (settings->hide_taskbar_when_fullscreen && is_foreground_fullscreen_on_monitor(tb->monitor)) {
+static TaskbarBehavior check_if_mouse_over(const TaskbarInfo *tb, const AppSettings *settings,
+                                           HMONITOR fullscreenMon, POINT pt, bool hasCursor) {
+    if (settings->hide_taskbar_when_fullscreen && fullscreenMon == tb->monitor) {
         return TASKBAR_BEHAVIOR_PENDING;
     }
-
-    POINT pt;
-    if (!GetCursorPos(&pt)) return TASKBAR_BEHAVIOR_PENDING;
+    if (!hasCursor) return TASKBAR_BEHAVIOR_PENDING;
 
     HWND mouseOver = WindowFromPoint(pt);
     if (!mouseOver) return TASKBAR_BEHAVIOR_PENDING;
@@ -659,17 +813,6 @@ static TaskbarBehavior check_if_mouse_over(const TaskbarInfo *tb, const AppSetti
 
     set_add(&g_nonMouseOverShowHandleSet, mouseOver);
     return TASKBAR_BEHAVIOR_PENDING;
-}
-
-static bool is_window_invisible(HWND hwnd) {
-    if (!IsWindowVisible(hwnd)) return true;
-    if (g_pfnDwmGetWindowAttribute) {
-        BOOL cloaked = FALSE;
-        if (SUCCEEDED(g_pfnDwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static bool rects_intersect_strict(const RECT *a, const RECT *b) {
@@ -830,9 +973,9 @@ static bool has_live_stack_obscurer(TaskbarState *st) {
     return false;
 }
 
-static bool evaluate_single_taskbar_obscured(TaskbarState *st, const VisibleWinList *wins) {
+/* Fast O(1) obscurer check before resorting to EnumWindows */
+static bool evaluate_fast_obscured(TaskbarState *st, HWND fg) {
     const TaskbarInfo *tb = &st->info;
-    HWND fg = wins->fg;
 
     if (fg && (fg == tb->handle || set_contains(&g_desktopHandleSet, fg))) {
         st->last_fg = fg;
@@ -869,11 +1012,13 @@ static bool evaluate_single_taskbar_obscured(TaskbarState *st, const VisibleWinL
         }
     }
 
-    if (has_live_stack_obscurer(st)) {
-        return true;
-    }
+    return has_live_stack_obscurer(st);
+}
 
-    /* Check any visible non-tool application window intersecting this taskbar on its monitor */
+static bool evaluate_enum_obscured(TaskbarState *st, const VisibleWinList *wins) {
+    const TaskbarInfo *tb = &st->info;
+    HWND fg = wins->fg;
+
     for (int i = 0; i < wins->count; i++) {
         const VisibleWinInfo *v = &wins->items[i];
         if (v->is_zoomed && v->monitor != tb->monitor) continue;
@@ -973,73 +1118,136 @@ TaskbarMultiAction taskbar_decide_multi_action(const TaskbarInfo *taskbars, cons
 
 void taskbar_engine_tick(const AppSettings *settings) {
     if (!settings || settings->auto_mode != AUTO_MODE_AUTO) {
+        g_fastTickRequested = false;
         return;
     }
 
-    /* Every 5 ticks (625 ms): re-evaluate environment & discover primary/secondary taskbars */
-    if (g_timerCount % 5 == 0) {
+    g_fastTickRequested = false;
+    ULONGLONG now = GetTickCount64();
+
+    /* 1. Large-screen override check (uses cached diagonals) */
+    if (!settings->disable_large_screen_override) {
         double currentDiag = (settings->detection_mode == SCREEN_DETECTION_ANY) ?
             get_max_display_diagonal_inches() : get_primary_display_diagonal_inches();
-
-        if (!settings->disable_large_screen_override && currentDiag > settings->large_screen_threshold) {
+        if (currentDiag > settings->large_screen_threshold) {
             HWND h = get_main_taskbar_handle();
             if (h) cancel_autohide(h);
             g_taskbarCount = 0;
-        } else {
-            refresh_all_taskbars();
-            if (settings->hide_taskbar_when_fullscreen && is_any_taskbar_monitor_fullscreen()) {
-                HWND h = get_main_taskbar_handle();
-                if (h) cancel_autohide(h);
-                g_taskbarCount = 0;
-            } else {
-                HWND h = get_main_taskbar_handle();
-                if (h && is_not_autohide(h)) {
-                    set_autohide(h);
-                }
-            }
+            g_lastAutoHideChecked = false;
+            return;
         }
     }
 
+    /* 2. Discover taskbars only when needed, otherwise do a fast rect refresh */
+    bool periodic_safety = (g_timerCount % 40 == 0);
+    if (g_needDiscovery || g_taskbarCount == 0 || periodic_safety || !refresh_taskbar_rects_fast()) {
+        refresh_all_taskbars();
+    }
+
+    HWND fg = GetForegroundWindow();
+    HMONITOR fullscreenMon = settings->hide_taskbar_when_fullscreen
+        ? get_foreground_fullscreen_monitor(fg)
+        : NULL;
+
+    bool any_tb_fullscreen = false;
+    if (fullscreenMon) {
+        for (int i = 0; i < g_taskbarCount; i++) {
+            if (g_taskbars[i].info.monitor == fullscreenMon) {
+                any_tb_fullscreen = true;
+                break;
+            }
+        }
+        if (!any_tb_fullscreen && get_main_taskbar_monitor() == fullscreenMon) {
+            any_tb_fullscreen = true;
+        }
+    }
+
+    if (any_tb_fullscreen) {
+        HWND h = get_main_taskbar_handle();
+        if (h) cancel_autohide(h);
+        g_wasFullscreenPaused = true;
+        g_lastAutoHideChecked = false;
+        g_timerCount++;
+        return;
+    } else if (g_wasFullscreenPaused || !g_lastAutoHideChecked || periodic_safety) {
+        HWND h = get_main_taskbar_handle();
+        if (h) set_autohide(h);
+        g_wasFullscreenPaused = false;
+        g_lastAutoHideChecked = true;
+    }
+
     if (g_taskbarCount > 0) {
+        POINT cursorPt = { 0, 0 };
+        bool hasCursor = (GetCursorPos(&cursorPt) != FALSE);
+
+        bool any_currently_shown = false;
+        for (int i = 0; i < g_taskbarCount; i++) {
+            if (g_taskbars[i].info.is_show) {
+                any_currently_shown = true;
+                break;
+            }
+        }
+
+        /* 3. Short-circuit while a taskbar menu / XAML popup / flyout is open */
+        if (any_currently_shown && is_taskbar_interaction_active(fg, cursorPt, hasCursor)) {
+            g_lastHoverOrMenuTick = now;
+            g_fastTickRequested = true;
+            g_timerCount++;
+            return;
+        }
+
         TaskbarInfo infos[MAX_TASKBARS];
         bool want_show[MAX_TASKBARS];
         bool mouse_hover[MAX_TASKBARS];
-        bool need_window_scan = false;
+        bool decided[MAX_TASKBARS];
+        bool need_enum = false;
+        bool any_hover = false;
 
         for (int i = 0; i < g_taskbarCount; i++) {
             infos[i] = g_taskbars[i].info;
             want_show[i] = false;
             mouse_hover[i] = false;
+            decided[i] = false;
 
-            TaskbarBehavior beh = check_if_mouse_over(&infos[i], settings);
+            TaskbarBehavior beh = check_if_mouse_over(&infos[i], settings, fullscreenMon, cursorPt, hasCursor);
             if (beh == TASKBAR_BEHAVIOR_DO_NOTHING) {
                 mouse_hover[i] = true;
                 want_show[i] = true;
+                decided[i] = true;
+                any_hover = true;
             } else if (beh == TASKBAR_BEHAVIOR_SHOW) {
                 want_show[i] = true;
+                decided[i] = true;
+                any_hover = true;
+            } else if (evaluate_fast_obscured(&g_taskbars[i], fg)) {
+                /* O(1) fast path: fg or live stack window already covers this taskbar */
+                want_show[i] = false;
+                decided[i] = true;
             } else {
-                need_window_scan = true;
+                need_enum = true;
             }
         }
 
-        VisibleWinList wins;
-        memset(&wins, 0, sizeof(wins));
-        wins.fg = GetForegroundWindow();
-        if (need_window_scan) {
+        if (any_hover) {
+            g_lastHoverOrMenuTick = now;
+            g_fastTickRequested = true;
+        }
+
+        if (need_enum) {
+            VisibleWinList wins;
+            memset(&wins, 0, sizeof(wins));
+            wins.fg = fg;
             EnumWindows(enum_visible_windows_proc, (LPARAM)&wins);
-        }
 
-        for (int i = 0; i < g_taskbarCount; i++) {
-            if (!mouse_hover[i] && !want_show[i]) {
-                bool obscured = evaluate_single_taskbar_obscured(&g_taskbars[i], &wins);
-                want_show[i] = !obscured;
+            for (int i = 0; i < g_taskbarCount; i++) {
+                if (!decided[i]) {
+                    bool obscured = evaluate_enum_obscured(&g_taskbars[i], &wins);
+                    want_show[i] = !obscured;
+                }
             }
         }
 
-        HMONITOR preferred_mon = NULL;
-        if (wins.fg) {
-            preferred_mon = MonitorFromWindow(wins.fg, MONITOR_DEFAULTTONEAREST);
-        }
+        HMONITOR preferred_mon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : NULL;
         bool pref_is_clear = false;
         for (int i = 0; i < g_taskbarCount; i++) {
             if (infos[i].monitor == preferred_mon && want_show[i]) {
@@ -1047,28 +1255,50 @@ void taskbar_engine_tick(const AppSettings *settings) {
                 break;
             }
         }
-        if (!pref_is_clear) {
-            POINT pt;
-            if (GetCursorPos(&pt)) {
-                preferred_mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            }
+        if (!pref_is_clear && hasCursor) {
+            preferred_mon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
         }
 
         TaskbarMultiAction act = taskbar_decide_multi_action(infos, want_show, mouse_hover,
                                                              g_taskbarCount, preferred_mon);
+
+        /* 4. Apply grace period before hiding (bridges Win11 floating menu gap) */
+        if (act.send_hide && g_lastHoverOrMenuTick != 0 && (now - g_lastHoverOrMenuTick) < HIDE_GRACE_MS) {
+            act.send_hide = false;
+            g_fastTickRequested = true;
+        }
+
+        /* 5. Throttle duplicate 0x05D1 messages during Explorer slide animations */
         HWND hMain = get_main_taskbar_handle();
         if (hMain) {
             if (act.send_show) {
-                PostMessageW(hMain, TRAY_BAR_FLAG, (WPARAM)1, (LPARAM)act.show_monitor);
+                bool dup = (g_lastMsgKind == 1 && g_lastMsgMonitor == act.show_monitor &&
+                            (now - g_lastMsgTick) < MSG_THROTTLE_MS);
+                if (!dup) {
+                    PostMessageW(hMain, TRAY_BAR_FLAG, (WPARAM)1, (LPARAM)act.show_monitor);
+                    g_lastMsgKind = 1;
+                    g_lastMsgMonitor = act.show_monitor;
+                    g_lastMsgTick = now;
+                }
+                g_fastTickRequested = true;
             } else if (act.send_hide) {
-                PostMessageW(hMain, TRAY_BAR_FLAG, 0, 0);
+                bool dup = (g_lastMsgKind == 2 && (now - g_lastMsgTick) < MSG_THROTTLE_MS);
+                if (!dup) {
+                    PostMessageW(hMain, TRAY_BAR_FLAG, 0, 0);
+                    g_lastMsgKind = 2;
+                    g_lastMsgMonitor = NULL;
+                    g_lastMsgTick = now;
+                }
+                g_fastTickRequested = true;
+            } else {
+                g_lastMsgKind = 0;
             }
         }
     }
 
     g_timerCount++;
 
-    /* Clear caches every 7200 ticks (15 mins) */
+    /* Clear handle caches periodically */
     if (g_timerCount > 7200) {
         g_timerCount = 0;
         set_clear(&g_desktopHandleSet);
@@ -1092,13 +1322,16 @@ void taskbar_engine_restore(bool show_taskbar) {
             PostMessageW(h, TRAY_BAR_FLAG, 0, 0);
         }
     }
+    g_lastMsgKind = 0;
+    g_lastAutoHideChecked = false;
 }
 
 void taskbar_engine_stop(const AppSettings *settings) {
     taskbar_engine_restore(settings ? settings->show_taskbar_when_exit : true);
-    if (g_hDwmapi) {
+    if (g_hDwmapi && g_ownsDwmapiRef) {
         FreeLibrary(g_hDwmapi);
-        g_hDwmapi = NULL;
-        g_pfnDwmGetWindowAttribute = NULL;
     }
+    g_hDwmapi = NULL;
+    g_ownsDwmapiRef = false;
+    g_pfnDwmGetWindowAttribute = NULL;
 }

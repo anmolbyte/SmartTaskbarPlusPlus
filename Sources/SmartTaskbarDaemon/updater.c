@@ -44,6 +44,17 @@ static bool ends_with_ci(const char *s, const char *suffix) {
     return _stricmp(s + (slen - flen), suffix) == 0;
 }
 
+typedef HINTERNET (WINAPI *pfnWinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+typedef BOOL      (WINAPI *pfnWinHttpSetTimeouts)(HINTERNET, int, int, int, int);
+typedef HINTERNET (WINAPI *pfnWinHttpConnect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
+typedef HINTERNET (WINAPI *pfnWinHttpOpenRequest)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+typedef BOOL      (WINAPI *pfnWinHttpSendRequest)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+typedef BOOL      (WINAPI *pfnWinHttpReceiveResponse)(HINTERNET, LPVOID);
+typedef BOOL      (WINAPI *pfnWinHttpQueryHeaders)(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+typedef BOOL      (WINAPI *pfnWinHttpQueryDataAvailable)(HINTERNET, LPDWORD);
+typedef BOOL      (WINAPI *pfnWinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
+typedef BOOL      (WINAPI *pfnWinHttpCloseHandle)(HINTERNET);
+
 static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)lpParam;
     HWND hNotify = ctx->hNotifyWnd;
@@ -57,49 +68,72 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     }
     res->manual_check = manual;
 
-    HINTERNET hSession = WinHttpOpen(L"SmartTaskbar-App",
-                                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                     WINHTTP_NO_PROXY_NAME,
-                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    HMODULE hWinHttp = LoadLibraryW(L"winhttp.dll");
+    if (!hWinHttp) {
+        swprintf(res->error_msg, 256, L"Failed to load winhttp.dll (error %lu).", GetLastError());
+        goto done;
+    }
+
+    pfnWinHttpOpen               fnOpen       = (pfnWinHttpOpen)(void *)GetProcAddress(hWinHttp, "WinHttpOpen");
+    pfnWinHttpSetTimeouts        fnTimeouts   = (pfnWinHttpSetTimeouts)(void *)GetProcAddress(hWinHttp, "WinHttpSetTimeouts");
+    pfnWinHttpConnect            fnConnect    = (pfnWinHttpConnect)(void *)GetProcAddress(hWinHttp, "WinHttpConnect");
+    pfnWinHttpOpenRequest        fnOpenReq    = (pfnWinHttpOpenRequest)(void *)GetProcAddress(hWinHttp, "WinHttpOpenRequest");
+    pfnWinHttpSendRequest        fnSendReq    = (pfnWinHttpSendRequest)(void *)GetProcAddress(hWinHttp, "WinHttpSendRequest");
+    pfnWinHttpReceiveResponse    fnRecvResp   = (pfnWinHttpReceiveResponse)(void *)GetProcAddress(hWinHttp, "WinHttpReceiveResponse");
+    pfnWinHttpQueryHeaders       fnQueryHdr   = (pfnWinHttpQueryHeaders)(void *)GetProcAddress(hWinHttp, "WinHttpQueryHeaders");
+    pfnWinHttpQueryDataAvailable fnQueryAvail = (pfnWinHttpQueryDataAvailable)(void *)GetProcAddress(hWinHttp, "WinHttpQueryDataAvailable");
+    pfnWinHttpReadData           fnReadData   = (pfnWinHttpReadData)(void *)GetProcAddress(hWinHttp, "WinHttpReadData");
+    pfnWinHttpCloseHandle        fnClose      = (pfnWinHttpCloseHandle)(void *)GetProcAddress(hWinHttp, "WinHttpCloseHandle");
+
+    if (!fnOpen || !fnTimeouts || !fnConnect || !fnOpenReq || !fnSendReq ||
+        !fnRecvResp || !fnQueryHdr || !fnQueryAvail || !fnReadData || !fnClose) {
+        swprintf(res->error_msg, 256, L"Required WinHTTP exports were not found.");
+        goto done;
+    }
+
+    HINTERNET hSession = fnOpen(L"SmartTaskbar-App",
+                                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                WINHTTP_NO_PROXY_NAME,
+                                WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
         swprintf(res->error_msg, 256, L"WinHttpOpen failed (error %lu).", GetLastError());
         goto done;
     }
 
-    WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 10000);
+    fnTimeouts(hSession, 5000, 5000, 5000, 10000);
 
-    HINTERNET hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hConnect = fnConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect) {
         swprintf(res->error_msg, 256, L"Could not connect to GitHub (error %lu).", GetLastError());
-        WinHttpCloseHandle(hSession);
+        fnClose(hSession);
         goto done;
     }
 
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET",
-                                            L"/repos/anmolbyte/SmartTaskbarPlusPlus/releases/latest",
-                                            NULL, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            WINHTTP_FLAG_SECURE);
+    HINTERNET hRequest = fnOpenReq(hConnect, L"GET",
+                                   L"/repos/anmolbyte/SmartTaskbarPlusPlus/releases/latest",
+                                   NULL, WINHTTP_NO_REFERER,
+                                   WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                   WINHTTP_FLAG_SECURE);
     if (!hRequest) {
         swprintf(res->error_msg, 256, L"WinHttpOpenRequest failed (error %lu).", GetLastError());
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
+        fnClose(hConnect);
+        fnClose(hSession);
         goto done;
     }
 
-    BOOL ok = WinHttpSendRequest(hRequest,
-                                 L"Accept: application/vnd.github+json\r\n",
-                                 (DWORD)-1L,
-                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    if (ok) ok = WinHttpReceiveResponse(hRequest, NULL);
+    BOOL ok = fnSendReq(hRequest,
+                        L"Accept: application/vnd.github+json\r\n",
+                        (DWORD)-1L,
+                        WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (ok) ok = fnRecvResp(hRequest, NULL);
 
     DWORD statusCode = 0;
     DWORD statusSize = sizeof(statusCode);
     if (ok) {
-        WinHttpQueryHeaders(hRequest,
-                            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX,
-                            &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+        fnQueryHdr(hRequest,
+                   WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                   WINHTTP_HEADER_NAME_BY_INDEX,
+                   &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
     }
 
     if (!ok || statusCode < 200 || statusCode >= 300) {
@@ -108,9 +142,9 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         } else {
             swprintf(res->error_msg, 256, L"GitHub API returned HTTP %lu.", statusCode);
         }
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
+        fnClose(hRequest);
+        fnClose(hConnect);
+        fnClose(hSession);
         goto done;
     }
 
@@ -119,7 +153,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     char *json_buf = (char *)malloc(cap);
     if (json_buf) {
         DWORD dwSize = 0;
-        while (WinHttpQueryDataAvailable(hRequest, &dwSize) && dwSize > 0) {
+        while (fnQueryAvail(hRequest, &dwSize) && dwSize > 0) {
             if (total + dwSize + 1 > 512 * 1024) break;
             if (total + dwSize + 1 > cap) {
                 while (cap < total + dwSize + 1) cap *= 2;
@@ -128,15 +162,15 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
                 json_buf = nb;
             }
             DWORD dwRead = 0;
-            if (!WinHttpReadData(hRequest, json_buf + total, dwSize, &dwRead) || dwRead == 0) break;
+            if (!fnReadData(hRequest, json_buf + total, dwSize, &dwRead) || dwRead == 0) break;
             total += dwRead;
         }
         json_buf[total] = '\0';
     }
 
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
+    fnClose(hRequest);
+    fnClose(hConnect);
+    fnClose(hSession);
 
     if (!json_buf || total == 0) {
         free(json_buf);
@@ -186,6 +220,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     json_free(root);
 
 done:
+    if (hWinHttp) FreeLibrary(hWinHttp);
     InterlockedExchange(&g_isChecking, 0);
     if (!hNotify || !IsWindow(hNotify) || !PostMessageW(hNotify, WM_APP_UPDATE_RESULT, 0, (LPARAM)res)) {
         free(res);

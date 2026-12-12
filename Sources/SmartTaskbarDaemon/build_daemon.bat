@@ -32,7 +32,7 @@ if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Resource compilation failed.
     exit /b 1
 )
-cl.exe /nologo /O2 /W3 /D_CRT_SECURE_NO_WARNINGS /D_WIN32_WINNT=0x0A00 /Fe:"%OUTPUT_DIR%\SmartTaskbarDaemon.exe" %C_SRCS% daemon.res user32.lib shell32.lib gdi32.lib advapi32.lib dwmapi.lib dxva2.lib comctl32.lib ole32.lib oleaut32.lib wbemuuid.lib uuid.lib winhttp.lib /link /SUBSYSTEM:WINDOWS
+cl.exe /nologo /Os /GL /DNDEBUG /W3 /D_CRT_SECURE_NO_WARNINGS /D_WIN32_WINNT=0x0A00 /Fe:"%OUTPUT_DIR%\SmartTaskbarDaemon.exe" %C_SRCS% daemon.res user32.lib shell32.lib gdi32.lib advapi32.lib dwmapi.lib dxva2.lib comctl32.lib ole32.lib oleaut32.lib wbemuuid.lib uuid.lib /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] MSVC build failed.
     exit /b 1
@@ -60,7 +60,10 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo [INFO] Compiling Pure Win32 app with %GCC_CMD%...
-"%GCC_CMD%" -O2 -s -Wall -Wextra -std=c99 -D_WIN32_WINNT=0x0A00 %C_SRCS% daemon.res.o -o "%OUTPUT_DIR%\SmartTaskbarDaemon.exe" -mwindows -lshell32 -luser32 -lgdi32 -ladvapi32 -ldwmapi -ldxva2 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -luuid -lwinhttp -lm
+set GCC_LTO_FLAG=
+echo int _flt_chk(void){return 0;} | "%GCC_CMD%" -x c -flto -c - -o nul >nul 2>&1
+if %ERRORLEVEL% EQU 0 set GCC_LTO_FLAG=-flto
+"%GCC_CMD%" -Os -DNDEBUG %GCC_LTO_FLAG% -ffunction-sections -fdata-sections -s -Wall -Wextra -std=c99 -D_WIN32_WINNT=0x0A00 %C_SRCS% daemon.res.o -o "%OUTPUT_DIR%\SmartTaskbarDaemon.exe" -mwindows -Wl,--gc-sections -lshell32 -luser32 -lgdi32 -ladvapi32 -ldwmapi -ldxva2 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -luuid -lm
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] GCC compilation failed.
     exit /b 1

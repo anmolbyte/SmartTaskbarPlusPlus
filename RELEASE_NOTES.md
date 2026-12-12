@@ -1,3 +1,22 @@
+# SmartTaskbar++ 2.3.1 — Windows 11 Bugfixes & Performance Optimizations 🛠️
+
+## 🌟 What's Fixed & Improved in 2.3.1
+
+### 1. Windows 11 Taskbar Auto-Hide & Context Menu Fixes
+* **Right-Click Menu & Shell Flyout Detection**: Recognizes Windows 11 XAML popups (`Xaml_WindowedPopupClass` scoped to Explorer's PID), `#32768` classic menus, `GUI_INMENUMODE`, tray overflow flyouts (`TopLevelWindowForOverflowXamlIsland` / `NotifyIconOverflowWindow`), Start/Search/Quick Settings, and SmartTaskbar++'s own flyout/submenu — preventing the hidden taskbar from collapsing while a menu is open, while checking `DWMWA_CLOAKED` so dismissing a menu with `Esc` never leaves the taskbar stuck open.
+* **350 ms Hide Grace Period**: Bridges the floating ~8–12 px gap between the Windows 11 taskbar and its menus/thumbnail previews so moving the cursor onto a popup does not trigger an instant hide.
+* **Per-Tick Rect Refresh & 0x05D1 Deduplication**: Refreshes taskbar geometry every tick and throttles duplicate `0x05D1` show/hide messages within 500 ms during Explorer's XAML slide animations.
+* **DPI-Safe Geometry Detection**: Widened alignment and off-screen tolerances in `compute_geometry_scored()` for Windows 11 125%–200% DPI scaling.
+
+### 2. CPU, RAM, Disk I/O & Power Optimizations
+* **Event-Driven Engine + Adaptive Timer**: Added `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND`, `MOVESIZEEND`, `MINIMIZESTART`/`END`, `OBJECT_DESTROY`) and `O(1)` foreground/stack fast-path checks before `EnumWindows`. Engine timer runs at `0 ms` when Auto Mode is off or the session is locked (`wtsapi32.dll`) / suspended (`WM_POWERBROADCAST`), `125 ms` during active transitions/hover, and `500 ms` when idle.
+* **Dynamic `winhttp.dll` Loading**: `winhttp.dll` is now loaded only inside the update check worker thread and unloaded immediately afterward (no persistent WinHTTP/TLS stack in idle RAM, no `winhttp` link dependency).
+* **On-Demand Settings UI & Flyout Resources**: Deferred `InitCommonControlsEx` until first UI/flyout open, shared a single target-ID table across hotkey cards, allocated Settings UI row/card arrays dynamically on open and trimmed working set on close, and cached GDI pens in `flyout.c`.
+* **Cached Settings/Log Paths & Log Rotation**: Cached `settings_get_path()` via `InitOnceExecuteOnce`, cached the `daemon.log` path with a 256 KB cap, and gated verbose trace logging behind `#ifndef NDEBUG` (errors/crashes always log via `daemon_log_error`).
+* **Size-Optimized Release Builds**: Added `/Os /GL /DNDEBUG` + `/LTCG /OPT:REF /OPT:ICF` (MSVC) and `-Os -DNDEBUG -flto -ffunction-sections -fdata-sections -Wl,--gc-sections -s` (GCC).
+
+---
+
 # SmartTaskbar++ 2.3.0 — Multi-Monitor, DDC/CI Extended Controls & Custom Matrices 🖥️
 
 ## 🌟 What's New in 2.3.0

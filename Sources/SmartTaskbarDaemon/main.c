@@ -5,6 +5,7 @@
 #include <objbase.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include "settings.h"
 #include "magnification_effect.h"
 #include "taskbar_engine.h"
@@ -20,47 +21,171 @@
 #define IDT_UPDATE_STARTUP_TIMER  2
 #define IDT_UPDATE_PERIODIC_TIMER 3
 
+#define ENGINE_FAST_MS            125
+#define ENGINE_IDLE_MS            500
+#define MAX_LOG_FILE_BYTES        (256 * 1024)
+
+#ifndef WM_WTSSESSION_CHANGE
+#define WM_WTSSESSION_CHANGE      0x02B1
+#define WTS_SESSION_LOCK          0x7
+#define WTS_SESSION_UNLOCK        0x8
+#endif
+#ifndef NOTIFY_FOR_THIS_SESSION
+#define NOTIFY_FOR_THIS_SESSION   0
+#endif
+
 static CRITICAL_SECTION g_logCs;
 static INIT_ONCE g_logCsOnce = INIT_ONCE_STATIC_INIT;
+static wchar_t g_logPath[MAX_PATH] = L"";
 
 static BOOL CALLBACK init_log_cs(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *lpContext) {
     (void)InitOnce; (void)Parameter; (void)lpContext;
     InitializeCriticalSection(&g_logCs);
+
+    wchar_t path[MAX_PATH];
+    if (settings_get_path(path, MAX_PATH)) {
+        wchar_t *slash = wcsrchr(path, L'\\');
+        if (slash) {
+            *slash = L'\0';
+            swprintf(g_logPath, MAX_PATH, L"%ls\\daemon.log", path);
+        }
+    }
     return TRUE;
 }
 
-void daemon_log(const char *fmt, ...) {
+static void daemon_log_v(const char *fmt, va_list args) {
     InitOnceExecuteOnce(&g_logCsOnce, init_log_cs, NULL, NULL);
-
-    wchar_t path[MAX_PATH];
-    if (!settings_get_path(path, MAX_PATH)) return;
-    wchar_t *slash = wcsrchr(path, L'\\');
-    if (!slash) return;
-    *slash = L'\0';
-    wchar_t log_path[MAX_PATH];
-    swprintf(log_path, MAX_PATH, L"%ls\\daemon.log", path);
+    if (!g_logPath[0]) return;
 
     EnterCriticalSection(&g_logCs);
-    FILE *f = _wfopen(log_path, L"a");
+    const wchar_t *mode = L"a";
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(g_logPath, GetFileExInfoStandard, &fad) &&
+        (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > MAX_LOG_FILE_BYTES)) {
+        mode = L"w";
+    }
+
+    FILE *f = _wfopen(g_logPath, mode);
     if (f) {
         SYSTEMTIME st;
         GetLocalTime(&st);
         fprintf(f, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-
-        va_list args;
-        va_start(args, fmt);
         vfprintf(f, fmt, args);
-        va_end(args);
         fprintf(f, "\n");
         fclose(f);
     }
     LeaveCriticalSection(&g_logCs);
 }
 
+void daemon_log_error(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    daemon_log_v(fmt, args);
+    va_end(args);
+}
+
+void daemon_log(const char *fmt, ...) {
+#ifndef NDEBUG
+    va_list args;
+    va_start(args, fmt);
+    daemon_log_v(fmt, args);
+    va_end(args);
+#else
+    (void)fmt;
+#endif
+}
+
 static AppSettings g_settings;
 static HANDLE g_hReloadEvent = NULL;
 static HANDLE g_hWaitHandle = NULL;
 static HANDLE g_hDaemonMutex = NULL;
+
+static HWND g_hMainWnd = NULL;
+static HWINEVENTHOOK g_hHookForeground = NULL;
+static HWINEVENTHOOK g_hHookMoveSize = NULL;
+static HWINEVENTHOOK g_hHookMinimize = NULL;
+static HWINEVENTHOOK g_hHookDestroy = NULL;
+static HMODULE g_hWtsApi = NULL;
+static bool g_wtsRegistered = false;
+static bool g_sessionLocked = false;
+static bool g_systemSuspended = false;
+static UINT g_engineTimerMs = 0;
+
+static void sync_engine_timer(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+
+    settings_lock();
+    bool auto_enabled = (g_settings.auto_mode == AUTO_MODE_AUTO);
+    settings_unlock();
+
+    UINT desired = 0;
+    if (auto_enabled && !g_sessionLocked && !g_systemSuspended) {
+        desired = taskbar_engine_needs_fast_tick() ? ENGINE_FAST_MS : ENGINE_IDLE_MS;
+    }
+
+    if (desired == g_engineTimerMs) return;
+
+    if (desired == 0) {
+        KillTimer(hwnd, IDT_ENGINE_TIMER);
+    } else {
+        SetTimer(hwnd, IDT_ENGINE_TIMER, desired, NULL);
+    }
+    g_engineTimerMs = desired;
+}
+
+static void CALLBACK win_event_proc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
+                                    LONG idObject, LONG idChild,
+                                    DWORD dwEventThread, DWORD dwmsEventTime) {
+    (void)hHook; (void)hwnd; (void)dwEventThread; (void)dwmsEventTime;
+    if (event == EVENT_OBJECT_DESTROY && (idObject != OBJID_WINDOW || idChild != CHILDID_SELF)) {
+        return;
+    }
+    taskbar_engine_on_shell_event();
+    if (g_hMainWnd && g_engineTimerMs == ENGINE_IDLE_MS) {
+        sync_engine_timer(g_hMainWnd);
+    }
+}
+
+static void install_shell_hooks(HWND hwnd) {
+    g_hMainWnd = hwnd;
+    DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    g_hHookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, win_event_proc, 0, 0, flags);
+    g_hHookMoveSize   = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, NULL, win_event_proc, 0, 0, flags);
+    g_hHookMinimize   = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, NULL, win_event_proc, 0, 0, flags);
+    g_hHookDestroy    = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, NULL, win_event_proc, 0, 0, flags);
+
+    g_hWtsApi = LoadLibraryW(L"wtsapi32.dll");
+    if (g_hWtsApi) {
+        typedef BOOL (WINAPI *pfnWTSReg)(HWND, DWORD);
+        FARPROC p = GetProcAddress(g_hWtsApi, "WTSRegisterSessionNotification");
+        pfnWTSReg fnReg = NULL;
+        memcpy(&fnReg, &p, sizeof(fnReg));
+        if (fnReg && fnReg(hwnd, NOTIFY_FOR_THIS_SESSION)) {
+            g_wtsRegistered = true;
+        }
+    }
+}
+
+static void uninstall_shell_hooks(HWND hwnd) {
+    if (g_hHookForeground) { UnhookWinEvent(g_hHookForeground); g_hHookForeground = NULL; }
+    if (g_hHookMoveSize)   { UnhookWinEvent(g_hHookMoveSize);   g_hHookMoveSize = NULL; }
+    if (g_hHookMinimize)   { UnhookWinEvent(g_hHookMinimize);   g_hHookMinimize = NULL; }
+    if (g_hHookDestroy)    { UnhookWinEvent(g_hHookDestroy);    g_hHookDestroy = NULL; }
+
+    if (g_hWtsApi) {
+        if (g_wtsRegistered && hwnd) {
+            typedef BOOL (WINAPI *pfnWTSUnreg)(HWND);
+            FARPROC p = GetProcAddress(g_hWtsApi, "WTSUnRegisterSessionNotification");
+            pfnWTSUnreg fnUnreg = NULL;
+            memcpy(&fnUnreg, &p, sizeof(fnUnreg));
+            if (fnUnreg) fnUnreg(hwnd);
+            g_wtsRegistered = false;
+        }
+        FreeLibrary(g_hWtsApi);
+        g_hWtsApi = NULL;
+    }
+    g_hMainWnd = NULL;
+}
 
 static VOID CALLBACK settings_reload_callback(PVOID lpParam, BOOLEAN TimerOrWaitFired) {
     (void)TimerOrWaitFired;
@@ -74,6 +199,9 @@ static void cleanup_all(HWND hwnd) {
     KillTimer(hwnd, IDT_ENGINE_TIMER);
     KillTimer(hwnd, IDT_UPDATE_STARTUP_TIMER);
     KillTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER);
+    g_engineTimerMs = 0;
+
+    uninstall_shell_hooks(hwnd);
 
     if (g_hWaitHandle) {
         UnregisterWaitEx(g_hWaitHandle, INVALID_HANDLE_VALUE);
@@ -97,12 +225,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     UINT restartMsg = tray_get_taskbar_restart_msg();
     if (restartMsg != 0 && uMsg == restartMsg) {
         tray_on_message(hwnd, uMsg, wParam, lParam, &g_settings);
+        taskbar_engine_invalidate_cache();
+        sync_engine_timer(hwnd);
         return 0;
     }
 
     switch (uMsg) {
         case WM_CREATE:
-            SetTimer(hwnd, IDT_ENGINE_TIMER, 125, NULL);
             SetTimer(hwnd, IDT_UPDATE_STARTUP_TIMER, 5000, NULL);
             SetTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER, 600000, NULL);
             return 0;
@@ -110,6 +239,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         case WM_TIMER:
             if (wParam == IDT_ENGINE_TIMER) {
                 taskbar_engine_tick(&g_settings);
+                sync_engine_timer(hwnd);
             } else if (wParam == IDT_UPDATE_STARTUP_TIMER) {
                 KillTimer(hwnd, IDT_UPDATE_STARTUP_TIMER);
                 if (updater_should_check_now(&g_settings)) {
@@ -121,6 +251,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 }
             }
             return 0;
+
+        case WM_APP_SYNC_TIMER:
+            taskbar_engine_on_shell_event();
+            sync_engine_timer(hwnd);
+            return 0;
+
+        case WM_WTSSESSION_CHANGE:
+            if (wParam == WTS_SESSION_LOCK) {
+                g_sessionLocked = true;
+                sync_engine_timer(hwnd);
+            } else if (wParam == WTS_SESSION_UNLOCK) {
+                g_sessionLocked = false;
+                taskbar_engine_invalidate_cache();
+                sync_engine_timer(hwnd);
+            }
+            return 0;
+
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMSUSPEND) {
+                g_systemSuspended = true;
+                sync_engine_timer(hwnd);
+            } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                g_systemSuspended = false;
+                taskbar_engine_invalidate_cache();
+                sync_engine_timer(hwnd);
+            }
+            return TRUE;
 
         case WM_APP_TRAYMSG:
             tray_on_message(hwnd, uMsg, wParam, lParam, &g_settings);
@@ -159,6 +316,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             brightness_refresh_monitors();
             hotkeys_reload();
             settings_ui_refresh();
+            sync_engine_timer(hwnd);
             return 0;
 
         case WM_SETTINGCHANGE:
@@ -170,6 +328,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             brightness_refresh_monitors();
             hotkeys_reload();
             settings_ui_refresh();
+            sync_engine_timer(hwnd);
             return 0;
 
         case WM_QUERYENDSESSION:
@@ -198,9 +357,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 }
 
 static LONG WINAPI unhandled_exception_handler(EXCEPTION_POINTERS *pExceptionInfo) {
-    daemon_log("CRASH: Unhandled Exception Code 0x%08X at address %p",
-               pExceptionInfo->ExceptionRecord->ExceptionCode,
-               pExceptionInfo->ExceptionRecord->ExceptionAddress);
+    daemon_log_error("CRASH: Unhandled Exception Code 0x%08X at address %p",
+                     pExceptionInfo->ExceptionRecord->ExceptionCode,
+                     pExceptionInfo->ExceptionRecord->ExceptionAddress);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -285,6 +444,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     flyout_init(hInstance, hwnd, &g_settings);
     settings_ui_init(hInstance, hwnd, &g_settings);
     hotkeys_init(hwnd, &g_settings);
+    install_shell_hooks(hwnd);
+    sync_engine_timer(hwnd);
 
     /* If explicitly launched with --settings on cold start, open Settings window */
     if (lpCmdLine && wcsstr(lpCmdLine, L"--settings")) {

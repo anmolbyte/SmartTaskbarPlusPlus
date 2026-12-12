@@ -137,6 +137,9 @@ static void handle_tray_click(AppSettings *settings) {
     if (changed) {
         settings_save(&snap);
         settings_ui_refresh();
+        if (g_hwnd) {
+            PostMessageW(g_hwnd, WM_APP_SYNC_TIMER, 0, 0);
+        }
     }
 }
 

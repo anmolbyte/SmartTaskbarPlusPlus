@@ -36,3 +36,4 @@
 #define WM_APP_SHOW_SETTINGS            (WM_APP + 3)
 #define WM_APP_SHOW_FLYOUT              (WM_APP + 5)
 #define WM_APP_UPDATE_RESULT            (WM_APP + 6)
+#define WM_APP_SYNC_TIMER               (WM_APP + 7)

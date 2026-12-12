@@ -70,6 +70,10 @@ static HFONT g_hFontNormal = NULL;
 static HFONT g_hFontBold = NULL;
 static HBRUSH g_hBgBrush = NULL;
 static HBRUSH g_hHoverBrush = NULL;
+static HPEN g_hSepPen = NULL;
+static HPEN g_hGlyphPen = NULL;
+static HPEN g_hHoverPen = NULL;
+static HPEN g_hBorderPen = NULL;
 static COLORREF g_textColor = RGB(242, 242, 242);
 static COLORREF g_subTextColor = RGB(175, 175, 175);
 static COLORREF g_bgColor = RGB(32, 32, 32);
@@ -77,7 +81,11 @@ static COLORREF g_hoverColor = RGB(52, 52, 52);
 static COLORREF g_borderColor = RGB(62, 62, 62);
 static COLORREF g_sepColor = RGB(56, 56, 56);
 static bool g_isDarkTheme = true;
+static bool g_themeInitialized = false;
+static bool g_commonCtrlsInit = false;
 static UINT g_currentDpi = 96;
+static UINT g_fontDpi = 0;
+static UINT g_penDpi = 0;
 
 static MonitorControls g_controls[MAX_APP_MONITORS];
 static int g_controlCount = 0;
@@ -92,8 +100,25 @@ static int g_subRowCount = 0;
 static int g_subHovered = -1;
 static bool g_subTrackingLeave = false;
 
-static void update_theme_colors(void) {
-    g_isDarkTheme = !ui_is_system_light_theme();
+static void ensure_common_controls(void) {
+    if (g_commonCtrlsInit) return;
+    INITCOMMONCONTROLSEX icc;
+    memset(&icc, 0, sizeof(icc));
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS;
+    InitCommonControlsEx(&icc);
+    g_commonCtrlsInit = true;
+}
+
+static void update_theme_colors(UINT dpi) {
+    bool dark = !ui_is_system_light_theme();
+    if (g_themeInitialized && dark == g_isDarkTheme && dpi == g_penDpi) {
+        return;
+    }
+    g_isDarkTheme = dark;
+    g_themeInitialized = true;
+    g_penDpi = dpi;
+
     if (g_isDarkTheme) {
         g_bgColor = RGB(32, 32, 32);
         g_hoverColor = RGB(52, 52, 52);
@@ -112,11 +137,24 @@ static void update_theme_colors(void) {
 
     if (g_hBgBrush) DeleteObject(g_hBgBrush);
     if (g_hHoverBrush) DeleteObject(g_hHoverBrush);
+    if (g_hSepPen) DeleteObject(g_hSepPen);
+    if (g_hGlyphPen) DeleteObject(g_hGlyphPen);
+    if (g_hHoverPen) DeleteObject(g_hHoverPen);
+    if (g_hBorderPen) DeleteObject(g_hBorderPen);
+
+    int penW = ui_dip(15, dpi) / 10;
+    if (penW < 1) penW = 1;
+
     g_hBgBrush = CreateSolidBrush(g_bgColor);
     g_hHoverBrush = CreateSolidBrush(g_hoverColor);
+    g_hSepPen = CreatePen(PS_SOLID, 1, g_sepColor);
+    g_hGlyphPen = CreatePen(PS_SOLID, penW, g_textColor);
+    g_hHoverPen = CreatePen(PS_SOLID, 1, g_hoverColor);
+    g_hBorderPen = CreatePen(PS_SOLID, 1, g_borderColor);
 }
 
 static void create_fonts(UINT dpi) {
+    if (g_hFontNormal && g_hFontBold && dpi == g_fontDpi) return;
     if (g_hFontNormal) DeleteObject(g_hFontNormal);
     if (g_hFontBold) DeleteObject(g_hFontBold);
 
@@ -127,6 +165,7 @@ static void create_fonts(UINT dpi) {
     g_hFontBold = CreateFontW(textHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_fontDpi = dpi;
 }
 
 static void clear_controls(void) {
@@ -203,18 +242,12 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
     int checkCenterX = ui_dip(18, dpi);
     int chevCenterX = w - ui_dip(16, dpi);
     int radius = ui_dip(5, dpi);
-    int penW = ui_dip(15, dpi) / 10;
-    if (penW < 1) penW = 1;
-
-    HPEN hSepPen = CreatePen(PS_SOLID, 1, g_sepColor);
-    HPEN hGlyphPen = CreatePen(PS_SOLID, penW, g_textColor);
-    HPEN hHoverPen = CreatePen(PS_SOLID, 1, g_hoverColor);
 
     for (int i = 0; i < rowCount; i++) {
         const MenuRow *r = &rows[i];
         if (r->is_separator) {
             int midY = (r->rect.top + r->rect.bottom) / 2;
-            HPEN oldP = (HPEN)SelectObject(hdc, hSepPen);
+            HPEN oldP = (HPEN)SelectObject(hdc, g_hSepPen);
             MoveToEx(hdc, ui_dip(10, dpi), midY, NULL);
             LineTo(hdc, rc.right - ui_dip(10, dpi), midY);
             SelectObject(hdc, oldP);
@@ -223,7 +256,7 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
 
         if (i == hoveredIdx) {
             HBRUSH oldB = (HBRUSH)SelectObject(hdc, g_hHoverBrush);
-            HPEN oldP = (HPEN)SelectObject(hdc, hHoverPen);
+            HPEN oldP = (HPEN)SelectObject(hdc, g_hHoverPen);
             RoundRect(hdc, r->rect.left, r->rect.top, r->rect.right, r->rect.bottom, radius, radius);
             SelectObject(hdc, oldP);
             SelectObject(hdc, oldB);
@@ -232,7 +265,7 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
         int midY = (r->rect.top + r->rect.bottom) / 2;
 
         if (r->is_checked) {
-            HPEN oldP = (HPEN)SelectObject(hdc, hGlyphPen);
+            HPEN oldP = (HPEN)SelectObject(hdc, g_hGlyphPen);
             MoveToEx(hdc, checkCenterX - ui_dip(4, dpi), midY, NULL);
             LineTo(hdc, checkCenterX - ui_dip(1, dpi), midY + ui_dip(3, dpi));
             LineTo(hdc, checkCenterX + ui_dip(5, dpi), midY - ui_dip(3, dpi));
@@ -248,7 +281,7 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
         SelectObject(hdc, oldF);
 
         if (r->has_submenu) {
-            HPEN oldP = (HPEN)SelectObject(hdc, hGlyphPen);
+            HPEN oldP = (HPEN)SelectObject(hdc, g_hGlyphPen);
             MoveToEx(hdc, chevCenterX - ui_dip(2, dpi), midY - ui_dip(4, dpi), NULL);
             LineTo(hdc, chevCenterX + ui_dip(2, dpi), midY);
             LineTo(hdc, chevCenterX - ui_dip(2, dpi), midY + ui_dip(4, dpi));
@@ -256,17 +289,11 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
         }
     }
 
-    HPEN hBorderPen = CreatePen(PS_SOLID, 1, g_borderColor);
-    HPEN oldBorder = (HPEN)SelectObject(hdc, hBorderPen);
+    HPEN oldBorder = (HPEN)SelectObject(hdc, g_hBorderPen);
     HBRUSH oldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
     Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
     SelectObject(hdc, oldBrush);
     SelectObject(hdc, oldBorder);
-
-    DeleteObject(hBorderPen);
-    DeleteObject(hHoverPen);
-    DeleteObject(hGlyphPen);
-    DeleteObject(hSepPen);
 
     if (hdc != targetDC) {
         BitBlt(targetDC, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
@@ -421,6 +448,9 @@ static void execute_menu_command(UINT cmd) {
                 }
                 settings_save(&snap);
                 settings_ui_refresh();
+                if (g_hDaemonWnd) {
+                    PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                }
             }
             break;
 
@@ -432,6 +462,9 @@ static void execute_menu_command(UINT cmd) {
                 settings_unlock();
                 settings_save(&snap);
                 settings_ui_refresh();
+                if (g_hDaemonWnd) {
+                    PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                }
             }
             break;
 
@@ -448,6 +481,9 @@ static void execute_menu_command(UINT cmd) {
 
                 settings_save(&snap);
                 settings_ui_refresh();
+                if (g_hDaemonWnd) {
+                    PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                }
             }
             break;
 
@@ -687,21 +723,13 @@ void flyout_init(HINSTANCE hInstance, HWND hDaemonWnd, AppSettings *settings) {
     g_hDaemonWnd = hDaemonWnd;
     g_settings = settings;
 
-    INITCOMMONCONTROLSEX icc;
-    memset(&icc, 0, sizeof(icc));
-    icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS;
-    InitCommonControlsEx(&icc);
-
-    update_theme_colors();
-
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(WNDCLASSEXW);
     wc.lpfnWndProc = FlyoutWndProc;
     wc.hInstance = hInstance;
     wc.lpszClassName = FLYOUT_CLASS_NAME;
-    wc.hbrBackground = g_hBgBrush;
+    wc.hbrBackground = NULL;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassExW(&wc);
 
@@ -711,7 +739,7 @@ void flyout_init(HINSTANCE hInstance, HWND hDaemonWnd, AppSettings *settings) {
     wcs.lpfnWndProc = SubmenuWndProc;
     wcs.hInstance = hInstance;
     wcs.lpszClassName = SUBMENU_CLASS_NAME;
-    wcs.hbrBackground = g_hBgBrush;
+    wcs.hbrBackground = NULL;
     wcs.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassExW(&wcs);
 }
@@ -741,6 +769,13 @@ void flyout_cleanup(void) {
         DeleteObject(g_hHoverBrush);
         g_hHoverBrush = NULL;
     }
+    if (g_hSepPen)    { DeleteObject(g_hSepPen);    g_hSepPen = NULL; }
+    if (g_hGlyphPen)  { DeleteObject(g_hGlyphPen);  g_hGlyphPen = NULL; }
+    if (g_hHoverPen)  { DeleteObject(g_hHoverPen);  g_hHoverPen = NULL; }
+    if (g_hBorderPen) { DeleteObject(g_hBorderPen); g_hBorderPen = NULL; }
+    g_themeInitialized = false;
+    g_fontDpi = 0;
+    g_penDpi = 0;
     UnregisterClassW(SUBMENU_CLASS_NAME, g_hInstance);
     UnregisterClassW(FLYOUT_CLASS_NAME, g_hInstance);
 }
@@ -785,8 +820,8 @@ typedef struct {
 
 void flyout_show(HWND hTrayWnd) {
     (void)hTrayWnd;
+    ensure_common_controls();
     submenu_hide();
-    update_theme_colors();
 
     bool gotIconRect = false;
     RECT rcIcon;
@@ -821,6 +856,7 @@ void flyout_show(HWND hTrayWnd) {
 
     UINT dpi = ui_get_monitor_dpi(hMon);
     g_currentDpi = dpi;
+    update_theme_colors(dpi);
     create_fonts(dpi);
 
     int count = brightness_get_count();

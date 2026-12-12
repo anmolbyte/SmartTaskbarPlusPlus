@@ -164,8 +164,12 @@ void settings_get_default(AppSettings *settings) {
     settings->use_points_for_brightness = false;
 }
 
-bool settings_get_path(wchar_t *out_path, size_t max_len) {
-    if (!out_path || max_len == 0) return false;
+static INIT_ONCE g_pathInitOnce = INIT_ONCE_STATIC_INIT;
+static wchar_t g_cachedSettingsPath[MAX_PATH] = L"";
+static bool g_hasCachedSettingsPath = false;
+
+static BOOL CALLBACK init_settings_path_cb(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *lpContext) {
+    (void)InitOnce; (void)Parameter; (void)lpContext;
 
     wchar_t appdata[MAX_PATH];
     wchar_t appdata_file[MAX_PATH] = L"";
@@ -191,9 +195,10 @@ bool settings_get_path(wchar_t *out_path, size_t max_len) {
                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
                 if (hTest != INVALID_HANDLE_VALUE) {
                     CloseHandle(hTest);
-                    wcsncpy(out_path, local_json, max_len - 1);
-                    out_path[max_len - 1] = L'\0';
-                    return true;
+                    wcsncpy(g_cachedSettingsPath, local_json, MAX_PATH - 1);
+                    g_cachedSettingsPath[MAX_PATH - 1] = L'\0';
+                    g_hasCachedSettingsPath = true;
+                    return TRUE;
                 } else if (appdata_file[0] && GetFileAttributesW(appdata_file) == INVALID_FILE_ATTRIBUTES) {
                     CopyFileW(local_json, appdata_file, TRUE);
                 }
@@ -202,12 +207,20 @@ bool settings_get_path(wchar_t *out_path, size_t max_len) {
     }
 
     if (appdata_file[0]) {
-        wcsncpy(out_path, appdata_file, max_len - 1);
-        out_path[max_len - 1] = L'\0';
-        return true;
+        wcsncpy(g_cachedSettingsPath, appdata_file, MAX_PATH - 1);
+        g_cachedSettingsPath[MAX_PATH - 1] = L'\0';
+        g_hasCachedSettingsPath = true;
     }
+    return TRUE;
+}
 
-    return false;
+bool settings_get_path(wchar_t *out_path, size_t max_len) {
+    if (!out_path || max_len == 0) return false;
+    InitOnceExecuteOnce(&g_pathInitOnce, init_settings_path_cb, NULL, NULL);
+    if (!g_hasCachedSettingsPath) return false;
+    wcsncpy(out_path, g_cachedSettingsPath, max_len - 1);
+    out_path[max_len - 1] = L'\0';
+    return true;
 }
 
 static bool json_as_bool(const JsonValue *v, bool def_val) {
