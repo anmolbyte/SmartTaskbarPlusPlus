@@ -224,10 +224,13 @@ static bool g_impStatusIsError = false;
 
 static void settings_save_locked_snapshot(void) {
     if (!g_settings) return;
+    AppSettings *snap = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!snap) return;
     settings_lock();
-    AppSettings snap = *g_settings;
+    *snap = *g_settings;
     settings_unlock();
-    settings_save(&snap);
+    settings_save(snap);
+    free(snap);
 }
 
 static void create_ui_fonts(UINT dpi) {
@@ -695,9 +698,13 @@ static void build_general_page(int pageW) {
     int colW = pageW - padX * 2;
     if (colW < ui_dip(300, g_dpi)) colW = ui_dip(300, g_dpi);
 
+    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!ps) return;
     settings_lock();
-    AppSettings s = *g_settings;
+    *ps = *g_settings;
     settings_unlock();
+    AppSettings s = *ps; /* scalar fields used below */
+    free(ps);
 
     make_label(g_hPageWnd, L"Application Behavior", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(32, g_dpi);
@@ -974,9 +981,13 @@ static void build_brightness_page(int pageW) {
     int colW = pageW - padX * 2;
     if (colW < ui_dip(520, g_dpi)) colW = ui_dip(520, g_dpi);
 
+    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!ps) return;
     settings_lock();
-    AppSettings s = *g_settings;
+    *ps = *g_settings;
     settings_unlock();
+    AppSettings s = *ps; /* scalar fields used below */
+    free(ps);
 
     /* Header row + Unit dropdown */
     make_label(g_hPageWnd, L"Connected Monitors & Nicknames", padX, y, ui_dip(300, g_dpi), ui_dip(26, g_dpi), g_fHeader, 0, 0);
@@ -1309,9 +1320,13 @@ static void build_updates_page(int pageW) {
     int y = ui_dip(18, g_dpi) - g_scrollY;
     int colW = pageW - padX * 2;
 
+    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!ps) return;
     settings_lock();
-    AppSettings s = *g_settings;
+    *ps = *g_settings;
     settings_unlock();
+    AppSettings s = *ps; /* scalar fields used below */
+    free(ps);
 
     make_label(g_hPageWnd, L"Automatic Updates", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(32, g_dpi);
@@ -2808,9 +2823,13 @@ void settings_ui_refresh(void) {
     if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd) || !g_settings) return;
 
     g_suppressEvents = true;
+    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!ps) return;
     settings_lock();
-    AppSettings s = *g_settings;
+    *ps = *g_settings;
     settings_unlock();
+    AppSettings s = *ps; /* scalar fields used below */
+    free(ps);
 
     if (g_activeTab == 0) {
         if (g_hAutoModeCheck) SendMessageW(g_hAutoModeCheck, BM_SETCHECK, s.auto_mode == AUTO_MODE_AUTO ? BST_CHECKED : BST_UNCHECKED, 0);
