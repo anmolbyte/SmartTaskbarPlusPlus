@@ -463,13 +463,12 @@ static void execute_menu_command(UINT cmd) {
                 settings_lock();
                 g_settings->auto_mode = (g_settings->auto_mode == AUTO_MODE_AUTO ? AUTO_MODE_NONE : AUTO_MODE_AUTO);
                 AutoModeType mode = g_settings->auto_mode;
-                AppSettings snap = *g_settings;
                 settings_unlock();
 
                 if (mode == AUTO_MODE_NONE) {
                     taskbar_engine_restore(true);
                 }
-                settings_save(&snap);
+                settings_save_locked(g_settings);
                 settings_ui_refresh();
                 if (g_hDaemonWnd) {
                     PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
@@ -481,9 +480,8 @@ static void execute_menu_command(UINT cmd) {
             if (g_settings) {
                 settings_lock();
                 g_settings->hide_taskbar_when_fullscreen = !g_settings->hide_taskbar_when_fullscreen;
-                AppSettings snap = *g_settings;
                 settings_unlock();
-                settings_save(&snap);
+                settings_save_locked(g_settings);
                 settings_ui_refresh();
                 if (g_hDaemonWnd) {
                     PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
@@ -493,16 +491,19 @@ static void execute_menu_command(UINT cmd) {
 
         case IDM_EFFECT_TOGGLE:
             if (g_settings) {
+                MAGCOLOREFFECT eff;
                 settings_lock();
                 g_settings->is_negative_enabled = !g_settings->is_negative_enabled;
                 bool enabled = g_settings->is_negative_enabled;
-                AppSettings snap = *g_settings;
+                if (enabled) {
+                    mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &eff);
+                }
                 settings_unlock();
 
-                if (enabled) mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+                if (enabled) mag_apply_matrix(&eff);
                 else mag_restore_default();
 
-                settings_save(&snap);
+                settings_save_locked(g_settings);
                 settings_ui_refresh();
                 if (g_hDaemonWnd) {
                     PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
@@ -522,21 +523,21 @@ static void execute_menu_command(UINT cmd) {
         default: {
             if (cmd >= IDM_EFFECT_CUSTOM_BASE && cmd < IDM_EFFECT_CUSTOM_BASE + MAX_CUSTOM_MATRICES && g_settings) {
                 int cidx = (int)(cmd - IDM_EFFECT_CUSTOM_BASE);
+                MAGCOLOREFFECT eff;
                 settings_lock();
                 bool valid = (cidx >= 0 && cidx < g_settings->custom_matrix_count);
-                AppSettings snap;
                 if (valid) {
                     settings_copy_str(g_settings->active_color_effect,
                                       sizeof(g_settings->active_color_effect),
                                       g_settings->custom_matrices[cidx].name);
                     g_settings->is_negative_enabled = true;
-                    snap = *g_settings;
+                    mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &eff);
                 }
                 settings_unlock();
 
                 if (valid) {
-                    mag_apply_effect_with_settings(snap.active_color_effect, &snap);
-                    settings_save(&snap);
+                    mag_apply_matrix(&eff);
+                    settings_save_locked(g_settings);
                     settings_ui_refresh();
                 }
                 break;
@@ -545,16 +546,17 @@ static void execute_menu_command(UINT cmd) {
             int numEffects = (int)(sizeof(g_effectDefs) / sizeof(g_effectDefs[0]));
             for (int i = 0; i < numEffects; i++) {
                 if (g_effectDefs[i].id == cmd && g_settings) {
+                    MAGCOLOREFFECT eff;
                     settings_lock();
                     strncpy(g_settings->active_color_effect, g_effectDefs[i].effect_name,
                             sizeof(g_settings->active_color_effect) - 1);
                     g_settings->active_color_effect[sizeof(g_settings->active_color_effect) - 1] = '\0';
                     g_settings->is_negative_enabled = true;
-                    AppSettings snap = *g_settings;
+                    mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &eff);
                     settings_unlock();
 
-                    mag_apply_effect_with_settings(snap.active_color_effect, &snap);
-                    settings_save(&snap);
+                    mag_apply_matrix(&eff);
+                    settings_save_locked(g_settings);
                     settings_ui_refresh();
                     break;
                 }
@@ -901,10 +903,6 @@ void flyout_show(HWND hTrayWnd) {
     create_fonts(dpi);
 
     int count = brightness_get_count();
-    if (count == 0) {
-        brightness_refresh_monitors();
-        count = brightness_get_count();
-    }
 
     int width = ui_dip(268, dpi);
     int sliderBlockH = ui_dip(52, dpi);

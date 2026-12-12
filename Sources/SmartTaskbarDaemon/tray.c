@@ -125,11 +125,14 @@ static void handle_tray_click(AppSettings *settings) {
             break;
     }
 
-    AppSettings snap = *settings;
+    MAGCOLOREFFECT eff;
+    if (apply_color) {
+        mag_get_matrix_for_settings(settings->active_color_effect, settings, &eff);
+    }
     settings_unlock();
 
     if (apply_color) {
-        mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+        mag_apply_matrix(&eff);
     } else if (restore_color) {
         mag_restore_default();
     }
@@ -140,7 +143,7 @@ static void handle_tray_click(AppSettings *settings) {
     }
 
     if (changed) {
-        settings_save(&snap);
+        settings_save_locked(settings);
         settings_ui_refresh();
         if (g_hwnd) {
             PostMessageW(g_hwnd, WM_APP_SYNC_TIMER, 0, 0);

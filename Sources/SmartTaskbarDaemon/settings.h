@@ -121,6 +121,8 @@ void settings_get_default(AppSettings *settings);
 bool settings_get_path(wchar_t *out_path, size_t max_len);
 bool settings_load(AppSettings *settings);
 bool settings_save(const AppSettings *settings);
+AppSettings *settings_alloc_copy(const AppSettings *src);
+bool settings_save_locked(const AppSettings *live_settings);
 bool settings_export_to_file(const AppSettings *settings, const wchar_t *dest_path);
 bool settings_import_from_file(const wchar_t *src_path, AppSettings *out_settings, char *err_buf, size_t err_max);
 void settings_signal_reload(void);

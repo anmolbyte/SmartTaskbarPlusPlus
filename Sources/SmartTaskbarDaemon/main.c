@@ -5,6 +5,7 @@
 #include <objbase.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include "settings.h"
 #include "magnification_effect.h"
@@ -21,8 +22,7 @@
 #define IDT_UPDATE_STARTUP_TIMER  2
 #define IDT_UPDATE_PERIODIC_TIMER 3
 
-#define ENGINE_FAST_MS            125
-#define ENGINE_IDLE_MS            500
+#define ENGINE_ACTIVE_MS          125
 #define MAX_LOG_FILE_BYTES        (256 * 1024)
 
 #ifndef WM_WTSSESSION_CHANGE
@@ -104,7 +104,6 @@ static HWND g_hMainWnd = NULL;
 static HWINEVENTHOOK g_hHookForeground = NULL;
 static HWINEVENTHOOK g_hHookMoveSize = NULL;
 static HWINEVENTHOOK g_hHookMinimize = NULL;
-static HWINEVENTHOOK g_hHookDestroy = NULL;
 static HMODULE g_hWtsApi = NULL;
 static bool g_wtsRegistered = false;
 static bool g_sessionLocked = false;
@@ -118,11 +117,7 @@ static void sync_engine_timer(HWND hwnd) {
     bool auto_enabled = (g_settings.auto_mode == AUTO_MODE_AUTO);
     settings_unlock();
 
-    UINT desired = 0;
-    if (auto_enabled && !g_sessionLocked && !g_systemSuspended) {
-        desired = taskbar_engine_needs_fast_tick() ? ENGINE_FAST_MS : ENGINE_IDLE_MS;
-    }
-
+    UINT desired = (auto_enabled && !g_sessionLocked && !g_systemSuspended) ? ENGINE_ACTIVE_MS : 0;
     if (desired == g_engineTimerMs) return;
 
     if (desired == 0) {
@@ -136,14 +131,9 @@ static void sync_engine_timer(HWND hwnd) {
 static void CALLBACK win_event_proc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
                                     LONG idObject, LONG idChild,
                                     DWORD dwEventThread, DWORD dwmsEventTime) {
-    (void)hHook; (void)hwnd; (void)dwEventThread; (void)dwmsEventTime;
-    if (event == EVENT_OBJECT_DESTROY && (idObject != OBJID_WINDOW || idChild != CHILDID_SELF)) {
-        return;
-    }
+    (void)hHook; (void)event; (void)hwnd; (void)idObject; (void)idChild;
+    (void)dwEventThread; (void)dwmsEventTime;
     taskbar_engine_on_shell_event();
-    if (g_hMainWnd && g_engineTimerMs == ENGINE_IDLE_MS) {
-        sync_engine_timer(g_hMainWnd);
-    }
 }
 
 static void install_shell_hooks(HWND hwnd) {
@@ -152,7 +142,6 @@ static void install_shell_hooks(HWND hwnd) {
     g_hHookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, win_event_proc, 0, 0, flags);
     g_hHookMoveSize   = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, NULL, win_event_proc, 0, 0, flags);
     g_hHookMinimize   = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, NULL, win_event_proc, 0, 0, flags);
-    g_hHookDestroy    = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, NULL, win_event_proc, 0, 0, flags);
 
     g_hWtsApi = LoadLibraryW(L"wtsapi32.dll");
     if (g_hWtsApi) {
@@ -170,7 +159,6 @@ static void uninstall_shell_hooks(HWND hwnd) {
     if (g_hHookForeground) { UnhookWinEvent(g_hHookForeground); g_hHookForeground = NULL; }
     if (g_hHookMoveSize)   { UnhookWinEvent(g_hHookMoveSize);   g_hHookMoveSize = NULL; }
     if (g_hHookMinimize)   { UnhookWinEvent(g_hHookMinimize);   g_hHookMinimize = NULL; }
-    if (g_hHookDestroy)    { UnhookWinEvent(g_hHookDestroy);    g_hHookDestroy = NULL; }
 
     if (g_hWtsApi) {
         if (g_wtsRegistered && hwnd) {
@@ -251,14 +239,16 @@ static bool should_check_updates_locked(void) {
 }
 
 static void reapply_color_effect_if_enabled(void) {
+    MAGCOLOREFFECT eff;
     settings_lock();
     bool enabled = g_settings.is_negative_enabled;
-    AppSettings snap;
-    if (enabled) snap = g_settings;
+    if (enabled) {
+        mag_get_matrix_for_settings(g_settings.active_color_effect, &g_settings, &eff);
+    }
     settings_unlock();
 
     if (enabled) {
-        mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+        mag_apply_matrix(&eff);
     }
 }
 
@@ -345,25 +335,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             updater_handle_result(hwnd, settings_ui_get_hwnd(), &g_settings, (UpdateCheckResult *)lParam);
             return 0;
 
-        case WM_APP_RELOAD_SETTINGS:
-            settings_lock();
-            settings_load(&g_settings);
-            AppSettings reloadSnap = g_settings;
-            settings_unlock();
+        case WM_APP_RELOAD_SETTINGS: {
+            AppSettings *loaded = (AppSettings *)malloc(sizeof(AppSettings));
+            if (!loaded) return 0;
 
-            if (reloadSnap.is_negative_enabled) mag_apply_effect_with_settings(reloadSnap.active_color_effect, &reloadSnap);
+            bool ok = settings_load(loaded);
+            if (!ok) {
+                free(loaded);
+                return 0;
+            }
+
+            MAGCOLOREFFECT eff;
+            settings_lock();
+            g_settings = *loaded;
+            bool negEnabled = g_settings.is_negative_enabled;
+            AutoModeType mode = g_settings.auto_mode;
+            if (negEnabled) {
+                mag_get_matrix_for_settings(g_settings.active_color_effect, &g_settings, &eff);
+            }
+            settings_unlock();
+            free(loaded);
+
+            if (negEnabled) mag_apply_matrix(&eff);
             else mag_restore_default();
 
-            if (reloadSnap.auto_mode == AUTO_MODE_NONE) taskbar_engine_restore(true);
+            if (mode == AUTO_MODE_NONE) taskbar_engine_restore(true);
             taskbar_engine_invalidate_cache();
             brightness_refresh_monitors();
             hotkeys_reload();
             settings_ui_refresh();
             sync_engine_timer(hwnd);
             return 0;
+        }
 
         case WM_SETTINGCHANGE:
             tray_update_icon();
+            if (wParam == SPI_SETWORKAREA ||
+                (wParam == 0 && lParam && _wcsicmp((const wchar_t *)lParam, L"TraySettings") == 0)) {
+                taskbar_engine_invalidate_cache();
+                sync_engine_timer(hwnd);
+            }
             return 0;
 
         case WM_DISPLAYCHANGE:
@@ -468,13 +479,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     daemon_log("wWinMain: window created successfully: %p", (void *)hwnd);
 
     /* 4. Load Settings & Apply Color Effect */
+    MAGCOLOREFFECT initEff;
     settings_lock();
     settings_load(&g_settings);
-    AppSettings initSnap = g_settings;
+    bool initNeg = g_settings.is_negative_enabled;
+    if (initNeg) {
+        mag_get_matrix_for_settings(g_settings.active_color_effect, &g_settings, &initEff);
+    }
     settings_unlock();
 
-    if (initSnap.is_negative_enabled) {
-        mag_apply_effect_with_settings(initSnap.active_color_effect, &initSnap);
+    if (initNeg) {
+        mag_apply_matrix(&initEff);
     }
 
     /* 5. Initialize Subsystems */
@@ -528,5 +543,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nShowCmd) {
     (void)lpCmdLine;
-    return wWinMain(hInstance, hPrevInstance, GetCommandLineW(), nShowCmd);
+    static wchar_t empty_cmd[] = L"";
+    LPWSTR cmd = GetCommandLineW();
+    if (cmd) {
+        if (*cmd == L'\"') {
+            cmd++;
+            while (*cmd && *cmd != L'\"') cmd++;
+            if (*cmd == L'\"') cmd++;
+        } else {
+            while (*cmd && *cmd != L' ' && *cmd != L'\t') cmd++;
+        }
+        while (*cmd == L' ' || *cmd == L'\t') cmd++;
+    }
+    return wWinMain(hInstance, hPrevInstance, cmd ? cmd : empty_cmd, nShowCmd);
 }

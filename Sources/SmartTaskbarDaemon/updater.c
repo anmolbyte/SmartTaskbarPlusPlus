@@ -208,7 +208,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
                 const char *aname = json_get_string_member(a, "name", "");
                 if (ends_with_ci(aname, "Setup.exe") || _stricmp(aname, "SmartTaskbarDaemon.exe") == 0) {
                     const char *dl = json_get_string_member(a, "browser_download_url", "");
-                    if (*dl) {
+                    if (*dl && _strnicmp(dl, "https://", 8) == 0) {
                         strncpy(res->download_url, dl, sizeof(res->download_url) - 1);
                         if (ends_with_ci(aname, "Setup.exe")) break;
                     }
@@ -271,6 +271,7 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)malloc(sizeof(UpdateThreadCtx));
     if (!ctx) {
         InterlockedExchange(&g_isChecking, 0);
+        settings_ui_on_update_done();
         return;
     }
     ctx->hNotifyWnd = hDaemonWnd;
@@ -282,6 +283,7 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
     } else {
         free(ctx);
         InterlockedExchange(&g_isChecking, 0);
+        settings_ui_on_update_done();
     }
 }
 
@@ -291,9 +293,8 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
     if (res->success && settings) {
         settings_lock();
         settings_format_now_utc_iso(settings->last_update_check, sizeof(settings->last_update_check));
-        AppSettings snap = *settings;
         settings_unlock();
-        settings_save(&snap);
+        settings_save_locked(settings);
     }
 
     settings_ui_on_update_done();
@@ -336,9 +337,16 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
 
         int ans = MessageBoxW(hOwner, prompt, L"Update Available", MB_YESNO | MB_ICONINFORMATION | flags);
         if (ans == IDYES) {
-            ShellExecuteW(NULL, L"open", urlW, NULL, NULL, SW_SHOWNORMAL);
-            if (hDaemonWnd && IsWindow(hDaemonWnd)) {
-                PostMessageW(hDaemonWnd, WM_CLOSE, 0, 0);
+            HINSTANCE hExec = (_wcsnicmp(urlW, L"https://", 8) == 0)
+                ? ShellExecuteW(NULL, L"open", urlW, NULL, NULL, SW_SHOWNORMAL)
+                : (HINSTANCE)0;
+            if ((INT_PTR)hExec > 32) {
+                if (hDaemonWnd && IsWindow(hDaemonWnd)) {
+                    PostMessageW(hDaemonWnd, WM_CLOSE, 0, 0);
+                }
+            } else {
+                MessageBoxW(hOwner, L"Could not open the update download link in your browser.",
+                            L"Update Error", MB_OK | MB_ICONWARNING | flags);
             }
         }
     } else if (res->manual_check) {

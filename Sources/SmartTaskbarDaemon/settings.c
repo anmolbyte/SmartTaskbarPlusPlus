@@ -31,6 +31,26 @@ void settings_unlock(void) {
     LeaveCriticalSection(&g_settingsCs);
 }
 
+AppSettings *settings_alloc_copy(const AppSettings *src) {
+    AppSettings *copy = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!copy) return NULL;
+    if (src) *copy = *src;
+    else settings_get_default(copy);
+    return copy;
+}
+
+/* Caller must NOT hold settings_lock(). */
+bool settings_save_locked(const AppSettings *live_settings) {
+    if (!live_settings) return false;
+    settings_lock();
+    AppSettings *snap = settings_alloc_copy(live_settings);
+    settings_unlock();
+    if (!snap) return false;
+    bool ok = settings_save(snap);
+    free(snap);
+    return ok;
+}
+
 void settings_copy_str(char *dst, size_t max_len, const char *src) {
     if (!dst || max_len == 0) return;
     if (!src) {
@@ -89,7 +109,8 @@ static bool parse_iso_utc_components(const char *iso, SYSTEMTIME *out_utc) {
     if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc) < 6) {
         return false;
     }
-    if (yr < 1900 || mo < 1 || mo > 12 || dy < 1 || dy > 31) return false;
+    if (yr < 1900 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
+        hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 59) return false;
 
     SYSTEMTIME st;
     memset(&st, 0, sizeof(st));
@@ -108,7 +129,8 @@ static bool parse_iso_utc_components(const char *iso, SYSTEMTIME *out_utc) {
         if (tz) {
             int tz_h = 0, tz_m = 0;
             char sign = *tz;
-            if (sscanf(tz + 1, "%d:%d", &tz_h, &tz_m) >= 1) {
+            if (sscanf(tz + 1, "%d:%d", &tz_h, &tz_m) >= 1 &&
+                tz_h >= 0 && tz_h <= 23 && tz_m >= 0 && tz_m <= 59) {
                 FILETIME ft;
                 if (SystemTimeToFileTime(&st, &ft)) {
                     ULARGE_INTEGER uli;
@@ -454,6 +476,13 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
             if (*id) safe_copy_str(r->id, sizeof(r->id), id);
             else settings_generate_guid(r->id, sizeof(r->id));
 
+            for (int k = 0; k < settings->shortcut_count; k++) {
+                if (strcmp(settings->shortcuts[k].id, r->id) == 0) {
+                    settings_generate_guid(r->id, sizeof(r->id));
+                    break;
+                }
+            }
+
             safe_copy_str(r->accelerator, sizeof(r->accelerator), json_get_string_member(item, "Accelerator", ""));
             safe_copy_str(r->target_monitor_id, sizeof(r->target_monitor_id), json_get_string_member(item, "TargetMonitorId", "ALL"));
             if (!r->target_monitor_id[0]) safe_copy_str(r->target_monitor_id, sizeof(r->target_monitor_id), "ALL");
@@ -526,11 +555,30 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
             JsonValue *item = v_km->u.arr.items[i];
             if (!item || item->type != JSON_OBJECT) continue;
 
+            const char *hw = json_get_string_member(item, "HardwareId", "");
+            if (!hw || !*hw) continue;
+
+            int existing_idx = -1;
+            for (int k = 0; k < settings->known_monitor_count; k++) {
+                if (_stricmp(settings->known_monitors[k].hardware_id, hw) == 0) {
+                    existing_idx = k;
+                    break;
+                }
+            }
+            if (existing_idx >= 0) {
+                const char *nick = json_get_string_member(item, "Nickname", "");
+                if (!settings->known_monitors[existing_idx].nickname[0] && nick && *nick) {
+                    safe_copy_str(settings->known_monitors[existing_idx].nickname,
+                                  sizeof(settings->known_monitors[existing_idx].nickname), nick);
+                    safe_copy_str(settings->known_monitors[existing_idx].display_name,
+                                  sizeof(settings->known_monitors[existing_idx].display_name), nick);
+                }
+                continue;
+            }
+
             KnownMonitorEntry *m = &settings->known_monitors[settings->known_monitor_count];
             memset(m, 0, sizeof(KnownMonitorEntry));
-
-            safe_copy_str(m->hardware_id, sizeof(m->hardware_id), json_get_string_member(item, "HardwareId", ""));
-            if (!m->hardware_id[0]) continue;
+            safe_copy_str(m->hardware_id, sizeof(m->hardware_id), hw);
             safe_copy_str(m->legacy_id, sizeof(m->legacy_id), json_get_string_member(item, "LegacyHardwareId", ""));
             safe_copy_str(m->device_name, sizeof(m->device_name), json_get_string_member(item, "DeviceName", ""));
             safe_copy_str(m->system_model_name, sizeof(m->system_model_name), json_get_string_member(item, "SystemModelName", "Monitor"));
@@ -735,12 +783,12 @@ static bool write_json_atomic(const wchar_t *dest_path, const char *out_json) {
 
     if (write_success) {
         bool moved = false;
-        for (int attempt = 0; attempt < 5; attempt++) {
+        for (int attempt = 0; attempt < 10; attempt++) {
             if (MoveFileExW(tmp_path, dest_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 moved = true;
                 break;
             }
-            Sleep(2);
+            Sleep((DWORD)(5 * (attempt + 1)));
         }
         if (!moved) {
             write_success = false;
@@ -884,7 +932,9 @@ bool settings_save(const AppSettings *settings) {
         CloseHandle(hMutex);
     }
 
-    settings_signal_ui_reload();
+    if (write_success) {
+        settings_signal_ui_reload();
+    }
     return write_success;
 }
 
@@ -954,15 +1004,22 @@ bool settings_import_from_file(const wchar_t *src_path, AppSettings *out_setting
         return false;
     }
 
-    AppSettings parsed;
-    if (!settings_parse_json(root, &parsed, true)) {
+    AppSettings *parsed = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!parsed) {
+        json_free(root);
+        safe_copy_str(err_buf, err_max, "Out of memory parsing preferences.");
+        return false;
+    }
+    if (!settings_parse_json(root, parsed, true)) {
+        free(parsed);
         json_free(root);
         safe_copy_str(err_buf, err_max, "The selected JSON does not contain recognized SmartTaskbar++ preferences.");
         return false;
     }
     json_free(root);
 
-    *out_settings = parsed;
+    *out_settings = *parsed;
+    free(parsed);
     return true;
 }
 

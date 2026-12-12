@@ -138,6 +138,9 @@ void mag_uninit(void) {
         FreeLibrary(g_hMagDll);
         g_hMagDll = NULL;
     }
+    g_pfnMagInit = NULL;
+    g_pfnMagUninit = NULL;
+    g_pfnMagSetColorEffect = NULL;
 }
 
 static const char * const g_builtinThemeNames[] = {

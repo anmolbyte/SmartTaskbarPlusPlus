@@ -390,6 +390,26 @@ typedef struct {
     int wmi_names_count;
 } DetectEnumCtx;
 
+static bool get_nth_active_monitor_device(const wchar_t *adapter_name, DWORD target_idx, DISPLAY_DEVICEW *out_dd) {
+    DISPLAY_DEVICEW tmp;
+    DWORD active_seen = 0;
+    for (DWORD j = 0; ; j++) {
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.cb = sizeof(tmp);
+        if (!EnumDisplayDevicesW(adapter_name, j, &tmp, 0)) break;
+        if (tmp.StateFlags & 0x00000001 /* DISPLAY_DEVICE_ACTIVE */) {
+            if (active_seen == target_idx) {
+                *out_dd = tmp;
+                return true;
+            }
+            active_seen++;
+        }
+    }
+    memset(out_dd, 0, sizeof(*out_dd));
+    out_dd->cb = sizeof(*out_dd);
+    return EnumDisplayDevicesW(adapter_name, target_idx, out_dd, 0) != FALSE;
+}
+
 static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPARAM lParam) {
     (void)hdc; (void)lpRect;
     DetectEnumCtx *ctx = (DetectEnumCtx *)lParam;
@@ -414,18 +434,15 @@ static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPA
     GetMonitorInfoW(hMon, (LPMONITORINFO)&mi);
 
     for (DWORD i = 0; i < physCount; i++) {
-        if (g_allocatedPhysCount < sizeof(g_allocatedPhys) / sizeof(g_allocatedPhys[0])) {
-            g_allocatedPhys[g_allocatedPhysCount++] = pPhys[i];
+        if (*ctx->io_count >= MAX_APP_MONITORS) {
+            DestroyPhysicalMonitors(1, &pPhys[i]);
+            continue;
         }
 
-        if (*ctx->io_count >= MAX_APP_MONITORS) break;
-
         DISPLAY_DEVICEW dd;
-        memset(&dd, 0, sizeof(dd));
-        dd.cb = sizeof(dd);
         wchar_t stable_id[256] = L"";
         wchar_t model_str[128] = L"";
-        if (EnumDisplayDevicesW(mi.szDevice, i, &dd, 0)) {
+        if (get_nth_active_monitor_device(mi.szDevice, i, &dd)) {
             wcsncpy(stable_id, dd.DeviceID, 255);
             wcsncpy(model_str, dd.DeviceString, 127);
         }
@@ -446,7 +463,16 @@ static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPA
                 }
             }
         }
-        if (duplicate) continue;
+        if (duplicate) {
+            DestroyPhysicalMonitors(1, &pPhys[i]);
+            continue;
+        }
+
+        if (g_allocatedPhysCount >= sizeof(g_allocatedPhys) / sizeof(g_allocatedPhys[0])) {
+            DestroyPhysicalMonitors(1, &pPhys[i]);
+            continue;
+        }
+        g_allocatedPhys[g_allocatedPhysCount++] = pPhys[i];
 
         MonitorInfo *m = &ctx->out_mons[*ctx->io_count];
         memset(m, 0, sizeof(MonitorInfo));
@@ -592,7 +618,6 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
 
             if (strcmp(km->last_seen, now_iso) != 0) {
                 settings_copy_str(km->last_seen, sizeof(km->last_seen), now_iso);
-                known_changed = true;
             }
 
             if (km->nickname[0]) {
@@ -616,29 +641,29 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
         }
     }
 
-    AppSettings snapshot;
     bool should_save = (known_changed || shortcuts_changed);
-    if (should_save) {
-        snapshot = *g_settings;
-    }
 
     settings_unlock();
 
     if (should_save) {
-        settings_save(&snapshot);
+        settings_save_locked(g_settings);
     }
 }
 
 void brightness_refresh_monitors(void) {
     ensure_bri_locks();
-    MonitorInfo detected[MAX_APP_MONITORS];
+    MonitorInfo *detected = (MonitorInfo *)calloc(MAX_APP_MONITORS, sizeof(MonitorInfo));
+    WmiIdEntry *wmi_names = (WmiIdEntry *)calloc(MAX_APP_MONITORS, sizeof(WmiIdEntry));
+    if (!detected || !wmi_names) {
+        free(detected);
+        free(wmi_names);
+        return;
+    }
     int detected_count = 0;
-    memset(detected, 0, sizeof(detected));
 
     char active_edids[MAX_APP_MONITORS][32];
     int active_edids_count = get_active_desktop_edids(active_edids, MAX_APP_MONITORS);
 
-    WmiIdEntry wmi_names[MAX_APP_MONITORS];
     int wmi_names_count = query_wmi_friendly_names(wmi_names, MAX_APP_MONITORS);
 
     /* Invalidate generation BEFORE destroying old physical handles so worker skips stale work */
@@ -665,10 +690,36 @@ void brightness_refresh_monitors(void) {
     /* 3. Merge nicknames & KnownMonitors (outside g_cs / g_physLock) */
     sync_detected_monitors_with_settings(detected, detected_count);
 
-    /* 4. Atomically publish new monitor array */
+    /* 4. Atomically publish new monitor array while preserving DDC caches */
+    if (detected_count > MAX_APP_MONITORS) detected_count = MAX_APP_MONITORS;
+
     EnterCriticalSection(&g_cs);
-    memcpy(g_monitors, detected, sizeof(detected));
-    memset(g_extra, 0, sizeof(g_extra));
+    DdcExtraState new_extra[MAX_APP_MONITORS];
+    memset(new_extra, 0, sizeof(new_extra));
+
+    for (int i = 0; i < detected_count; i++) {
+        for (int old = 0; old < g_monitorCount; old++) {
+            if (_stricmp(g_monitors[old].hardware_id, detected[i].hardware_id) == 0 ||
+                (!detected[i].is_internal && detected[i].legacy_id[0] &&
+                 _stricmp(g_monitors[old].hardware_id, detected[i].legacy_id) == 0)) {
+                new_extra[i] = g_extra[old];
+                /* Drop stale queued writes and force fresh reads when supported,
+                   while keeping cached_power / contrast / volume fallbacks */
+                new_extra[i].pending_contrast = false;
+                new_extra[i].pending_volume = false;
+                new_extra[i].pending_power = false;
+                new_extra[i].last_contrast_ms = 0;
+                new_extra[i].last_volume_ms = 0;
+                break;
+            }
+        }
+    }
+
+    memset(g_monitors, 0, sizeof(g_monitors));
+    if (detected_count > 0) {
+        memcpy(g_monitors, detected, sizeof(MonitorInfo) * (size_t)detected_count);
+    }
+    memcpy(g_extra, new_extra, sizeof(g_extra));
     g_monitorCount = detected_count;
     for (int i = 0; i < g_monitorCount; i++) {
         g_targetBrightness[i] = g_monitors[i].current_brightness;
@@ -679,9 +730,11 @@ void brightness_refresh_monitors(void) {
     }
     daemon_log("brightness: total detected monitors=%d", g_monitorCount);
     LeaveCriticalSection(&g_cs);
+    free(detected);
+    free(wmi_names);
 }
 
-static void set_wmi_brightness_val(int val) {
+static void set_wmi_brightness_val(const wchar_t *target_instance, int val) {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool need_uninit = (hr == S_OK || hr == S_FALSE);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return;
@@ -712,8 +765,29 @@ static void set_wmi_brightness_val(int val) {
 
         if (SUCCEEDED(hr) && pEnum) {
             IWbemClassObject *pObj = NULL;
+            IWbemClassObject *pBestObj = NULL;
             ULONG uRet = 0;
-            if (IEnumWbemClassObject_Next(pEnum, WBEM_INFINITE, 1, &pObj, &uRet) == S_OK && uRet == 1) {
+            while (IEnumWbemClassObject_Next(pEnum, WBEM_INFINITE, 1, &pObj, &uRet) == S_OK && uRet == 1) {
+                if (target_instance && target_instance[0]) {
+                    VARIANT vtInst;
+                    VariantInit(&vtInst);
+                    IWbemClassObject_Get(pObj, L"InstanceName", 0, &vtInst, 0, 0);
+                    bool matched = (vtInst.vt == VT_BSTR && vtInst.bstrVal &&
+                                    _wcsicmp(vtInst.bstrVal, target_instance) == 0);
+                    VariantClear(&vtInst);
+                    if (matched) {
+                        if (pBestObj) IWbemClassObject_Release(pBestObj);
+                        pBestObj = pObj;
+                        break;
+                    }
+                }
+                if (!pBestObj) {
+                    pBestObj = pObj;
+                } else {
+                    IWbemClassObject_Release(pObj);
+                }
+            }
+            if (pBestObj) {
                 IWbemClassObject *pClass = NULL;
                 BSTR bstrClassName = SysAllocString(L"WmiMonitorBrightnessMethods");
                 IWbemServices_GetObject(pSvc, bstrClassName, 0, NULL, &pClass, NULL);
@@ -743,7 +817,7 @@ static void set_wmi_brightness_val(int val) {
 
                             VARIANT vPath;
                             VariantInit(&vPath);
-                            IWbemClassObject_Get(pObj, L"__PATH", 0, &vPath, 0, 0);
+                            IWbemClassObject_Get(pBestObj, L"__PATH", 0, &vPath, 0, 0);
 
                             if (vPath.vt == VT_BSTR) {
                                 IWbemServices_ExecMethod(pSvc, vPath.bstrVal, bstrMethod, 0, NULL, pInParams, NULL, NULL);
@@ -759,7 +833,7 @@ static void set_wmi_brightness_val(int val) {
                     SysFreeString(bstrMethod);
                     IWbemClassObject_Release(pClass);
                 }
-                IWbemClassObject_Release(pObj);
+                IWbemClassObject_Release(pBestObj);
             }
             IEnumWbemClassObject_Release(pEnum);
         }
@@ -772,6 +846,8 @@ static void set_wmi_brightness_val(int val) {
 typedef struct {
     wchar_t device_name[256];
     int physical_index;
+    bool has_old_handle;
+    HANDLE old_handle;
     HANDLE result;
     bool found;
 } ReacquireCtx;
@@ -793,18 +869,33 @@ static BOOL CALLBACK ReacquireEnumProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LP
                     int idx = ctx->physical_index;
                     if (idx < 0) idx = 0;
                     if (idx >= (int)count) idx = (int)count - 1;
-                    ctx->result = pms[idx].hPhysicalMonitor;
-                    ctx->found = true;
+
+                    bool stored = false;
+                    if (ctx->has_old_handle) {
+                        for (DWORD s = 0; s < g_allocatedPhysCount; s++) {
+                            if (g_allocatedPhys[s].hPhysicalMonitor == ctx->old_handle) {
+                                DestroyPhysicalMonitors(1, &g_allocatedPhys[s]);
+                                g_allocatedPhys[s] = pms[idx];
+                                stored = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!stored && g_allocatedPhysCount < sizeof(g_allocatedPhys) / sizeof(g_allocatedPhys[0])) {
+                        g_allocatedPhys[g_allocatedPhysCount++] = pms[idx];
+                        stored = true;
+                    }
+
+                    if (stored) {
+                        ctx->result = pms[idx].hPhysicalMonitor;
+                        ctx->found = true;
+                    } else {
+                        DestroyPhysicalMonitors(1, &pms[idx]);
+                    }
 
                     for (DWORD k = 0; k < count; k++) {
                         if ((int)k != idx) {
                             DestroyPhysicalMonitors(1, &pms[k]);
-                        } else if (g_allocatedPhysCount < sizeof(g_allocatedPhys) / sizeof(g_allocatedPhys[0])) {
-                            g_allocatedPhys[g_allocatedPhysCount++] = pms[k];
-                        } else {
-                            /* Cache full: destroy oldest tracked handle safely under g_physLock */
-                            DestroyPhysicalMonitors(1, &g_allocatedPhys[0]);
-                            g_allocatedPhys[0] = pms[k];
                         }
                     }
                 }
@@ -816,13 +907,16 @@ static BOOL CALLBACK ReacquireEnumProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LP
     return TRUE;
 }
 
-static bool reacquire_physical_handle_locked(int monitor_idx, const wchar_t *dev_name, int phys_idx, LONG gen, HANDLE *out_handle) {
+static bool reacquire_physical_handle_locked(int monitor_idx, const wchar_t *dev_name, int phys_idx,
+                                             bool has_old, HANDLE old_handle, LONG gen, HANDLE *out_handle) {
     if (InterlockedCompareExchange(&g_monitorGeneration, 0, 0) != gen) return false;
 
     ReacquireCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     wcsncpy(ctx.device_name, dev_name, 255);
     ctx.physical_index = phys_idx;
+    ctx.has_old_handle = has_old;
+    ctx.old_handle = old_handle;
 
     EnumDisplayMonitors(NULL, NULL, ReacquireEnumProc, (LPARAM)&ctx);
     if (ctx.found) {
@@ -884,7 +978,7 @@ static bool ddc_read_vcp_pct_locked(int mon_idx, HANDLE *io_phys, const wchar_t 
     }
     if (!ok) {
         HANDLE fresh = NULL;
-        if (reacquire_physical_handle_locked(mon_idx, dev_name, phys_idx, gen, &fresh)) {
+        if (reacquire_physical_handle_locked(mon_idx, dev_name, phys_idx, true, *io_phys, gen, &fresh)) {
             *io_phys = fresh;
             ok = GetVCPFeatureAndVCPFeatureReply(*io_phys, vcp_code, &pvct, &cur, &vmax);
             if (!ok && allow_contrast_hl) {
@@ -919,7 +1013,7 @@ static bool ddc_write_vcp_pct_locked(int mon_idx, HANDLE *io_phys, const wchar_t
     }
     if (!ok) {
         HANDLE fresh = NULL;
-        if (reacquire_physical_handle_locked(mon_idx, dev_name, phys_idx, gen, &fresh)) {
+        if (reacquire_physical_handle_locked(mon_idx, dev_name, phys_idx, true, *io_phys, gen, &fresh)) {
             *io_phys = fresh;
             ok = SetVCPFeature(*io_phys, vcp_code, raw);
             if (!ok && allow_contrast_hl) {
@@ -981,8 +1075,6 @@ static void process_ddc_continuous_locked(int mon_idx, HANDLE *io_phys, const wc
 
 static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
     (void)lpParam;
-    HDESK hDesk = OpenDesktopW(L"Default", 0, FALSE, GENERIC_ALL);
-    if (hDesk) SetThreadDesktop(hDesk);
 
     while (!InterlockedCompareExchange(&g_workerStop, 0, 0)) {
         WaitForSingleObject(g_hWriteEvent, 200);
@@ -997,7 +1089,9 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
             bool has_phys = false;
             HANDLE phys = NULL;
             wchar_t dev_name[256] = L"";
+            wchar_t wmi_inst[256] = L"";
             int phys_idx = 0;
+            int min_bri = 0, max_bri = 100;
             LONG gen = 0;
 
             bool pending_con = false, con_is_set = false, has_con_cache = false;
@@ -1019,7 +1113,10 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                 has_phys = g_monitors[i].has_physical_handle;
                 phys = g_monitors[i].physical_handle;
                 wcsncpy(dev_name, g_monitors[i].device_name, 255);
+                wcsncpy(wmi_inst, g_monitors[i].wmi_instance_name, 255);
                 phys_idx = g_monitors[i].physical_index;
+                min_bri = g_monitors[i].min_brightness;
+                max_bri = g_monitors[i].max_brightness;
                 gen = g_monitorGeneration;
 
                 if (g_pendingWrite[i]) {
@@ -1067,26 +1164,30 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                 if (pending_bri) {
                     if (is_internal) {
                         daemon_log("BrightnessWorker: setting WMI brightness=%d", target_bri);
-                        set_wmi_brightness_val(target_bri);
+                        set_wmi_brightness_val(wmi_inst, target_bri);
                     } else if (has_phys) {
-                        BOOL ok = SetVCPFeature(phys, 0x10, (DWORD)target_bri);
+                        DWORD raw_vcp = ddc_scale_to_raw(target_bri, (max_bri > 0) ? (DWORD)max_bri : 100);
+                        DWORD raw_hl = (max_bri > min_bri)
+                            ? ((DWORD)min_bri + ddc_scale_to_raw(target_bri, (DWORD)(max_bri - min_bri)))
+                            : (DWORD)target_bri;
+                        BOOL ok = SetVCPFeature(phys, 0x10, raw_vcp);
                         DWORD err1 = ok ? 0 : GetLastError();
                         DWORD err2 = 0;
                         if (!ok) {
-                            ok = SetMonitorBrightness(phys, (DWORD)target_bri);
+                            ok = SetMonitorBrightness(phys, raw_hl);
                             err2 = ok ? 0 : GetLastError();
                         }
                         if (!ok) {
                             HANDLE fresh = NULL;
-                            if (reacquire_physical_handle_locked(i, dev_name, phys_idx, gen, &fresh)) {
+                            if (reacquire_physical_handle_locked(i, dev_name, phys_idx, has_phys, phys, gen, &fresh)) {
                                 phys = fresh;
-                                ok = SetVCPFeature(fresh, 0x10, (DWORD)target_bri);
-                                if (!ok) ok = SetMonitorBrightness(fresh, (DWORD)target_bri);
+                                ok = SetVCPFeature(fresh, 0x10, raw_vcp);
+                                if (!ok) ok = SetMonitorBrightness(fresh, raw_hl);
                                 daemon_log("BrightnessWorker: reacquired handle=%p retry=%d", fresh, ok);
                             }
                         }
-                        daemon_log("BrightnessWorker: mon[%d] phys=%p target=%d ok=%d (err1=%lu err2=%lu)",
-                                   i, phys, target_bri, ok, err1, err2);
+                        daemon_log("BrightnessWorker: mon[%d] phys=%p target=%d raw=%lu ok=%d (err1=%lu err2=%lu)",
+                                   i, phys, target_bri, raw_vcp, ok, err1, err2);
                         Sleep(30);
                     }
                 }
@@ -1143,7 +1244,7 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                         BOOL rok = GetVCPFeatureAndVCPFeatureReply(phys, 0xD6, &pvct, &cur, &vmax);
                         if (!rok) {
                             HANDLE fresh = NULL;
-                            if (reacquire_physical_handle_locked(i, dev_name, phys_idx, gen, &fresh)) {
+                            if (reacquire_physical_handle_locked(i, dev_name, phys_idx, has_phys, phys, gen, &fresh)) {
                                 phys = fresh;
                                 rok = GetVCPFeatureAndVCPFeatureReply(phys, 0xD6, &pvct, &cur, &vmax);
                             }
@@ -1160,7 +1261,7 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                     BOOL ok = SetVCPFeature(phys, 0xD6, (DWORD)target_mode);
                     if (!ok) {
                         HANDLE fresh = NULL;
-                        if (reacquire_physical_handle_locked(i, dev_name, phys_idx, gen, &fresh)) {
+                        if (reacquire_physical_handle_locked(i, dev_name, phys_idx, has_phys, phys, gen, &fresh)) {
                             phys = fresh;
                             ok = SetVCPFeature(phys, 0xD6, (DWORD)target_mode);
                         }
@@ -1181,7 +1282,6 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
         }
     }
 
-    if (hDesk) CloseDesktop(hDesk);
     return 0;
 }
 
@@ -1263,7 +1363,7 @@ void brightness_set_direct(int index, int brightness) {
         g_targetBrightness[index] = brightness;
         g_pendingWrite[index] = true;
         strncpy(hw_id, g_monitors[index].hardware_id, sizeof(hw_id) - 1);
-        SetEvent(g_hWriteEvent);
+        if (g_hWriteEvent) SetEvent(g_hWriteEvent);
     }
     LeaveCriticalSection(&g_cs);
 
@@ -1287,7 +1387,7 @@ bool brightness_set_by_hardware_id(const char *hardware_id, int brightness) {
             g_targetBrightness[i] = brightness;
             g_pendingWrite[i] = true;
             settings_copy_str(matched_id, sizeof(matched_id), g_monitors[i].hardware_id);
-            SetEvent(g_hWriteEvent);
+            if (g_hWriteEvent) SetEvent(g_hWriteEvent);
             break;
         }
     }
@@ -1413,7 +1513,8 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
     if (!out_list || max_count <= 0) return 0;
     ensure_bri_locks();
 
-    MonitorInfo live[MAX_APP_MONITORS];
+    MonitorInfo *live = (MonitorInfo *)calloc(MAX_APP_MONITORS, sizeof(MonitorInfo));
+    if (!live) return 0;
     int live_count = 0;
     EnterCriticalSection(&g_cs);
     live_count = g_monitorCount;
@@ -1483,6 +1584,7 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
     if (out_count > 1) {
         qsort(out_list, (size_t)out_count, sizeof(KnownMonitorView), compare_known_views);
     }
+    free(live);
     return out_count;
 }
 
@@ -1538,7 +1640,6 @@ bool brightness_forget_monitor(const char *hardware_id) {
     if (!hardware_id || !*hardware_id || !g_settings) return false;
 
     bool removed = false;
-    AppSettings snapshot;
 
     settings_lock();
     for (int k = 0; k < g_settings->known_monitor_count; k++) {
@@ -1553,11 +1654,10 @@ bool brightness_forget_monitor(const char *hardware_id) {
             break;
         }
     }
-    if (removed) snapshot = *g_settings;
     settings_unlock();
 
     if (removed) {
-        settings_save(&snapshot);
+        settings_save_locked(g_settings);
     }
     return removed;
 }
