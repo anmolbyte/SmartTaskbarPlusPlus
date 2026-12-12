@@ -230,9 +230,13 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
             break;
         }
 
-        case WM_MOUSEWHEEL:
-            /* Do not handle mouse wheel on slider bars */
+        case WM_MOUSEWHEEL: {
+            HWND hParent = GetParent(hwnd);
+            if (hParent) {
+                return SendMessageW(hParent, uMsg, wParam, lParam);
+            }
             return 0;
+        }
 
         case WM_NCDESTROY:
             RemoveWindowSubclass(hwnd, JumpSliderSubclassProc, uIdSubclass);

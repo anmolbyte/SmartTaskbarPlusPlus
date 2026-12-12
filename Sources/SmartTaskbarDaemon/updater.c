@@ -268,12 +268,6 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
         return;
     }
 
-    settings_lock();
-    settings_format_now_utc_iso(settings->last_update_check, sizeof(settings->last_update_check));
-    AppSettings snap = *settings;
-    settings_unlock();
-    settings_save(&snap);
-
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)malloc(sizeof(UpdateThreadCtx));
     if (!ctx) {
         InterlockedExchange(&g_isChecking, 0);
@@ -292,8 +286,15 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
 }
 
 void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings, UpdateCheckResult *res) {
-    (void)settings;
     if (!res) return;
+
+    if (res->success && settings) {
+        settings_lock();
+        settings_format_now_utc_iso(settings->last_update_check, sizeof(settings->last_update_check));
+        AppSettings snap = *settings;
+        settings_unlock();
+        settings_save(&snap);
+    }
 
     settings_ui_on_update_done();
 

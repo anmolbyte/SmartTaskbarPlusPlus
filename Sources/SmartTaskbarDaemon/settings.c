@@ -760,14 +760,21 @@ bool settings_load(AppSettings *settings) {
     if (!settings_get_path(path, MAX_PATH)) return false;
 
     HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
+    bool locked = false;
     if (hMutex) {
-        WaitForSingleObject(hMutex, 2000);
+        DWORD wr = WaitForSingleObject(hMutex, 2000);
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) {
+            locked = true;
+        } else {
+            CloseHandle(hMutex);
+            return false;
+        }
     }
 
     HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
         if (hMutex) {
-            ReleaseMutex(hMutex);
+            if (locked) ReleaseMutex(hMutex);
             CloseHandle(hMutex);
         }
         return false;
@@ -777,7 +784,7 @@ bool settings_load(AppSettings *settings) {
     if (file_size == 0 || file_size == INVALID_FILE_SIZE || file_size > 2 * 1024 * 1024) {
         CloseHandle(hFile);
         if (hMutex) {
-            ReleaseMutex(hMutex);
+            if (locked) ReleaseMutex(hMutex);
             CloseHandle(hMutex);
         }
         return false;
@@ -787,7 +794,7 @@ bool settings_load(AppSettings *settings) {
     if (!buf) {
         CloseHandle(hFile);
         if (hMutex) {
-            ReleaseMutex(hMutex);
+            if (locked) ReleaseMutex(hMutex);
             CloseHandle(hMutex);
         }
         return false;
@@ -798,7 +805,7 @@ bool settings_load(AppSettings *settings) {
     CloseHandle(hFile);
 
     if (hMutex) {
-        ReleaseMutex(hMutex);
+        if (locked) ReleaseMutex(hMutex);
         CloseHandle(hMutex);
     }
 
@@ -827,8 +834,15 @@ bool settings_save(const AppSettings *settings) {
     if (!settings_get_path(path, MAX_PATH)) return false;
 
     HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
+    bool locked = false;
     if (hMutex) {
-        WaitForSingleObject(hMutex, 2000);
+        DWORD wr = WaitForSingleObject(hMutex, 2000);
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) {
+            locked = true;
+        } else {
+            CloseHandle(hMutex);
+            return false;
+        }
     }
 
     /* Read existing JSON if valid to preserve any unknown top-level keys */
@@ -852,7 +866,7 @@ bool settings_save(const AppSettings *settings) {
 
     JsonValue *root = settings_build_json(settings, existing_root);
     if (!root) {
-        if (hMutex) { ReleaseMutex(hMutex); CloseHandle(hMutex); }
+        if (hMutex) { if (locked) ReleaseMutex(hMutex); CloseHandle(hMutex); }
         return false;
     }
 
@@ -866,7 +880,7 @@ bool settings_save(const AppSettings *settings) {
     }
 
     if (hMutex) {
-        ReleaseMutex(hMutex);
+        if (locked) ReleaseMutex(hMutex);
         CloseHandle(hMutex);
     }
 

@@ -238,9 +238,7 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, g_textColor);
 
-    int padText = ui_dip(32, dpi);
-    int checkCenterX = ui_dip(18, dpi);
-    int chevCenterX = w - ui_dip(16, dpi);
+    int padText = ui_dip(28, dpi);
     int radius = ui_dip(5, dpi);
 
     for (int i = 0; i < rowCount; i++) {
@@ -248,8 +246,8 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
         if (r->is_separator) {
             int midY = (r->rect.top + r->rect.bottom) / 2;
             HPEN oldP = (HPEN)SelectObject(hdc, g_hSepPen);
-            MoveToEx(hdc, ui_dip(10, dpi), midY, NULL);
-            LineTo(hdc, rc.right - ui_dip(10, dpi), midY);
+            MoveToEx(hdc, r->rect.left + ui_dip(5, dpi), midY, NULL);
+            LineTo(hdc, r->rect.right - ui_dip(5, dpi), midY);
             SelectObject(hdc, oldP);
             continue;
         }
@@ -263,6 +261,8 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
         }
 
         int midY = (r->rect.top + r->rect.bottom) / 2;
+        int checkCenterX = r->rect.left + ui_dip(13, dpi);
+        int chevCenterX = r->rect.right - ui_dip(11, dpi);
 
         if (r->is_checked) {
             HPEN oldP = (HPEN)SelectObject(hdc, g_hGlyphPen);
@@ -275,8 +275,8 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
         HFONT hFont = (r->is_bold && g_hFontBold) ? g_hFontBold : g_hFontNormal;
         HFONT oldF = (HFONT)SelectObject(hdc, hFont);
         RECT tr = r->rect;
-        tr.left += padText - ui_dip(4, dpi);
-        tr.right -= r->has_submenu ? ui_dip(24, dpi) : ui_dip(10, dpi);
+        tr.left += padText;
+        tr.right -= r->has_submenu ? ui_dip(20, dpi) : ui_dip(8, dpi);
         DrawTextW(hdc, r->text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, oldF);
 
@@ -365,9 +365,38 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
     if (!g_hFlyout || anchorRowIdx < 0 || anchorRowIdx >= g_mainRowCount) return;
 
     UINT dpi = g_currentDpi;
-    int subWidth = ui_dip(216, dpi);
-    build_submenu_rows(subWidth, dpi);
-    int subHeight = g_subRows[g_subRowCount - 1].rect.bottom + ui_dip(6, dpi);
+    int colW = ui_dip(216, dpi);
+    build_submenu_rows(colW, dpi);
+    int padY = ui_dip(6, dpi);
+    int subWidth = colW;
+    int subHeight = g_subRows[g_subRowCount - 1].rect.bottom + padY;
+
+    HMONITOR hMon = MonitorFromWindow(g_hFlyout, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(hMon, &mi);
+
+    int maxH = (mi.rcWork.bottom - mi.rcWork.top) - ui_dip(16, dpi);
+    if (subHeight > maxH && g_subRowCount > 4) {
+        int split = (g_subRowCount + 1) / 2;
+        if (g_subRows[split].is_separator && split + 1 < g_subRowCount) split++;
+
+        int insetX = ui_dip(5, dpi);
+        int col2Y = padY;
+        for (int i = split; i < g_subRowCount; i++) {
+            int rowH = g_subRows[i].rect.bottom - g_subRows[i].rect.top;
+            g_subRows[i].rect.left = colW + insetX;
+            g_subRows[i].rect.right = colW * 2 - insetX;
+            g_subRows[i].rect.top = col2Y;
+            g_subRows[i].rect.bottom = col2Y + rowH;
+            col2Y += rowH;
+        }
+        int col1H = g_subRows[split - 1].rect.bottom + padY;
+        int col2H = col2Y + padY;
+        subWidth = colW * 2;
+        subHeight = (col1H > col2H) ? col1H : col2H;
+    }
 
     if (!g_hSubmenu) {
         g_hSubmenu = CreateWindowExW(
@@ -386,12 +415,6 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
     GetWindowRect(g_hFlyout, &rcMain);
     POINT rowTopLeft = { 0, g_mainRows[anchorRowIdx].rect.top };
     ClientToScreen(g_hFlyout, &rowTopLeft);
-
-    HMONITOR hMon = MonitorFromWindow(g_hFlyout, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi;
-    memset(&mi, 0, sizeof(mi));
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(hMon, &mi);
 
     int overlap = ui_dip(4, dpi);
     int x = rcMain.right - overlap;
@@ -629,13 +652,20 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             handle_hover_move(hwnd, lParam, g_mainRows, g_mainRowCount, &g_mainHovered, &g_mainTrackingLeave, true);
             return 0;
 
-        case WM_MOUSELEAVE:
+        case WM_MOUSELEAVE: {
             g_mainTrackingLeave = false;
             if (g_mainHovered != -1) {
                 g_mainHovered = -1;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
+            POINT pt;
+            GetCursorPos(&pt);
+            HWND w = WindowFromPoint(pt);
+            if (w && IsChild(g_hFlyout, w)) {
+                submenu_hide();
+            }
             return 0;
+        }
 
         case WM_LBUTTONUP: {
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
@@ -647,6 +677,7 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         }
 
         case WM_HSCROLL: {
+            submenu_hide();
             if (LOWORD(wParam) == SB_ENDSCROLL) {
                 return 0;
             }
@@ -654,7 +685,12 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             if (hTrack) {
                 int mon_idx = (int)GetWindowLongPtrW(hTrack, GWLP_USERDATA);
                 int pos = (int)SendMessageW(hTrack, TBM_GETPOS, 0, 0);
-                bool pts = g_settings ? g_settings->use_points_for_brightness : false;
+                bool pts = false;
+                if (g_settings) {
+                    settings_lock();
+                    pts = g_settings->use_points_for_brightness;
+                    settings_unlock();
+                }
 
                 for (int i = 0; i < g_controlCount; i++) {
                     if (g_controls[i].monitor_index == mon_idx && g_controls[i].hLabelVal) {
@@ -794,7 +830,12 @@ void flyout_hide(void) {
 
 void flyout_update_values(void) {
     if (!flyout_is_visible()) return;
-    bool pts = g_settings ? g_settings->use_points_for_brightness : false;
+    bool pts = false;
+    if (g_settings) {
+        settings_lock();
+        pts = g_settings->use_points_for_brightness;
+        settings_unlock();
+    }
 
     for (int i = 0; i < g_controlCount; i++) {
         MonitorInfo info;
@@ -879,9 +920,16 @@ void flyout_show(HWND hTrayWnd) {
         add_menu_row(g_mainRows, &g_mainRowCount, 0, NULL, true, false, false, false, width, &curY, dpi);
     }
 
-    bool autoChecked = g_settings ? (g_settings->auto_mode == AUTO_MODE_AUTO) : false;
-    bool fsChecked = g_settings ? g_settings->hide_taskbar_when_fullscreen : false;
-    bool pts = g_settings ? g_settings->use_points_for_brightness : false;
+    bool autoChecked = false;
+    bool fsChecked = false;
+    bool pts = false;
+    if (g_settings) {
+        settings_lock();
+        autoChecked = (g_settings->auto_mode == AUTO_MODE_AUTO);
+        fsChecked = g_settings->hide_taskbar_when_fullscreen;
+        pts = g_settings->use_points_for_brightness;
+        settings_unlock();
+    }
 
     add_menu_row(g_mainRows, &g_mainRowCount, IDM_AUTO_MODE, L"Auto Mode",
                  false, autoChecked, false, false, width, &curY, dpi);

@@ -42,6 +42,11 @@ void tray_init(HWND hwnd, HINSTANCE hInstance) {
     g_hInstance = hInstance;
     g_uTaskbarRestartMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
+    if (g_nid.hIcon) {
+        DestroyIcon(g_nid.hIcon);
+        g_nid.hIcon = NULL;
+    }
+
     memset(&g_nid, 0, sizeof(NOTIFYICONDATAW));
     g_nid.cbSize = sizeof(NOTIFYICONDATAW);
     g_nid.hWnd = hwnd;
@@ -152,19 +157,19 @@ void tray_on_message(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, AppSett
 
     if (uMsg == WM_APP_TRAYMSG) {
         switch (LOWORD(lParam)) {
-            case WM_LBUTTONUP:
-                daemon_log("tray: WM_LBUTTONUP (click_action=%d)", (int)settings->click_action);
+            case WM_LBUTTONUP: {
+                settings_lock();
+                int act = settings ? (int)settings->click_action : 0;
+                settings_unlock();
+                daemon_log("tray: WM_LBUTTONUP (click_action=%d)", act);
                 handle_tray_click(settings);
                 break;
+            }
             case WM_RBUTTONUP:
                 daemon_log("tray: WM_RBUTTONUP -> opening unified native menu");
                 SetForegroundWindow(hwnd);
                 flyout_toggle(hwnd);
                 PostMessageW(hwnd, WM_NULL, 0, 0);
-                break;
-            case WM_LBUTTONDBLCLK:
-                daemon_log("tray: WM_LBUTTONDBLCLK -> opening Settings");
-                tray_launch_settings(hwnd);
                 break;
             default:
                 break;

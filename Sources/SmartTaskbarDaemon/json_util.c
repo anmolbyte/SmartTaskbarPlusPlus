@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "json_util.h"
+#include <math.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -430,7 +431,7 @@ static JsonValue *parse_value(Parser *ps) {
     } else if (c == '-' || (c >= '0' && c <= '9')) {
         char *endptr = NULL;
         double d = strtod(ps->p, &endptr);
-        if (endptr != ps->p) {
+        if (endptr != ps->p && isfinite(d)) {
             ps->p = endptr;
             res = json_new_number(d);
         }
@@ -533,12 +534,15 @@ static void serialize_val(StrBuf *sb, const JsonValue *v, int level, bool pretty
         case JSON_NUMBER: {
             char num[64];
             double d = v->u.num_val;
-            if (d == (double)(long long)d && d >= -1e15 && d <= 1e15) {
+            if (!isfinite(d)) {
+                sb_append(sb, "null");
+            } else if (d == (double)(long long)d && d >= -1e15 && d <= 1e15) {
                 snprintf(num, sizeof(num), "%lld", (long long)d);
+                sb_append(sb, num);
             } else {
                 snprintf(num, sizeof(num), "%.15g", d);
+                sb_append(sb, num);
             }
-            sb_append(sb, num);
             break;
         }
         case JSON_STRING:

@@ -195,7 +195,11 @@ static VOID CALLBACK settings_reload_callback(PVOID lpParam, BOOLEAN TimerOrWait
     }
 }
 
+static bool g_cleanedUp = false;
+
 static void cleanup_all(HWND hwnd) {
+    if (g_cleanedUp) return;
+    g_cleanedUp = true;
     KillTimer(hwnd, IDT_ENGINE_TIMER);
     KillTimer(hwnd, IDT_UPDATE_STARTUP_TIMER);
     KillTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER);
@@ -221,6 +225,43 @@ static void cleanup_all(HWND hwnd) {
     tray_cleanup();
 }
 
+static AppSettings g_tickSnap; /* Only scalar engine fields are copied */
+
+static void run_engine_tick_locked(void) {
+    settings_lock();
+    g_tickSnap.auto_mode = g_settings.auto_mode;
+    g_tickSnap.hide_taskbar_when_fullscreen = g_settings.hide_taskbar_when_fullscreen;
+    g_tickSnap.disable_large_screen_override = g_settings.disable_large_screen_override;
+    g_tickSnap.large_screen_threshold = g_settings.large_screen_threshold;
+    g_tickSnap.detection_mode = g_settings.detection_mode;
+    settings_unlock();
+
+    taskbar_engine_tick(&g_tickSnap);
+}
+
+static bool should_check_updates_locked(void) {
+    settings_lock();
+    g_tickSnap.check_for_updates = g_settings.check_for_updates;
+    g_tickSnap.update_frequency = g_settings.update_frequency;
+    settings_copy_str(g_tickSnap.last_update_check, sizeof(g_tickSnap.last_update_check),
+                      g_settings.last_update_check);
+    settings_unlock();
+
+    return updater_should_check_now(&g_tickSnap);
+}
+
+static void reapply_color_effect_if_enabled(void) {
+    settings_lock();
+    bool enabled = g_settings.is_negative_enabled;
+    AppSettings snap;
+    if (enabled) snap = g_settings;
+    settings_unlock();
+
+    if (enabled) {
+        mag_apply_effect_with_settings(snap.active_color_effect, &snap);
+    }
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     UINT restartMsg = tray_get_taskbar_restart_msg();
     if (restartMsg != 0 && uMsg == restartMsg) {
@@ -238,15 +279,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
         case WM_TIMER:
             if (wParam == IDT_ENGINE_TIMER) {
-                taskbar_engine_tick(&g_settings);
+                run_engine_tick_locked();
                 sync_engine_timer(hwnd);
             } else if (wParam == IDT_UPDATE_STARTUP_TIMER) {
                 KillTimer(hwnd, IDT_UPDATE_STARTUP_TIMER);
-                if (updater_should_check_now(&g_settings)) {
+                if (should_check_updates_locked()) {
                     updater_check_async(hwnd, false, &g_settings);
                 }
             } else if (wParam == IDT_UPDATE_PERIODIC_TIMER) {
-                if (updater_should_check_now(&g_settings)) {
+                if (should_check_updates_locked()) {
                     updater_check_async(hwnd, false, &g_settings);
                 }
             }
@@ -264,6 +305,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             } else if (wParam == WTS_SESSION_UNLOCK) {
                 g_sessionLocked = false;
                 taskbar_engine_invalidate_cache();
+                reapply_color_effect_if_enabled();
                 sync_engine_timer(hwnd);
             }
             return 0;
@@ -275,6 +317,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
                 g_systemSuspended = false;
                 taskbar_engine_invalidate_cache();
+                reapply_color_effect_if_enabled();
                 sync_engine_timer(hwnd);
             }
             return TRUE;
@@ -328,6 +371,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             brightness_refresh_monitors();
             hotkeys_reload();
             settings_ui_refresh();
+            reapply_color_effect_if_enabled();
             sync_engine_timer(hwnd);
             return 0;
 
@@ -365,11 +409,6 @@ static LONG WINAPI unhandled_exception_handler(EXCEPTION_POINTERS *pExceptionInf
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nShowCmd) {
     (void)hPrevInstance; (void)nShowCmd;
-
-    HDESK hDesk = OpenDesktopW(L"Default", 0, FALSE, GENERIC_ALL);
-    if (hDesk) {
-        SetThreadDesktop(hDesk);
-    }
 
     SetUnhandledExceptionFilter(unhandled_exception_handler);
     HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -483,7 +522,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         g_hDaemonMutex = NULL;
     }
     if (need_co_uninit) CoUninitialize();
-    if (hDesk) CloseDesktop(hDesk);
 
     return (int)msg.wParam;
 }

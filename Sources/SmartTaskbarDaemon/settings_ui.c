@@ -212,6 +212,8 @@ static HWND g_hClrMatResetBtn = NULL;
 static HWND g_hClrCells[5][5];
 static int g_clrListCustomIdx = -1; /* -1 if built-in selected, else 0..custom_matrix_count-1 */
 static int g_clrCachedCustomCount = -1;
+static int g_briCachedMonCount = -1;
+static int g_briCachedRuleCount = -1;
 static HWND g_hUpdCheckBtn = NULL;
 static HWND g_hUpdLastLabel = NULL;
 static HWND g_hUpdAutoCheck = NULL;
@@ -419,6 +421,8 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
 
             if ((vk == VK_BACK || vk == VK_DELETE || vk == VK_ESCAPE) && d->down_count == 0) {
                 d->accel[0] = '\0';
+                d->is_recording = false;
+                hotkeys_suspend(false); /* Resume BEFORE notifying parent so hotkeys_reload() runs */
                 hkbox_notify_parent(hwnd, d);
                 InvalidateRect(hwnd, NULL, FALSE);
                 SetFocus(GetParent(hwnd));
@@ -427,6 +431,11 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
 
             char key_name[24];
             if (!hotkeys_vk_to_name(vk, key_name, sizeof(key_name))) return 0;
+
+            /* Allow at most one non-modifier primary key */
+            if (!is_modifier_token(key_name) && accel_has_primary(d->accel)) {
+                return 0;
+            }
 
             bool exists = false;
             for (int i = 0; i < d->down_count; i++) {
@@ -989,6 +998,8 @@ static void build_brightness_page(int pageW) {
 
     KnownMonitorView known[MAX_KNOWN_MONITORS];
     int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
+    g_briCachedMonCount = knownCount;
+    g_briCachedRuleCount = s.shortcut_count;
     populate_shared_targets(known, knownCount);
 
     if (knownCount == 0) {
@@ -1723,11 +1734,23 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             for (int c = 0; c < g_cardCtrlCount; c++) {
                 if (g_cardCtrls[c].hStatusLabel == hCtrl && g_settings) {
                     int idx = g_cardCtrls[c].rule_index;
+                    bool r_enabled = false, r_registered = false;
+                    char r_acc[128] = "", r_key[64] = "";
+                    bool valid = false;
+                    settings_lock();
                     if (idx >= 0 && idx < g_settings->shortcut_count) {
                         const BrightnessShortcutRule *r = &g_settings->shortcuts[idx];
-                        if (!r->enabled || (!r->accelerator[0] && (!r->key[0] || _stricmp(r->key, "None") == 0))) {
+                        r_enabled = r->enabled;
+                        r_registered = r->is_registered;
+                        settings_copy_str(r_acc, sizeof(r_acc), r->accelerator);
+                        settings_copy_str(r_key, sizeof(r_key), r->key);
+                        valid = true;
+                    }
+                    settings_unlock();
+                    if (valid) {
+                        if (!r_enabled || (!r_acc[0] && (!r_key[0] || _stricmp(r_key, "None") == 0))) {
                             textCol = RGB(120, 125, 135);
-                        } else if (r->is_registered) {
+                        } else if (r_registered) {
                             textCol = RGB(16, 124, 16);
                         } else {
                             textCol = RGB(196, 43, 28);
@@ -1772,7 +1795,12 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     int pos = (int)SendMessageW(hCtrl, TBM_GETPOS, 0, 0);
                     if (g_monCtrls[rowIdx].hValLabel) {
                         wchar_t vbuf[32];
-                        bool pts = g_settings ? g_settings->use_points_for_brightness : false;
+                        bool pts = false;
+                        if (g_settings) {
+                            settings_lock();
+                            pts = g_settings->use_points_for_brightness;
+                            settings_unlock();
+                        }
                         ui_format_brightness_text(pos, pts, vbuf, 32);
                         SetWindowTextW(g_monCtrls[rowIdx].hValLabel, vbuf);
                     }
@@ -2141,6 +2169,10 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     if (rIdx >= 0) {
                         settings_copy_str(g_settings->shortcuts[rIdx].accelerator,
                                           sizeof(g_settings->shortcuts[rIdx].accelerator), acc);
+                        if (!acc[0]) {
+                            settings_copy_str(g_settings->shortcuts[rIdx].key,
+                                              sizeof(g_settings->shortcuts[rIdx].key), "None");
+                        }
                     }
                     settings_unlock();
                     settings_save_locked_snapshot();
@@ -2825,7 +2857,28 @@ void settings_ui_refresh(void) {
             }
         }
     } else if (g_activeTab == 2) {
-        PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+        HWND hFocus = GetFocus();
+        bool editing = false;
+        if (hFocus && g_hPageWnd && IsChild(g_hPageWnd, hFocus)) {
+            wchar_t cls[64];
+            if (GetClassNameW(hFocus, cls, 64) > 0 &&
+                (_wcsicmp(cls, L"Edit") == 0 || wcscmp(cls, HOTKEYBOX_CLASS) == 0)) {
+                editing = true;
+            }
+        }
+
+        KnownMonitorView known[MAX_KNOWN_MONITORS];
+        int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
+        if (!editing && (knownCount != g_briCachedMonCount || s.shortcut_count != g_briCachedRuleCount)) {
+            PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+        } else {
+            HWND hUnit = GetDlgItem(g_hPageWnd, IDC_BRI_UNIT_COMBO);
+            if (hUnit) SendMessageW(hUnit, CB_SETCURSEL, s.use_points_for_brightness ? 1 : 0, 0);
+            for (int i = 0; i < g_cardCtrlCount && g_cardCtrls; i++) {
+                update_card_status_label(&g_cardCtrls[i]);
+                if (g_cardCtrls[i].hStatusLabel) InvalidateRect(g_cardCtrls[i].hStatusLabel, NULL, TRUE);
+            }
+        }
     } else if (g_activeTab == 3) {
         if (g_hUpdAutoCheck) SendMessageW(g_hUpdAutoCheck, BM_SETCHECK, s.check_for_updates ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hUpdFreqCombo) {
@@ -2844,7 +2897,12 @@ void settings_ui_refresh(void) {
 
 void settings_ui_on_brightness_changed(const char *hardware_id, int brightness) {
     if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd) || g_activeTab != 2 || !hardware_id) return;
-    bool pts = g_settings ? g_settings->use_points_for_brightness : false;
+    bool pts = false;
+    if (g_settings) {
+        settings_lock();
+        pts = g_settings->use_points_for_brightness;
+        settings_unlock();
+    }
 
     for (int i = 0; i < g_monCtrlCount; i++) {
         if (g_monCtrls[i].is_connected && _stricmp(g_monCtrls[i].hardware_id, hardware_id) == 0) {

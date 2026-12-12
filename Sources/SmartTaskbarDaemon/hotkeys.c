@@ -182,17 +182,33 @@ bool hotkeys_parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out
 
     UINT mods = MOD_NOREPEAT;
     UINT vk = 0;
+    const char *p = decoded;
 
-    char buf[128];
-    strncpy(buf, decoded, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
 
-    char *next_token = NULL;
-    char *token = strtok_s(buf, "+ ", &next_token);
-    while (token) {
-        while (*token == ' ') token++;
-        size_t tlen = strlen(token);
-        while (tlen > 0 && token[tlen - 1] == ' ') token[--tlen] = '\0';
+        char token[64];
+        size_t tlen = 0;
+
+        if (*p == '+') {
+            /* Literal '+' key (e.g. "Ctrl++") */
+            token[tlen++] = '+';
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '+') p++;
+        } else {
+            while (*p && *p != '+') {
+                if (tlen + 1 < sizeof(token)) token[tlen++] = *p;
+                p++;
+            }
+            while (tlen > 0 && (token[tlen - 1] == ' ' || token[tlen - 1] == '\t')) {
+                tlen--;
+            }
+            if (*p == '+') p++;
+        }
+        token[tlen] = '\0';
+        if (tlen == 0) continue;
 
         if (_stricmp(token, "Ctrl") == 0 || _stricmp(token, "Control") == 0 || _stricmp(token, "CommandOrControl") == 0) {
             mods |= MOD_CONTROL;
@@ -203,10 +219,10 @@ bool hotkeys_parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out
         } else if (_stricmp(token, "Win") == 0 || _stricmp(token, "Super") == 0 || _stricmp(token, "Meta") == 0) {
             mods |= MOD_WIN;
         } else {
+            if (vk != 0) return false; /* Reject multiple primary keys */
             vk = parse_virtual_key(token);
+            if (vk == 0) return false; /* Reject unknown key token */
         }
-
-        token = strtok_s(NULL, "+ ", &next_token);
     }
 
     if (vk == 0) return false;

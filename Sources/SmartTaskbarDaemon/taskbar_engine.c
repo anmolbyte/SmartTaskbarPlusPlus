@@ -1,5 +1,6 @@
 #include "taskbar_engine.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <dwmapi.h>
@@ -544,35 +545,101 @@ static bool refresh_taskbar_rects_fast(void) {
     return true;
 }
 
-static double get_primary_display_diagonal_inches(void) {
-    if (g_cachedPrimaryDiagonal > 0.0) return g_cachedPrimaryDiagonal;
-    HDC hdc = GetDC(NULL);
+static double read_edid_diagonal_inches(const wchar_t *display_device_name) {
+    if (!display_device_name || !*display_device_name) return 0.0;
+
+    DISPLAY_DEVICEW dd;
+    memset(&dd, 0, sizeof(dd));
+    dd.cb = sizeof(dd);
+
+    for (DWORD idx = 0; EnumDisplayDevicesW(display_device_name, idx, &dd, EDD_GET_DEVICE_INTERFACE_NAME); idx++) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
+
+        /* Format: \\?\DISPLAY#<MODEL>#<INSTANCE>#{guid} */
+        const wchar_t *p = wcsstr(dd.DeviceID, L"DISPLAY#");
+        if (!p) continue;
+        p += 8;
+        const wchar_t *sep1 = wcschr(p, L'#');
+        if (!sep1 || sep1 == p) continue;
+        const wchar_t *inst = sep1 + 1;
+        const wchar_t *sep2 = wcschr(inst, L'#');
+        if (!sep2 || sep2 == inst) continue;
+
+        wchar_t regPath[512];
+        int modelLen = (int)(sep1 - p);
+        int instLen = (int)(sep2 - inst);
+        _snwprintf(regPath, 512,
+                   L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\%.*ls\\%.*ls\\Device Parameters",
+                   modelLen, p, instLen, inst);
+        regPath[511] = L'\0';
+
+        HKEY hKey = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, regPath, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+            continue;
+        }
+
+        BYTE edid[256];
+        DWORD edidSize = sizeof(edid);
+        DWORD regType = 0;
+        LONG rc = RegQueryValueExW(hKey, L"EDID", NULL, &regType, edid, &edidSize);
+        RegCloseKey(hKey);
+
+        if (rc != ERROR_SUCCESS || regType != REG_BINARY || edidSize < 128) continue;
+
+        double wMm = 0.0, hMm = 0.0;
+        /* Prefer Detailed Timing Descriptor #1 (exact millimeters) */
+        if (edid[54] != 0 || edid[55] != 0) {
+            int dw = (int)edid[66] | (((int)edid[68] & 0xF0) << 4);
+            int dh = (int)edid[67] | (((int)edid[68] & 0x0F) << 8);
+            if (dw >= 100 && dh >= 60 && dw <= 3000 && dh <= 2000) {
+                wMm = (double)dw;
+                hMm = (double)dh;
+            }
+        }
+        /* Fallback to EDID header cm values */
+        if (wMm <= 0.0 && edid[21] > 0 && edid[22] > 0) {
+            wMm = (double)edid[21] * 10.0;
+            hMm = (double)edid[22] * 10.0;
+        }
+
+        if (wMm > 0.0 && hMm > 0.0) {
+            return sqrt(wMm * wMm + hMm * hMm) / 25.4;
+        }
+    }
+    return 0.0;
+}
+
+static double get_monitor_diagonal_inches(HMONITOR hMon) {
+    MONITORINFOEXW mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!hMon || !GetMonitorInfoW(hMon, (LPMONITORINFO)&mi)) return 0.0;
+
+    double diag = read_edid_diagonal_inches(mi.szDevice);
+    if (diag > 0.0) return diag;
+
+    /* Fallback for virtual/RDP displays with no EDID */
+    HDC hdc = CreateDCW(L"DISPLAY", mi.szDevice, NULL, NULL);
     if (!hdc) return 0.0;
     int wMm = GetDeviceCaps(hdc, HORZSIZE);
     int hMm = GetDeviceCaps(hdc, VERTSIZE);
-    ReleaseDC(NULL, hdc);
+    DeleteDC(hdc);
+    return sqrt((double)wMm * (double)wMm + (double)hMm * (double)hMm) / 25.4;
+}
 
-    double diagMm = sqrt((double)wMm * (double)wMm + (double)hMm * (double)hMm);
-    g_cachedPrimaryDiagonal = diagMm / 25.4;
+static double get_primary_display_diagonal_inches(void) {
+    if (g_cachedPrimaryDiagonal > 0.0) return g_cachedPrimaryDiagonal;
+    POINT zero = { 0, 0 };
+    HMONITOR hPri = MonitorFromPoint(zero, MONITOR_DEFAULTTOPRIMARY);
+    g_cachedPrimaryDiagonal = get_monitor_diagonal_inches(hPri);
     return g_cachedPrimaryDiagonal;
 }
 
 static BOOL CALLBACK enum_monitors_diag(HMONITOR hMon, HDC hdcMon, LPRECT lprc, LPARAM dwData) {
     (void)hdcMon; (void)lprc;
     double *pMax = (double *)dwData;
-    MONITORINFOEXW mi;
-    memset(&mi, 0, sizeof(MONITORINFOEXW));
-    mi.cbSize = sizeof(MONITORINFOEXW);
-    if (GetMonitorInfoW(hMon, (LPMONITORINFO)&mi)) {
-        HDC hdc = CreateDCW(L"DISPLAY", mi.szDevice, NULL, NULL);
-        if (hdc) {
-            int wMm = GetDeviceCaps(hdc, HORZSIZE);
-            int hMm = GetDeviceCaps(hdc, VERTSIZE);
-            double diagInches = sqrt((double)wMm * (double)wMm + (double)hMm * (double)hMm) / 25.4;
-            if (diagInches > *pMax) *pMax = diagInches;
-            DeleteDC(hdc);
-        }
-    }
+    double diagInches = get_monitor_diagonal_inches(hMon);
+    if (diagInches > *pMax) *pMax = diagInches;
     return TRUE;
 }
 
