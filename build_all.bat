@@ -2,7 +2,7 @@
 setlocal
 
 echo ========================================================
-echo Building SmartTaskbar++ (100%% Pure C Win32 Architecture)
+echo Building SmartTaskbar++
 echo   Output: SmartTaskbarDaemon.exe (Unified Daemon + UI)
 echo ========================================================
 echo.
@@ -26,7 +26,7 @@ if exist "%OUTPUT_PATH%\SmartTaskbarSettings.exe" del /f /q "%OUTPUT_PATH%\Smart
 
 echo.
 echo ========================================================
-echo [SUCCESS] Pure Win32 SmartTaskbar++ Built Successfully!
+echo [SUCCESS] SmartTaskbar++ Built Successfully!
 echo Output: %CD%\%OUTPUT_PATH%\SmartTaskbarDaemon.exe
 echo ========================================================
 exit /b 0

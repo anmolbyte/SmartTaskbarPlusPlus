@@ -9,31 +9,78 @@
 #include "updater.h"
 #include "json_util.h"
 #include "resource.h"
+#include "taskbar_engine.h"
+#include "tray.h"
 
 void daemon_log(const char *fmt, ...);
 void settings_ui_on_update_done(void);
 
 static volatile LONG g_isChecking = 0;
+static UpdateCheckResult *g_pendingUpdate = NULL;
+static char g_balloonNotifiedVer[32] = "";
+static bool g_promptOpen = false;
 
 typedef struct {
     HWND hNotifyWnd;
     bool manual_check;
 } UpdateThreadCtx;
 
-static void parse_semver(const char *ver, int *maj, int *min, int *pat) {
-    *maj = 0; *min = 0; *pat = 0;
-    if (!ver) return;
-    if (*ver == 'v' || *ver == 'V') ver++;
-    sscanf(ver, "%d.%d.%d", maj, min, pat);
+static const char *skip_v_prefix(const char *ver) {
+    if (!ver) return "";
+    if (*ver == 'v' || *ver == 'V') return ver + 1;
+    return ver;
 }
 
-static bool is_newer_version(const char *latest, const char *current) {
-    int l1, l2, l3, c1, c2, c3;
-    parse_semver(latest, &l1, &l2, &l3);
-    parse_semver(current, &c1, &c2, &c3);
-    if (l1 != c1) return l1 > c1;
-    if (l2 != c2) return l2 > c2;
-    return l3 > c3;
+static bool parse_semver_ex(const char *ver, int parts[4], bool *out_prerelease) {
+    for (int i = 0; i < 4; i++) parts[i] = 0;
+    if (out_prerelease) *out_prerelease = false;
+    if (!ver || !*ver) return false;
+
+    const char *p = skip_v_prefix(ver);
+    if (*p < '0' || *p > '9') return false;
+
+    int idx = 0;
+    while (*p && idx < 4) {
+        if (*p < '0' || *p > '9') return false;
+        long val = 0;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10 + (*p - '0');
+            if (val > 1000000L) val = 1000000L;
+            p++;
+        }
+        parts[idx++] = (int)val;
+
+        if (*p == '.') {
+            p++;
+            if (*p < '0' || *p > '9') return false;
+        } else if (*p == '-') {
+            if (out_prerelease) *out_prerelease = true;
+            return true;
+        } else if (*p == '+' || *p == '\0') {
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    if (*p == '-') {
+        if (out_prerelease) *out_prerelease = true;
+        return true;
+    }
+    return (*p == '\0' || *p == '+');
+}
+
+bool updater_is_newer_version(const char *latest, const char *current) {
+    int lp[4], cp[4];
+    bool l_pre = false, c_pre = false;
+    if (!parse_semver_ex(latest, lp, &l_pre)) return false;
+    if (l_pre) return false;
+    if (!parse_semver_ex(current, cp, &c_pre)) return false;
+
+    for (int i = 0; i < 4; i++) {
+        if (lp[i] != cp[i]) return lp[i] > cp[i];
+    }
+    return c_pre;
 }
 
 static bool ends_with_ci(const char *s, const char *suffix) {
@@ -186,6 +233,14 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         goto done;
     }
 
+    if (json_get_bool_member(root, "draft", false) ||
+        json_get_bool_member(root, "prerelease", false)) {
+        res->success = true;
+        res->update_available = false;
+        json_free(root);
+        goto done;
+    }
+
     const char *tag = json_get_string_member(root, "tag_name", NULL);
     if (!tag || !*tag) {
         res->success = true;
@@ -194,12 +249,12 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         goto done;
     }
 
-    const char *trimmed = (*tag == 'v' || *tag == 'V') ? tag + 1 : tag;
+    const char *trimmed = skip_v_prefix(tag);
     strncpy(res->latest_version, trimmed, sizeof(res->latest_version) - 1);
     const char *body = json_get_string_member(root, "body", "");
     strncpy(res->body, body, sizeof(res->body) - 1);
 
-    if (is_newer_version(trimmed, APP_VERSION_A)) {
+    if (updater_is_newer_version(trimmed, APP_VERSION_A)) {
         res->update_available = true;
         JsonValue *assets = json_object_get(root, "assets");
         if (assets && assets->type == JSON_ARRAY) {
@@ -287,6 +342,144 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
     }
 }
 
+static bool is_user_busy_or_fullscreen(void) {
+    if (taskbar_is_foreground_fullscreen()) {
+        return true;
+    }
+
+    HMODULE hShell = GetModuleHandleW(L"shell32.dll");
+    bool owns = false;
+    if (!hShell) {
+        hShell = LoadLibraryW(L"shell32.dll");
+        owns = (hShell != NULL);
+    }
+    bool busy = false;
+    if (hShell) {
+        typedef HRESULT (WINAPI *pfnQUNS)(QUERY_USER_NOTIFICATION_STATE *);
+        FARPROC p = GetProcAddress(hShell, "SHQueryUserNotificationState");
+        pfnQUNS fnQuns = NULL;
+        memcpy(&fnQuns, &p, sizeof(fnQuns));
+        if (fnQuns) {
+            QUERY_USER_NOTIFICATION_STATE st = QUNS_ACCEPTS_NOTIFICATIONS;
+            if (SUCCEEDED(fnQuns(&st)) && st != QUNS_ACCEPTS_NOTIFICATIONS) {
+                busy = true;
+            }
+        }
+        if (owns) FreeLibrary(hShell);
+    }
+    return busy;
+}
+
+static void show_update_prompt_dialog(HWND hDaemonWnd, HWND hOwner, AppSettings *settings, const UpdateCheckResult *res) {
+    if (!res || g_promptOpen) return;
+    g_promptOpen = true;
+
+    UINT flags = hOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
+    wchar_t verW[32], bodyW[512], urlW[512];
+    utf8_to_wide(res->latest_version, verW, 32);
+    utf8_to_wide(res->body, bodyW, 512);
+    utf8_to_wide(res->download_url, urlW, 512);
+
+    wchar_t prompt[1024];
+    swprintf(prompt, 1024,
+             L"A new version (v%ls) is available!\n\nChanges:\n%.360ls\n\n"
+             L"Yes: Download and install now\nNo: Skip v%ls\nCancel: Remind me later",
+             verW, bodyW[0] ? bodyW : L"(See release notes on GitHub)", verW);
+
+    int ans = MessageBoxW(hOwner, prompt, L"SmartTaskbar++ Update Available",
+                          MB_YESNOCANCEL | MB_ICONINFORMATION | flags);
+    if (ans == IDYES) {
+        HINSTANCE hExec = (_wcsnicmp(urlW, L"https://", 8) == 0)
+            ? ShellExecuteW(NULL, L"open", urlW, NULL, NULL, SW_SHOWNORMAL)
+            : (HINSTANCE)0;
+        if ((INT_PTR)hExec > 32) {
+            if (hDaemonWnd && IsWindow(hDaemonWnd)) {
+                PostMessageW(hDaemonWnd, WM_CLOSE, 0, 0);
+            }
+        } else {
+            MessageBoxW(hOwner, L"Could not open the update download link in your browser.",
+                        L"Update Error", MB_OK | MB_ICONWARNING | flags);
+        }
+    } else if (ans == IDNO && settings) {
+        settings_lock();
+        settings_copy_str(settings->skipped_version, sizeof(settings->skipped_version), res->latest_version);
+        settings_unlock();
+        settings_save_locked(settings);
+    }
+
+    g_promptOpen = false;
+}
+
+static void set_pending_update(UpdateCheckResult *res) {
+    if (g_pendingUpdate && g_pendingUpdate != res) {
+        free(g_pendingUpdate);
+    }
+    g_pendingUpdate = res;
+}
+
+static void try_notify_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings) {
+    (void)hDaemonWnd;
+    if (!g_pendingUpdate) return;
+    if (hSettingsWnd && IsWindow(hSettingsWnd)) return;
+
+    if (settings) {
+        settings_lock();
+        bool skipped = (settings->skipped_version[0] &&
+                        _stricmp(skip_v_prefix(settings->skipped_version), g_pendingUpdate->latest_version) == 0);
+        settings_unlock();
+        if (skipped) {
+            free(g_pendingUpdate);
+            g_pendingUpdate = NULL;
+            return;
+        }
+    }
+
+    if (_stricmp(g_balloonNotifiedVer, g_pendingUpdate->latest_version) == 0) {
+        return;
+    }
+    if (is_user_busy_or_fullscreen()) {
+        return;
+    }
+
+    wchar_t verW[32], msg[256];
+    utf8_to_wide(g_pendingUpdate->latest_version, verW, 32);
+    swprintf(msg, 256, L"Version v%ls is available. Click this notification to download or skip.", verW);
+    if (tray_show_update_balloon(L"SmartTaskbar++ Update Available", msg)) {
+        strncpy(g_balloonNotifiedVer, g_pendingUpdate->latest_version, sizeof(g_balloonNotifiedVer) - 1);
+        g_balloonNotifiedVer[sizeof(g_balloonNotifiedVer) - 1] = '\0';
+        daemon_log("updater: showed Windows notification for v%s", g_pendingUpdate->latest_version);
+    }
+}
+
+bool updater_has_unnotified_pending(void) {
+    return g_pendingUpdate != NULL &&
+           _stricmp(g_balloonNotifiedVer, g_pendingUpdate->latest_version) != 0;
+}
+
+void updater_flush_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings) {
+    try_notify_pending(hDaemonWnd, hSettingsWnd, settings);
+}
+
+void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings) {
+    if (!g_pendingUpdate) {
+        if (hDaemonWnd) PostMessageW(hDaemonWnd, WM_APP_SHOW_SETTINGS, 0, 0);
+        return;
+    }
+    UpdateCheckResult *res = g_pendingUpdate;
+    g_pendingUpdate = NULL;
+    HWND hOwner = (hSettingsWnd && IsWindow(hSettingsWnd)) ? hSettingsWnd : NULL;
+    show_update_prompt_dialog(hDaemonWnd, hOwner, settings, res);
+    free(res);
+}
+
+void updater_cleanup(void) {
+    if (g_pendingUpdate) {
+        free(g_pendingUpdate);
+        g_pendingUpdate = NULL;
+    }
+    g_balloonNotifiedVer[0] = '\0';
+}
+
 void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings, UpdateCheckResult *res) {
     if (!res) return;
 
@@ -325,33 +518,41 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
             return;
         }
 
-        wchar_t verW[32], bodyW[512], urlW[512];
-        utf8_to_wide(res->latest_version, verW, 32);
-        utf8_to_wide(res->body, bodyW, 512);
-        utf8_to_wide(res->download_url, urlW, 512);
+        if (res->manual_check || hOwner) {
+            if (g_pendingUpdate) {
+                free(g_pendingUpdate);
+                g_pendingUpdate = NULL;
+            }
+            show_update_prompt_dialog(hDaemonWnd, hOwner, settings, res);
+            free(res);
+            return;
+        }
 
-        wchar_t prompt[1024];
-        swprintf(prompt, 1024,
-                 L"A new version (v%ls) is available!\n\nChanges:\n%.420ls\n\nWould you like to download and install it now?",
-                 verW, bodyW[0] ? bodyW : L"(See release notes on GitHub)");
-
-        int ans = MessageBoxW(hOwner, prompt, L"Update Available", MB_YESNO | MB_ICONINFORMATION | flags);
-        if (ans == IDYES) {
-            HINSTANCE hExec = (_wcsnicmp(urlW, L"https://", 8) == 0)
-                ? ShellExecuteW(NULL, L"open", urlW, NULL, NULL, SW_SHOWNORMAL)
-                : (HINSTANCE)0;
-            if ((INT_PTR)hExec > 32) {
-                if (hDaemonWnd && IsWindow(hDaemonWnd)) {
-                    PostMessageW(hDaemonWnd, WM_CLOSE, 0, 0);
-                }
-            } else {
-                MessageBoxW(hOwner, L"Could not open the update download link in your browser.",
-                            L"Update Error", MB_OK | MB_ICONWARNING | flags);
+        if (settings) {
+            settings_lock();
+            bool skipped = (settings->skipped_version[0] &&
+                            _stricmp(skip_v_prefix(settings->skipped_version), res->latest_version) == 0);
+            settings_unlock();
+            if (skipped) {
+                free(res);
+                return;
             }
         }
+
+        set_pending_update(res);
+        try_notify_pending(hDaemonWnd, hSettingsWnd, settings);
+        return;
     } else if (res->manual_check) {
+        if (g_pendingUpdate) {
+            free(g_pendingUpdate);
+            g_pendingUpdate = NULL;
+        }
         wchar_t msg[128];
+#ifdef APP_VER_MAJ
+        swprintf(msg, 128, L"You are running the latest version (v%d.%d.%d).", APP_VER_MAJ, APP_VER_MIN, APP_VER_PAT);
+#else
         swprintf(msg, 128, L"You are running the latest version (v%ls).", APP_VERSION_W);
+#endif
         MessageBoxW(hOwner, msg, L"No Updates Found", MB_OK | MB_ICONINFORMATION | flags);
     }
 

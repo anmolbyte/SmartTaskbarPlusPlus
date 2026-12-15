@@ -4,8 +4,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define APP_VERSION_A "2.3.1"
-#define APP_VERSION_W L"2.3.1"
+#ifdef APP_VER_MAJ
+#define _STPP_STR2(x) #x
+#define _STPP_STR(x) _STPP_STR2(x)
+#define APP_VERSION_A _STPP_STR(APP_VER_MAJ) "." _STPP_STR(APP_VER_MIN) "." _STPP_STR(APP_VER_PAT)
+#else
+#define APP_VERSION_A "2.3.6"
+#endif
+#define APP_VERSION_W L"2.3.6"
 
 #define SETTINGS_FILE_MUTEX_NAME      L"SmartTaskbar_Settings_File_Mutex"
 #define SETTINGS_RELOAD_EVENT_NAME    L"SmartTaskbar_ReloadSettings"
@@ -102,6 +108,7 @@ typedef struct {
     bool check_for_updates;
     UpdateFrequency update_frequency;
     char last_update_check[64];
+    char skipped_version[32];
     bool use_points_for_brightness;
 
     BrightnessShortcutRule shortcuts[MAX_SHORTCUT_RULES];

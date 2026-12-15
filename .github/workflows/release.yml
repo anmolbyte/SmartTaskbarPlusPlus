@@ -29,7 +29,7 @@ jobs:
         (Get-Content Sources/SmartTaskbarDaemon/daemon.rc) -replace 'FILEVERSION\s+[0-9,]+', "FILEVERSION     $commaVer" -replace 'PRODUCTVERSION\s+[0-9,]+', "PRODUCTVERSION  $commaVer" -replace 'VALUE "FileVersion", ".*"', "VALUE `"FileVersion`", `"$dotVer`"" -replace 'VALUE "ProductVersion", ".*"', "VALUE `"ProductVersion`", `"$dotVer`"" | Set-Content Sources/SmartTaskbarDaemon/daemon.rc
       shell: pwsh
 
-    - name: Build Pure Win32 SmartTaskbar++
+    - name: Build SmartTaskbar++
       run: |
         .\build_all.bat publish_lite
       shell: cmd

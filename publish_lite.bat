@@ -1,5 +1,5 @@
 @echo off
-echo Building SmartTaskbar++ Pure Win32 Executable (No .NET Required)...
+echo Building SmartTaskbar++...
 echo.
 
 call build_all.bat publish_lite

@@ -1326,7 +1326,11 @@ static void build_updates_page(int pageW) {
     y += ui_dip(32, g_dpi);
 
     wchar_t verBuf[64];
-    swprintf(verBuf, 64, L"Current Version: v%ls (Native Win32)", APP_VERSION_W);
+#ifdef APP_VER_MAJ
+    swprintf(verBuf, 64, L"Current Version: v%d.%d.%d", APP_VER_MAJ, APP_VER_MIN, APP_VER_PAT);
+#else
+    swprintf(verBuf, 64, L"Current Version: v%ls", APP_VERSION_W);
+#endif
     make_label(g_hPageWnd, verBuf, padX, y, colW, ui_dip(24, g_dpi), g_fBold, 0, 0);
     y += ui_dip(32, g_dpi);
 

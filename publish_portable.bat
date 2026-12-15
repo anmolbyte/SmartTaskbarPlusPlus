@@ -1,5 +1,5 @@
 @echo off
-echo Building SmartTaskbar++ Portable (Pure C Win32 Single File)...
+echo Building SmartTaskbar++ Portable...
 echo.
 
 call build_all.bat publish

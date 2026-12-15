@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "SmartTaskbar++ Pure Win32 Integration & Concurrency Suite" -ForegroundColor Cyan
+Write-Host "SmartTaskbar++ Integration & Concurrency Suite" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 $publishDir = Join-Path $PSScriptRoot "publish_lite"
@@ -22,7 +22,7 @@ public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntP
 Get-Process "SmartTaskbarDaemon" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 
-Write-Host "`n[TEST 1] Testing Pure Win32 SmartTaskbarDaemon cold start and memory..." -ForegroundColor Yellow
+Write-Host "`n[TEST 1] Testing SmartTaskbar++ cold start and memory..." -ForegroundColor Yellow
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $daemonProc = Start-Process -FilePath $daemonExe -PassThru
 $sw.Stop()
@@ -49,7 +49,7 @@ if ($instances.Count -ne 1) {
 }
 Write-Host "  -> Single instance confirmed cleanly." -ForegroundColor Green
 
-Write-Host "`n[TEST 3] Opening and closing Native Win32 Settings Window in-process..." -ForegroundColor Yellow
+Write-Host "`n[TEST 3] Opening and closing Settings Window in-process..." -ForegroundColor Yellow
 $daemonHwnd = $win32Type::FindWindow("SmartTaskbar_Daemon_Class", "SmartTaskbar Daemon")
 if ($daemonHwnd -eq [IntPtr]::Zero) {
     Write-Error "[FAIL] Could not find SmartTaskbar Daemon window handle."
@@ -59,7 +59,7 @@ $win32Type::PostMessage($daemonHwnd, 0x8003, [IntPtr]::Zero, [IntPtr]::Zero) | O
 Start-Sleep -Milliseconds 600
 $settingsHwnd = $win32Type::FindWindow("SmartTaskbar_Settings_Class", "SmartTaskbar++ Settings")
 if ($settingsHwnd -eq [IntPtr]::Zero) {
-    Write-Error "[FAIL] Native Win32 Settings window did not open!"
+    Write-Error "[FAIL] Settings window did not open!"
 }
 # WM_CLOSE = 0x0010 on Settings window
 $win32Type::PostMessage($settingsHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
@@ -68,7 +68,7 @@ $settingsAfter = $win32Type::FindWindow("SmartTaskbar_Settings_Class", "SmartTas
 if ($settingsAfter -ne [IntPtr]::Zero) {
     Write-Error "[FAIL] Settings window did not close cleanly!"
 }
-Write-Host "  -> Native Win32 Settings window opened & closed cleanly in-process." -ForegroundColor Green
+Write-Host "  -> Settings window opened & closed cleanly in-process." -ForegroundColor Green
 
 Write-Host "`n[TEST 4] Testing Reload Event Signaling..." -ForegroundColor Yellow
 $reloadDaemon = [System.Threading.EventWaitHandle]::OpenExisting("SmartTaskbar_ReloadSettings")
@@ -91,7 +91,7 @@ $daemonDir = Join-Path $PSScriptRoot "Sources\SmartTaskbarDaemon"
 $unitsExe = Join-Path $daemonDir "test_daemon_units.exe"
 $gccPath = "C:\Users\anmol\tools\w64devkit\bin\gcc.exe"
 
-& $gccPath -O2 -Wall -Wextra -std=c99 -D_WIN32_WINNT=0x0A00 "$daemonDir\test_daemon_units.c" "$daemonDir\json_util.c" "$daemonDir\settings.c" "$daemonDir\magnification_effect.c" "$daemonDir\taskbar_engine.c" "$daemonDir\hotkeys.c" "$daemonDir\brightness.c" -o $unitsExe -lshell32 -luser32 -lgdi32 -ladvapi32 -ldwmapi -ldxva2 -lole32 -loleaut32 -lwbemuuid -luuid -lm
+& $gccPath -O2 -Wall -Wextra -std=c99 -D_WIN32_WINNT=0x0A00 "$daemonDir\test_daemon_units.c" "$daemonDir\json_util.c" "$daemonDir\settings.c" "$daemonDir\magnification_effect.c" "$daemonDir\taskbar_engine.c" "$daemonDir\hotkeys.c" "$daemonDir\brightness.c" "$daemonDir\updater.c" -o $unitsExe -lshell32 -luser32 -lgdi32 -ladvapi32 -ldwmapi -ldxva2 -lole32 -loleaut32 -lwbemuuid -luuid -lm
 if ($LASTEXITCODE -ne 0) {
     Write-Error "[FAIL] Failed to compile test_daemon_units.c"
 }
@@ -114,5 +114,5 @@ if ($raceProc.ExitCode -ne 0) {
 Remove-Item $raceExe -Force -ErrorAction SilentlyContinue
 
 Write-Host "`n==========================================================" -ForegroundColor Green
-Write-Host "ALL PURE WIN32 INTEGRATION, UNIT & CONCURRENCY TESTS PASSED!" -ForegroundColor Green
+Write-Host "ALL INTEGRATION, UNIT & CONCURRENCY TESTS PASSED!" -ForegroundColor Green
 Write-Host "==========================================================" -ForegroundColor Green

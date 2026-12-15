@@ -10,3 +10,4 @@ void tray_update_icon(void);
 UINT tray_get_taskbar_restart_msg(void);
 void tray_on_message(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, AppSettings *settings);
 void tray_launch_settings(HWND hwnd);
+bool tray_show_update_balloon(const wchar_t *title, const wchar_t *message);

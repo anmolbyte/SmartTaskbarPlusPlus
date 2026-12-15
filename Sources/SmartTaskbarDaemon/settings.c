@@ -183,6 +183,7 @@ void settings_get_default(AppSettings *settings) {
     settings->check_for_updates = true;
     settings->update_frequency = UPDATE_FREQ_DAY;
     strncpy(settings->last_update_check, "0001-01-01T00:00:00", sizeof(settings->last_update_check) - 1);
+    settings->skipped_version[0] = '\0';
     settings->use_points_for_brightness = false;
 }
 
@@ -309,6 +310,7 @@ static bool has_any_known_settings_key(const JsonValue *root) {
         "LargeScreenDetectionMode",
         "CheckForUpdates",
         "UpdateFrequency",
+        "SkippedVersion",
         "UsePointsForBrightness",
         "BrightnessShortcuts",
         "CustomColorMatrices",
@@ -425,6 +427,9 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
 
     const char *luc = json_get_string_member(root, "LastUpdateCheck", "0001-01-01T00:00:00");
     safe_copy_str(settings->last_update_check, sizeof(settings->last_update_check), luc);
+
+    const char *skip = json_get_string_member(root, "SkippedVersion", "");
+    safe_copy_str(settings->skipped_version, sizeof(settings->skipped_version), skip);
 
     settings->use_points_for_brightness = json_get_bool_member(root, "UsePointsForBrightness", false);
 
@@ -668,6 +673,7 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
     }
     json_object_set(root, "UpdateFrequency", json_new_string(uf_str));
     json_object_set(root, "LastUpdateCheck", json_new_string(settings->last_update_check[0] ? settings->last_update_check : "0001-01-01T00:00:00"));
+    json_object_set(root, "SkippedVersion", json_new_string(settings->skipped_version));
 
     /* CustomColorMatrices */
     JsonValue *arr_cm = json_new_array();

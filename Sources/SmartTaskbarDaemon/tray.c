@@ -82,6 +82,20 @@ void tray_launch_settings(HWND hwnd) {
     settings_ui_show(hwnd);
 }
 
+bool tray_show_update_balloon(const wchar_t *title, const wchar_t *message) {
+    if (!g_hwnd || !g_nid.hWnd || !title || !message) return false;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = g_nid.uID;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    wcsncpy(nid.szInfoTitle, title, (sizeof(nid.szInfoTitle) / sizeof(wchar_t)) - 1);
+    wcsncpy(nid.szInfo, message, (sizeof(nid.szInfo) / sizeof(wchar_t)) - 1);
+    return Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
+}
+
 static void handle_tray_click(AppSettings *settings) {
     if (!settings) return;
     settings_lock();
@@ -173,6 +187,10 @@ void tray_on_message(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, AppSett
                 SetForegroundWindow(hwnd);
                 flyout_toggle(hwnd);
                 PostMessageW(hwnd, WM_NULL, 0, 0);
+                break;
+            case NIN_BALLOONUSERCLICK:
+                daemon_log("tray: NIN_BALLOONUSERCLICK -> opening pending update");
+                PostMessageW(hwnd, WM_APP_UPDATE_BALLOON_CLICK, 0, 0);
                 break;
             default:
                 break;

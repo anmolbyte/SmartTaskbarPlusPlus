@@ -35,6 +35,17 @@ typedef struct {
     bool send_hide;
 } TaskbarMultiAction;
 
+typedef struct {
+    bool valid;
+    int last_kind;
+    HMONITOR last_monitor;
+    unsigned int want_mask;
+    int tb_count;
+    ULONGLONG last_send_tick;
+    int attempts;
+    bool saw_settled;
+} TaskbarDispatchLatch;
+
 void taskbar_engine_init(HWND hwnd_main);
 void taskbar_engine_tick(const AppSettings *settings);
 void taskbar_engine_stop(const AppSettings *settings);
@@ -42,9 +53,13 @@ void taskbar_engine_restore(bool show_taskbar);
 void taskbar_engine_invalidate_cache(void);
 void taskbar_engine_on_shell_event(void);
 bool taskbar_engine_needs_fast_tick(void);
+bool taskbar_is_foreground_fullscreen(void);
 
 bool taskbar_compute_geometry(const RECT *raw_rect, const RECT *mon_bounds,
                               TaskbarPosition *out_pos, bool *out_is_show, RECT *out_rect);
 TaskbarMultiAction taskbar_decide_multi_action(const TaskbarInfo *taskbars, const bool *want_show,
                                                const bool *mouse_hover, int count,
                                                HMONITOR preferred_monitor);
+bool taskbar_should_dispatch_action(TaskbarDispatchLatch *latch, const TaskbarInfo *taskbars,
+                                    const bool *want_show, const bool *mouse_hover,
+                                    int count, const TaskbarMultiAction *act, ULONGLONG now);

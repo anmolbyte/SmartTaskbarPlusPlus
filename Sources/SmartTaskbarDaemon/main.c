@@ -21,6 +21,7 @@
 #define IDT_ENGINE_TIMER          1
 #define IDT_UPDATE_STARTUP_TIMER  2
 #define IDT_UPDATE_PERIODIC_TIMER 3
+#define IDT_UPDATE_PENDING_TIMER  4
 
 #define ENGINE_ACTIVE_MS          125
 #define MAX_LOG_FILE_BYTES        (256 * 1024)
@@ -191,6 +192,7 @@ static void cleanup_all(HWND hwnd) {
     KillTimer(hwnd, IDT_ENGINE_TIMER);
     KillTimer(hwnd, IDT_UPDATE_STARTUP_TIMER);
     KillTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER);
+    KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
     g_engineTimerMs = 0;
 
     uninstall_shell_hooks(hwnd);
@@ -205,6 +207,7 @@ static void cleanup_all(HWND hwnd) {
     }
 
     settings_ui_cleanup();
+    updater_cleanup();
     hotkeys_cleanup();
     flyout_cleanup();
     brightness_cleanup();
@@ -277,8 +280,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     updater_check_async(hwnd, false, &g_settings);
                 }
             } else if (wParam == IDT_UPDATE_PERIODIC_TIMER) {
-                if (should_check_updates_locked()) {
+                if (updater_has_unnotified_pending()) {
+                    updater_flush_pending(hwnd, settings_ui_get_hwnd(), &g_settings);
+                    if (!updater_has_unnotified_pending()) {
+                        KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
+                    }
+                } else if (should_check_updates_locked()) {
                     updater_check_async(hwnd, false, &g_settings);
+                }
+            } else if (wParam == IDT_UPDATE_PENDING_TIMER) {
+                updater_flush_pending(hwnd, settings_ui_get_hwnd(), &g_settings);
+                if (!updater_has_unnotified_pending()) {
+                    KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
                 }
             }
             return 0;
@@ -297,6 +310,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 taskbar_engine_invalidate_cache();
                 reapply_color_effect_if_enabled();
                 sync_engine_timer(hwnd);
+                if (updater_has_unnotified_pending()) {
+                    updater_flush_pending(hwnd, settings_ui_get_hwnd(), &g_settings);
+                    if (!updater_has_unnotified_pending()) KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
+                }
             }
             return 0;
 
@@ -333,6 +350,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
         case WM_APP_UPDATE_RESULT:
             updater_handle_result(hwnd, settings_ui_get_hwnd(), &g_settings, (UpdateCheckResult *)lParam);
+            if (updater_has_unnotified_pending()) {
+                SetTimer(hwnd, IDT_UPDATE_PENDING_TIMER, 60000, NULL);
+            } else {
+                KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
+            }
+            return 0;
+
+        case WM_APP_UPDATE_BALLOON_CLICK:
+            updater_on_balloon_click(hwnd, settings_ui_get_hwnd(), &g_settings);
+            if (!updater_has_unnotified_pending()) {
+                KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
+            }
             return 0;
 
         case WM_APP_RELOAD_SETTINGS: {
@@ -425,7 +454,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     bool need_co_uninit = (hrCom == S_OK || hrCom == S_FALSE);
 
-    daemon_log("wWinMain: starting SmartTaskbar++ (Pure Win32 v%s)", APP_VERSION_A);
+    daemon_log("wWinMain: starting SmartTaskbar++ v%s", APP_VERSION_A);
 
     bool is_silent = (lpCmdLine && (wcsstr(lpCmdLine, L"--startup") ||
                                     wcsstr(lpCmdLine, L"--silent") ||

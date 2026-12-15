@@ -12,6 +12,7 @@
 #include "taskbar_engine.h"
 #include "hotkeys.h"
 #include "brightness.h"
+#include "updater.h"
 
 void daemon_log(const char *fmt, ...) {
     (void)fmt;
@@ -19,6 +20,11 @@ void daemon_log(const char *fmt, ...) {
 void flyout_update_values(void) {}
 void settings_ui_on_brightness_changed(const char *hardware_id, int brightness) {
     (void)hardware_id; (void)brightness;
+}
+void settings_ui_on_update_done(void) {}
+bool tray_show_update_balloon(const wchar_t *title, const wchar_t *message) {
+    (void)title; (void)message;
+    return true;
 }
 
 #define ASSERT_TRUE(x) do { if (!(x)) { printf("[FAIL] Line %d: Assertion '%s' failed.\n", __LINE__, #x); return 1; } } while(0)
@@ -116,6 +122,7 @@ int test_settings_save_and_load(void) {
     write_s.large_screen_threshold = 27.5;
     write_s.use_points_for_brightness = true;
     write_s.update_frequency = UPDATE_FREQ_WEEK;
+    settings_copy_str(write_s.skipped_version, sizeof(write_s.skipped_version), "2.3.9");
 
     write_s.shortcut_count = 1;
     snprintf(write_s.shortcuts[0].id, 64, "test-rule-1");
@@ -146,6 +153,7 @@ int test_settings_save_and_load(void) {
     ASSERT_TRUE(fabs(read_s.large_screen_threshold - 27.5) < 0.1);
     ASSERT_TRUE(read_s.use_points_for_brightness == true);
     ASSERT_TRUE(read_s.update_frequency == UPDATE_FREQ_WEEK);
+    ASSERT_STR_EQ(read_s.skipped_version, "2.3.9");
     ASSERT_TRUE(read_s.shortcut_count == 1);
     ASSERT_STR_EQ(read_s.shortcuts[0].accelerator, "Ctrl+Alt+Up");
     ASSERT_TRUE(read_s.shortcuts[0].action == SHORTCUT_SET_TO && read_s.shortcuts[0].value == 75);
@@ -294,6 +302,11 @@ int test_multimonitor_taskbar_engine(void) {
     ASSERT_TRUE(taskbar_compute_geometry(&tb_upper_bot_hide, &sec_upper, &pos, &is_show, &out));
     ASSERT_TRUE(pos == TASKBAR_POS_BOTTOM && is_show == false && out.top == -40 && out.bottom == 0);
 
+    /* Overhanging shown taskbar (44px visible, 4px past monitor bottom) must remain shown */
+    RECT tb_bot_overhang_show = { 0, 1036, 1920, 1084 };
+    ASSERT_TRUE(taskbar_compute_geometry(&tb_bot_overhang_show, &pri, &pos, &is_show, &out));
+    ASSERT_TRUE(pos == TASKBAR_POS_BOTTOM && is_show == true && out.top == 1032 && out.bottom == 1080);
+
     /* Invalid zero-size rects rejected */
     RECT bad_rect = { 0, 0, 0, 0 };
     ASSERT_TRUE(!taskbar_compute_geometry(&bad_rect, &pri, &pos, &is_show, &out));
@@ -315,6 +328,39 @@ int test_multimonitor_taskbar_engine(void) {
     bool hover[2] = { false, false };
     TaskbarMultiAction act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon1);
     ASSERT_TRUE(act.send_show && !act.send_hide && act.show_monitor == hMon2);
+
+    /* Dispatch latch: sends once, settles on show, does not re-hammer if Explorer auto-hides secondary */
+    TaskbarDispatchLatch latch;
+    memset(&latch, 0, sizeof(latch));
+    ASSERT_TRUE(taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 1000ULL));
+    ASSERT_TRUE(!taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 1250ULL));
+    tbs[1].is_show = true; /* Explorer showed secondary */
+    ASSERT_TRUE(!taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 1500ULL));
+    tbs[1].is_show = false; /* Explorer auto-hid secondary later with identical window state -> must not flicker */
+    ASSERT_TRUE(!taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 2500ULL));
+
+    /* Unanswered request caps at 1 confirmation retry after 750ms */
+    memset(&latch, 0, sizeof(latch));
+    ASSERT_TRUE(taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 1000ULL));
+    ASSERT_TRUE(taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 1800ULL));
+    ASSERT_TRUE(!taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 3000ULL));
+
+    /* Window state change resets latch cleanly */
+    bool want_both_hide[2] = { false, false };
+    tbs[1].is_show = true;
+    act = taskbar_decide_multi_action(tbs, want_both_hide, hover, 2, hMon2);
+    ASSERT_TRUE(!act.send_show && act.send_hide);
+    ASSERT_TRUE(taskbar_should_dispatch_action(&latch, tbs, want_both_hide, hover, 2, &act, 3100ULL));
+
+    /* Hover transition resets latch cleanly */
+    hover[1] = true;
+    act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon1);
+    ASSERT_TRUE(!act.send_show && !act.send_hide);
+    ASSERT_TRUE(!taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 3200ULL));
+    hover[1] = false;
+    tbs[1].is_show = false;
+    act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon1);
+    ASSERT_TRUE(taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 3300ULL));
 
     /* Secondary currently shown & now obscured, primary hidden -> hide */
     tbs[1].is_show = true;
@@ -340,6 +386,22 @@ int test_multimonitor_taskbar_engine(void) {
     act = taskbar_decide_multi_action(NULL, want_show, hover, 0, NULL);
     ASSERT_TRUE(!act.send_show && !act.send_hide);
 
+    printf("  -> PASS\n");
+    return 0;
+}
+
+int test_updater_semver(void) {
+    printf("[TEST] Updater semantic version & prerelease comparison...\n");
+    ASSERT_TRUE(!updater_is_newer_version("v2.3.5", "2.3.5"));
+    ASSERT_TRUE(updater_is_newer_version("v2.3.5", "2.3.1"));
+    ASSERT_TRUE(!updater_is_newer_version("v2.3.1", "2.3.5"));
+    ASSERT_TRUE(updater_is_newer_version("v2.3.5.1", "2.3.5"));
+    ASSERT_TRUE(!updater_is_newer_version("v2.3.5.0", "2.3.5"));
+    ASSERT_TRUE(!updater_is_newer_version("v2.4.0-beta.1", "2.3.5"));
+    ASSERT_TRUE(updater_is_newer_version("v2.3.5", "2.3.5-rc1"));
+    ASSERT_TRUE(!updater_is_newer_version("", "2.3.5"));
+    ASSERT_TRUE(!updater_is_newer_version("invalid", "2.3.5"));
+    ASSERT_TRUE(!updater_is_newer_version("v2.3.5", ""));
     printf("  -> PASS\n");
     return 0;
 }
@@ -573,7 +635,7 @@ int test_preferences_export_import(void) {
 
 int main(void) {
     printf("===========================================\n");
-    printf("SmartTaskbar++ Pure Win32 Unit Tests\n");
+    printf("SmartTaskbar++ Unit Tests\n");
     printf("===========================================\n\n");
 
     wchar_t path[MAX_PATH], bak[MAX_PATH];
@@ -591,6 +653,7 @@ int main(void) {
     res |= test_empty_json_handling();
     res |= test_corrupted_json_fallback();
     res |= test_multimonitor_taskbar_engine();
+    res |= test_updater_semver();
     res |= test_ddc_features_and_rules();
     res |= test_custom_color_matrices();
     res |= test_preferences_export_import();
