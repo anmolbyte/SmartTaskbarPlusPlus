@@ -64,7 +64,9 @@ static HWND g_hSubmenu = NULL;
 static HINSTANCE g_hInstance = NULL;
 static HWND g_hDaemonWnd = NULL;
 static AppSettings *g_settings = NULL;
-static ULONGLONG g_lastShowTick = 0;
+static ULONGLONG g_lastDeactivateTick = 0;
+static int g_mainPressedRow = -1;
+static int g_subPressedRow = -1;
 
 static HFONT g_hFontNormal = NULL;
 static HFONT g_hFontBold = NULL;
@@ -367,6 +369,7 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
     UINT dpi = g_currentDpi;
     int colW = ui_dip(216, dpi);
     build_submenu_rows(colW, dpi);
+    if (g_subRowCount <= 0) return;
     int padY = ui_dip(6, dpi);
     int subWidth = colW;
     int subHeight = g_subRows[g_subRowCount - 1].rect.bottom + padY;
@@ -375,16 +378,31 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
     MONITORINFO mi;
     memset(&mi, 0, sizeof(mi));
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(hMon, &mi);
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
+    }
 
     int maxH = (mi.rcWork.bottom - mi.rcWork.top) - ui_dip(16, dpi);
     if (subHeight > maxH && g_subRowCount > 4) {
         int split = (g_subRowCount + 1) / 2;
         if (g_subRows[split].is_separator && split + 1 < g_subRowCount) split++;
 
+        /* Drop any trailing separator at the bottom of column 1 */
+        int col1End = split - 1;
+        while (col1End >= 0 && g_subRows[col1End].is_separator) {
+            memset(&g_subRows[col1End].rect, 0, sizeof(RECT));
+            col1End--;
+        }
+
         int insetX = ui_dip(5, dpi);
         int col2Y = padY;
+        bool col2HasItem = false;
         for (int i = split; i < g_subRowCount; i++) {
+            if (!col2HasItem && g_subRows[i].is_separator) {
+                memset(&g_subRows[i].rect, 0, sizeof(RECT));
+                continue;
+            }
+            col2HasItem = true;
             int rowH = g_subRows[i].rect.bottom - g_subRows[i].rect.top;
             g_subRows[i].rect.left = colW + insetX;
             g_subRows[i].rect.right = colW * 2 - insetX;
@@ -392,7 +410,7 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
             g_subRows[i].rect.bottom = col2Y + rowH;
             col2Y += rowH;
         }
-        int col1H = g_subRows[split - 1].rect.bottom + padY;
+        int col1H = (col1End >= 0 ? g_subRows[col1End].rect.bottom : padY) + padY;
         int col2H = col2Y + padY;
         subWidth = colW * 2;
         subHeight = (col1H > col2H) ? col1H : col2H;
@@ -605,16 +623,25 @@ static LRESULT CALLBACK SubmenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
 
         case WM_MOUSELEAVE:
             g_subTrackingLeave = false;
+            g_subPressedRow = -1;
             if (g_subHovered != -1) {
                 g_subHovered = -1;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
 
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            g_subPressedRow = hit_test_rows(g_subRows, g_subRowCount, pt);
+            return 0;
+        }
+
         case WM_LBUTTONUP: {
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
             int idx = hit_test_rows(g_subRows, g_subRowCount, pt);
-            if (idx >= 0) {
+            int pressed = g_subPressedRow;
+            g_subPressedRow = -1;
+            if (idx >= 0 && idx == pressed) {
                 execute_menu_command(g_subRows[idx].id);
             }
             return 0;
@@ -642,9 +669,7 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 if (is_popup_window_or_child(hOther) || is_popup_window_or_child(GetForegroundWindow())) {
                     return 0;
                 }
-                if (GetTickCount64() - g_lastShowTick < 200) {
-                    return 0;
-                }
+                g_lastDeactivateTick = GetTickCount64();
                 flyout_hide();
                 return 0;
             }
@@ -656,6 +681,7 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 
         case WM_MOUSELEAVE: {
             g_mainTrackingLeave = false;
+            g_mainPressedRow = -1;
             if (g_mainHovered != -1) {
                 g_mainHovered = -1;
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -669,10 +695,18 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            g_mainPressedRow = hit_test_rows(g_mainRows, g_mainRowCount, pt);
+            return 0;
+        }
+
         case WM_LBUTTONUP: {
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
             int idx = hit_test_rows(g_mainRows, g_mainRowCount, pt);
-            if (idx >= 0) {
+            int pressed = g_mainPressedRow;
+            g_mainPressedRow = -1;
+            if (idx >= 0 && idx == pressed) {
                 execute_menu_command(g_mainRows[idx].id);
             }
             return 0;
@@ -822,7 +856,16 @@ bool flyout_is_visible(void) {
     return g_hFlyout && IsWindowVisible(g_hFlyout);
 }
 
+bool flyout_consume_recent_dismiss(ULONGLONG window_ms) {
+    if (g_lastDeactivateTick == 0) return false;
+    bool hit = (GetTickCount64() - g_lastDeactivateTick) <= window_ms;
+    g_lastDeactivateTick = 0;
+    return hit;
+}
+
 void flyout_hide(void) {
+    g_mainPressedRow = -1;
+    g_subPressedRow = -1;
     submenu_hide();
     if (g_hFlyout && IsWindowVisible(g_hFlyout)) {
         ShowWindow(g_hFlyout, SW_HIDE);
@@ -895,7 +938,15 @@ void flyout_show(HWND hTrayWnd) {
     MONITORINFO mi;
     memset(&mi, 0, sizeof(mi));
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(hMon, &mi);
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
+    }
+
+    /* Destroy existing child controls BEFORE deleting GDI font/brush handles */
+    clear_controls();
+    g_mainPressedRow = -1;
+    g_subPressedRow = -1;
+    g_lastDeactivateTick = 0;
 
     UINT dpi = ui_get_monitor_dpi(hMon);
     g_currentDpi = dpi;
@@ -903,18 +954,24 @@ void flyout_show(HWND hTrayWnd) {
     create_fonts(dpi);
 
     int count = brightness_get_count();
+    int briCount = 0;
+    for (int i = 0; i < count; i++) {
+        MonitorInfo info;
+        if (brightness_get_info(i, &info) && info.supports_brightness) {
+            briCount++;
+        }
+    }
 
     int width = ui_dip(268, dpi);
     int sliderBlockH = ui_dip(52, dpi);
     int curY = ui_dip(8, dpi);
 
-    clear_controls();
     g_mainRowCount = 0;
     g_mainHovered = -1;
 
     int slidersStartY = curY;
-    if (count > 0) {
-        curY += count * sliderBlockH;
+    if (briCount > 0) {
+        curY += briCount * sliderBlockH;
         add_menu_row(g_mainRows, &g_mainRowCount, 0, NULL, true, false, false, false, width, &curY, dpi);
     }
 
@@ -986,7 +1043,7 @@ void flyout_show(HWND hTrayWnd) {
     int sliderY = slidersStartY;
     for (int i = 0; i < count && g_controlCount < MAX_APP_MONITORS; i++) {
         MonitorInfo info;
-        if (!brightness_get_info(i, &info)) continue;
+        if (!brightness_get_info(i, &info) || !info.supports_brightness) continue;
 
         int valW = ui_dip(56, dpi);
         int labelW = width - padX * 2 - valW;
@@ -1031,7 +1088,6 @@ void flyout_show(HWND hTrayWnd) {
         sliderY += sliderBlockH;
     }
 
-    g_lastShowTick = GetTickCount64();
     AllowSetForegroundWindow(ASFW_ANY);
     SetWindowPos(g_hFlyout, HWND_TOPMOST, posX, posY, width, total_height, SWP_SHOWWINDOW);
     BOOL fg = SetForegroundWindow(g_hFlyout);

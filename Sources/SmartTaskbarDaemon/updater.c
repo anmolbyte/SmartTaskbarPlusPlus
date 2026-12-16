@@ -102,6 +102,44 @@ typedef BOOL      (WINAPI *pfnWinHttpQueryDataAvailable)(HINTERNET, LPDWORD);
 typedef BOOL      (WINAPI *pfnWinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL      (WINAPI *pfnWinHttpCloseHandle)(HINTERNET);
 
+static volatile LONG g_abortUpdate = 0;
+static HANDLE g_hUpdateThread = NULL;
+static CRITICAL_SECTION g_httpCs;
+static INIT_ONCE g_httpCsOnce = INIT_ONCE_STATIC_INIT;
+static HINTERNET g_activeSession = NULL;
+static HINTERNET g_activeConnect = NULL;
+static HINTERNET g_activeRequest = NULL;
+static pfnWinHttpCloseHandle g_activeCloseFn = NULL;
+
+static BOOL CALLBACK init_http_cs(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *lpContext) {
+    (void)InitOnce; (void)Parameter; (void)lpContext;
+    InitializeCriticalSection(&g_httpCs);
+    return TRUE;
+}
+
+static void ensure_http_cs(void) {
+    InitOnceExecuteOnce(&g_httpCsOnce, init_http_cs, NULL, NULL);
+}
+
+static void close_tracked_http_handles(void) {
+    ensure_http_cs();
+    EnterCriticalSection(&g_httpCs);
+    pfnWinHttpCloseHandle fnClose = g_activeCloseFn;
+    HINTERNET hReq = g_activeRequest;
+    HINTERNET hConn = g_activeConnect;
+    HINTERNET hSess = g_activeSession;
+    g_activeRequest = NULL;
+    g_activeConnect = NULL;
+    g_activeSession = NULL;
+    g_activeCloseFn = NULL;
+    if (fnClose) {
+        if (hReq)  fnClose(hReq);
+        if (hConn) fnClose(hConn);
+        if (hSess) fnClose(hSess);
+    }
+    LeaveCriticalSection(&g_httpCs);
+}
+
 static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)lpParam;
     HWND hNotify = ctx->hNotifyWnd;
@@ -138,6 +176,8 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         goto done;
     }
 
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) goto done;
+
     HINTERNET hSession = fnOpen(L"SmartTaskbar-App",
                                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                 WINHTTP_NO_PROXY_NAME,
@@ -147,14 +187,35 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         goto done;
     }
 
+    ensure_http_cs();
+    EnterCriticalSection(&g_httpCs);
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) {
+        LeaveCriticalSection(&g_httpCs);
+        fnClose(hSession);
+        goto done;
+    }
+    g_activeCloseFn = fnClose;
+    g_activeSession = hSession;
+    LeaveCriticalSection(&g_httpCs);
+
     fnTimeouts(hSession, 5000, 5000, 5000, 10000);
 
     HINTERNET hConnect = fnConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect) {
         swprintf(res->error_msg, 256, L"Could not connect to GitHub (error %lu).", GetLastError());
-        fnClose(hSession);
+        close_tracked_http_handles();
         goto done;
     }
+
+    EnterCriticalSection(&g_httpCs);
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0 || g_activeSession == NULL) {
+        LeaveCriticalSection(&g_httpCs);
+        fnClose(hConnect);
+        close_tracked_http_handles();
+        goto done;
+    }
+    g_activeConnect = hConnect;
+    LeaveCriticalSection(&g_httpCs);
 
     HINTERNET hRequest = fnOpenReq(hConnect, L"GET",
                                    L"/repos/anmolbyte/SmartTaskbarPlusPlus/releases/latest",
@@ -163,10 +224,19 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
                                    WINHTTP_FLAG_SECURE);
     if (!hRequest) {
         swprintf(res->error_msg, 256, L"WinHttpOpenRequest failed (error %lu).", GetLastError());
-        fnClose(hConnect);
-        fnClose(hSession);
+        close_tracked_http_handles();
         goto done;
     }
+
+    EnterCriticalSection(&g_httpCs);
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0 || g_activeConnect == NULL) {
+        LeaveCriticalSection(&g_httpCs);
+        fnClose(hRequest);
+        close_tracked_http_handles();
+        goto done;
+    }
+    g_activeRequest = hRequest;
+    LeaveCriticalSection(&g_httpCs);
 
     BOOL ok = fnSendReq(hRequest,
                         L"Accept: application/vnd.github+json\r\n",
@@ -189,24 +259,29 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         } else {
             swprintf(res->error_msg, 256, L"GitHub API returned HTTP %lu.", statusCode);
         }
-        fnClose(hRequest);
-        fnClose(hConnect);
-        fnClose(hSession);
+        close_tracked_http_handles();
         goto done;
     }
 
+    const size_t MAX_UPDATE_JSON = 512 * 1024;
     size_t cap = 4096;
     size_t total = 0;
     char *json_buf = (char *)malloc(cap);
     if (json_buf) {
         DWORD dwSize = 0;
-        while (fnQueryAvail(hRequest, &dwSize) && dwSize > 0) {
-            if (total + dwSize + 1 > 512 * 1024) break;
-            if (total + dwSize + 1 > cap) {
-                while (cap < total + dwSize + 1) cap *= 2;
-                char *nb = (char *)realloc(json_buf, cap);
+        while (InterlockedCompareExchange(&g_abortUpdate, 0, 0) == 0 &&
+               fnQueryAvail(hRequest, &dwSize) && dwSize > 0) {
+            if (total >= MAX_UPDATE_JSON - 1 || (size_t)dwSize > (MAX_UPDATE_JSON - 1 - total)) {
+                break;
+            }
+            size_t needed = total + (size_t)dwSize + 1;
+            if (needed > cap) {
+                size_t nc = cap;
+                while (nc < needed) nc *= 2;
+                char *nb = (char *)realloc(json_buf, nc);
                 if (!nb) break;
                 json_buf = nb;
+                cap = nc;
             }
             DWORD dwRead = 0;
             if (!fnReadData(hRequest, json_buf + total, dwSize, &dwRead) || dwRead == 0) break;
@@ -215,9 +290,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         json_buf[total] = '\0';
     }
 
-    fnClose(hRequest);
-    fnClose(hConnect);
-    fnClose(hSession);
+    close_tracked_http_handles();
 
     if (!json_buf || total == 0) {
         free(json_buf);
@@ -275,10 +348,13 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     json_free(root);
 
 done:
+    close_tracked_http_handles();
     if (hWinHttp) FreeLibrary(hWinHttp);
-    InterlockedExchange(&g_isChecking, 0);
-    if (!hNotify || !IsWindow(hNotify) || !PostMessageW(hNotify, WM_APP_UPDATE_RESULT, 0, (LPARAM)res)) {
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0 ||
+        !hNotify || !IsWindow(hNotify) ||
+        !PostMessageW(hNotify, WM_APP_UPDATE_RESULT, 0, (LPARAM)res)) {
         free(res);
+        InterlockedExchange(&g_isChecking, 0);
     }
     return 0;
 }
@@ -318,10 +394,19 @@ bool updater_should_check_now(const AppSettings *settings) {
 }
 
 void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settings) {
-    if (!hDaemonWnd || !settings) return;
+    if (!hDaemonWnd || !settings || g_promptOpen) return;
     if (InterlockedCompareExchange(&g_isChecking, 1, 0) != 0) {
         return;
     }
+
+    ensure_http_cs();
+    EnterCriticalSection(&g_httpCs);
+    if (g_hUpdateThread) {
+        CloseHandle(g_hUpdateThread);
+        g_hUpdateThread = NULL;
+    }
+    InterlockedExchange(&g_abortUpdate, 0);
+    LeaveCriticalSection(&g_httpCs);
 
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)malloc(sizeof(UpdateThreadCtx));
     if (!ctx) {
@@ -334,7 +419,9 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
 
     HANDLE hThread = CreateThread(NULL, 0, UpdateWorkerThread, ctx, 0, NULL);
     if (hThread) {
-        CloseHandle(hThread);
+        EnterCriticalSection(&g_httpCs);
+        g_hUpdateThread = hThread;
+        LeaveCriticalSection(&g_httpCs);
     } else {
         free(ctx);
         InterlockedExchange(&g_isChecking, 0);
@@ -388,6 +475,13 @@ static void show_update_prompt_dialog(HWND hDaemonWnd, HWND hOwner, AppSettings 
 
     int ans = MessageBoxW(hOwner, prompt, L"SmartTaskbar++ Update Available",
                           MB_YESNOCANCEL | MB_ICONINFORMATION | flags);
+    if (hDaemonWnd && !IsWindow(hDaemonWnd)) {
+        g_promptOpen = false;
+        return;
+    }
+    HWND safeOwner = (hOwner && IsWindow(hOwner)) ? hOwner : NULL;
+    UINT safeFlags = safeOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
+
     if (ans == IDYES) {
         HINSTANCE hExec = (_wcsnicmp(urlW, L"https://", 8) == 0)
             ? ShellExecuteW(NULL, L"open", urlW, NULL, NULL, SW_SHOWNORMAL)
@@ -397,14 +491,17 @@ static void show_update_prompt_dialog(HWND hDaemonWnd, HWND hOwner, AppSettings 
                 PostMessageW(hDaemonWnd, WM_CLOSE, 0, 0);
             }
         } else {
-            MessageBoxW(hOwner, L"Could not open the update download link in your browser.",
-                        L"Update Error", MB_OK | MB_ICONWARNING | flags);
+            MessageBoxW(safeOwner, L"Could not open the update download link in your browser.",
+                        L"Update Error", MB_OK | MB_ICONWARNING | safeFlags);
         }
     } else if (ans == IDNO && settings) {
         settings_lock();
         settings_copy_str(settings->skipped_version, sizeof(settings->skipped_version), res->latest_version);
         settings_unlock();
         settings_save_locked(settings);
+    } else if (ans == IDCANCEL) {
+        /* Remind me later: clear balloon dedup so future scheduled checks can notify again */
+        g_balloonNotifiedVer[0] = '\0';
     }
 
     g_promptOpen = false;
@@ -473,6 +570,18 @@ void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *s
 }
 
 void updater_cleanup(void) {
+    InterlockedExchange(&g_abortUpdate, 1);
+    close_tracked_http_handles();
+    ensure_http_cs();
+    EnterCriticalSection(&g_httpCs);
+    HANDLE hThread = g_hUpdateThread;
+    g_hUpdateThread = NULL;
+    LeaveCriticalSection(&g_httpCs);
+    if (hThread) {
+        WaitForSingleObject(hThread, 2500);
+        CloseHandle(hThread);
+    }
+    InterlockedExchange(&g_isChecking, 0);
     if (g_pendingUpdate) {
         free(g_pendingUpdate);
         g_pendingUpdate = NULL;
@@ -481,6 +590,7 @@ void updater_cleanup(void) {
 }
 
 void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings, UpdateCheckResult *res) {
+    InterlockedExchange(&g_isChecking, 0);
     if (!res) return;
 
     if (res->success && settings) {

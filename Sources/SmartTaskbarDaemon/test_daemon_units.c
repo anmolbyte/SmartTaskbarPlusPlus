@@ -104,7 +104,18 @@ int test_hotkey_accelerator_parser(void) {
     ASSERT_TRUE(hotkeys_parse_accelerator("Ctrl+;", &mods, &vk));
     ASSERT_TRUE(vk == VK_OEM_1);
 
+    ASSERT_TRUE(hotkeys_parse_accelerator("Ctrl++", &mods, &vk));
+    ASSERT_TRUE((mods & MOD_CONTROL) == MOD_CONTROL && vk == VK_OEM_PLUS);
+
+    ASSERT_TRUE(hotkeys_parse_accelerator("Win+F24", &mods, &vk));
+    ASSERT_TRUE((mods & MOD_WIN) == MOD_WIN && vk == VK_F24);
+
     ASSERT_TRUE(!hotkeys_parse_accelerator("Ctrl+Alt", &mods, &vk)); /* modifier only */
+    ASSERT_TRUE(!hotkeys_parse_accelerator("A", &mods, &vk));        /* bare letter rejected */
+    ASSERT_TRUE(!hotkeys_parse_accelerator("Space", &mods, &vk));    /* bare Space rejected */
+    ASSERT_TRUE(!hotkeys_parse_accelerator("F1", &mods, &vk));       /* bare F1 rejected */
+    ASSERT_TRUE(!hotkeys_parse_accelerator("Ctrl+F1abc", &mods, &vk));
+    ASSERT_TRUE(!hotkeys_parse_accelerator("Ctrl+F25", &mods, &vk));
     ASSERT_TRUE(!hotkeys_parse_accelerator("", &mods, &vk));
     printf("  -> PASS\n");
     return 0;
@@ -633,6 +644,146 @@ int test_preferences_export_import(void) {
     return 0;
 }
 
+int test_audit_regression_fixes(void) {
+    printf("[TEST] Audit regression fixes (JSON strictness, UTF truncation, ISO TZ, Monitor ID, Clamps)...\n");
+
+    /* 1. JSON strict number/escape/surrogate grammar & large double serialization */
+    ASSERT_TRUE(json_parse("{\"a\": \"\\z\"}") == NULL);
+    ASSERT_TRUE(json_parse("{\"a\": \"\\uD800\"}") == NULL);
+    ASSERT_TRUE(json_parse("{\"a\": \"\\uDC00\"}") == NULL);
+    ASSERT_TRUE(json_parse("{\"n\": 0x1p4}") == NULL);
+    ASSERT_TRUE(json_parse("{\"n\": 01}") == NULL);
+
+    JsonValue *surr = json_parse("{\"a\": \"\\uD83D\\uDE00\"}");
+    ASSERT_TRUE(surr != NULL);
+    ASSERT_STR_EQ(json_get_string_member(surr, "a", ""), "\xF0\x9F\x98\x80");
+    json_free(surr);
+
+    JsonValue *obj = json_new_object();
+    ASSERT_TRUE(obj != NULL);
+    ASSERT_TRUE(json_object_set(obj, "huge", json_new_number(1e30)));
+    ASSERT_TRUE(json_object_set(obj, "neghuge", json_new_number(-1e30)));
+    char *s_huge = json_serialize(obj, false);
+    ASSERT_TRUE(s_huge != NULL);
+    JsonValue *obj2 = json_parse(s_huge);
+    ASSERT_TRUE(obj2 != NULL);
+    JsonValue *vh = json_object_get(obj2, "huge");
+    JsonValue *vn = json_object_get(obj2, "neghuge");
+    ASSERT_TRUE(vh && vh->type == JSON_NUMBER && vh->u.num_val > 1e29);
+    ASSERT_TRUE(vn && vn->type == JSON_NUMBER && vn->u.num_val < -1e29);
+    free(s_huge);
+    json_free(obj);
+    json_free(obj2);
+
+    /* 2. UTF-8 / UTF-16 codepoint-safe boundary truncation */
+    const wchar_t cjk[4] = { 0x65E5, 0x672C, 0x8A9E, 0 }; /* 3 * 3 = 9 UTF-8 bytes */
+    char utf8_trunc[8];
+    wide_to_utf8(cjk, utf8_trunc, sizeof(utf8_trunc));
+    ASSERT_TRUE(strlen(utf8_trunc) == 6); /* Fit 2 full chars (6 bytes), never slices 3rd */
+
+    const char *emoji2 = "\xF0\x9F\x98\x80\xF0\x9F\x98\x80"; /* two surrogate-pair emojis */
+    wchar_t w1[2];
+    utf8_to_wide(emoji2, w1, 2);
+    ASSERT_TRUE(w1[0] == L'\0'); /* Cannot fit 2-wchar surrogate pair into 1 char slot */
+    wchar_t w3[3];
+    utf8_to_wide(emoji2, w3, 3);
+    ASSERT_TRUE(w3[0] == 0xD83D && w3[1] == 0xDE00 && w3[2] == L'\0');
+
+    /* 3. ISO-8601 timezone offset without colon (-0500 == -05:00 == 17:00Z) */
+    FILETIME ft_z, ft_col, ft_nocol;
+    ASSERT_TRUE(settings_parse_iso_to_filetime_utc("2026-06-01T17:00:00Z", &ft_z));
+    ASSERT_TRUE(settings_parse_iso_to_filetime_utc("2026-06-01T12:00:00-05:00", &ft_col));
+    ASSERT_TRUE(settings_parse_iso_to_filetime_utc("2026-06-01T12:00:00-0500", &ft_nocol));
+    ASSERT_TRUE(memcmp(&ft_z, &ft_col, sizeof(FILETIME)) == 0);
+    ASSERT_TRUE(memcmp(&ft_z, &ft_nocol, sizeof(FILETIME)) == 0);
+
+    /* 4. Temp-file import of extreme numeric enum & -0500 timestamp */
+    wchar_t temp_dir[MAX_PATH], imp_path[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp_dir);
+    swprintf(imp_path, MAX_PATH, L"%lsstpp_audit_imp_%lu.json", temp_dir, GetCurrentProcessId());
+    FILE *f = _wfopen(imp_path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("{\"AutoModeType\": 1e30, \"ClickAction\": -1e30, \"ActiveColorEffect\": \"Negative\", "
+          "\"LastUpdateCheckTime\": \"2026-06-01T12:00:00-0500\"}", f);
+    fclose(f);
+    AppSettings imp_s;
+    char imp_err[128];
+    ASSERT_TRUE(settings_import_from_file(imp_path, &imp_s, imp_err, sizeof(imp_err)));
+    ASSERT_TRUE(imp_s.auto_mode == AUTO_MODE_AUTO);
+    ASSERT_TRUE(imp_s.click_action == CLICK_ACTION_TOGGLE_INVERSION);
+    DeleteFileW(imp_path);
+
+    /* 5. Monitor identity collision resistance */
+    ASSERT_TRUE(!brightness_match_known_monitor("MON_DEL_1111", "PHY_DISPLAY2_0", false,
+                                                "MON_SAM_2222", "PHY_DISPLAY2_0", false));
+    ASSERT_TRUE(brightness_match_known_monitor("MON_DEL_1111", "PHY_DISPLAY2_0", false,
+                                               "MON_DEL_1111", "PHY_DISPLAY3_0", false));
+    ASSERT_TRUE(brightness_match_known_monitor("PHY_DISPLAY2_0", "PHY_DISPLAY2_0", false,
+                                               "MON_DEL_1111", "PHY_DISPLAY2_0", false));
+    ASSERT_TRUE(!brightness_match_known_monitor("WMI_ABC", "LEGACY_0", true,
+                                                "WMI_ABC", "LEGACY_0", false));
+
+    /* 6. Taskbar dispatch clamp for count > MAX_TASKBARS */
+    TaskbarInfo tbs[MAX_TASKBARS + 2];
+    bool want[MAX_TASKBARS + 2];
+    bool hover[MAX_TASKBARS + 2];
+    memset(tbs, 0, sizeof(tbs));
+    for (int i = 0; i < MAX_TASKBARS + 2; i++) {
+        tbs[i].monitor = (HMONITOR)(INT_PTR)(i + 1);
+        tbs[i].is_show = false;
+        want[i] = true;
+        hover[i] = false;
+    }
+    tbs[0].is_primary = true;
+    TaskbarMultiAction act = taskbar_decide_multi_action(tbs, want, hover, MAX_TASKBARS + 2, tbs[0].monitor);
+    ASSERT_TRUE(act.send_show && act.show_monitor == tbs[0].monitor);
+    TaskbarDispatchLatch latch;
+    memset(&latch, 0, sizeof(latch));
+    ASSERT_TRUE(taskbar_should_dispatch_action(&latch, tbs, want, hover, MAX_TASKBARS + 2, &act, 1000ULL));
+
+    /* 7. Read-only diagonal query returns finite non-negative values and any >= primary */
+    double diagPri = taskbar_engine_get_detected_diagonal_inches(SCREEN_DETECTION_PRIMARY);
+    double diagAny = taskbar_engine_get_detected_diagonal_inches(SCREEN_DETECTION_ANY);
+    ASSERT_TRUE(isfinite(diagPri) && diagPri >= 0.0);
+    ASSERT_TRUE(isfinite(diagAny) && diagAny >= diagPri - 0.001);
+
+    /* 8. Custom per-monitor diagonal override serialization & lookup */
+    AppSettings mon_s;
+    settings_get_default(&mon_s);
+    mon_s.known_monitor_count = 3;
+    settings_copy_str(mon_s.known_monitors[0].hardware_id, 128, "MON_DEL_1111");
+    settings_copy_str(mon_s.known_monitors[0].legacy_id, 128, "PHY_DISPLAY2_0");
+    mon_s.known_monitors[0].is_internal = false;
+    mon_s.known_monitors[0].custom_diagonal_inches = 27.5;
+
+    settings_copy_str(mon_s.known_monitors[1].hardware_id, 128, "WMI_DISPLAYAUO21ED");
+    settings_copy_str(mon_s.known_monitors[1].device_name, 256, "DISPLAY\\AUO21ED\\4&12345&0&UID265988_0");
+    mon_s.known_monitors[1].is_internal = true;
+    mon_s.known_monitors[1].custom_diagonal_inches = 15.6;
+
+    settings_copy_str(mon_s.known_monitors[2].hardware_id, 128, "PHY_DISPLAY9_0");
+    settings_copy_str(mon_s.known_monitors[2].legacy_id, 128, "PHY_DISPLAY9_0");
+    mon_s.known_monitors[2].custom_diagonal_inches = 32.0;
+
+    ASSERT_TRUE(fabs(brightness_find_custom_diagonal_for_ids(&mon_s, "MON_DEL_1111", "PHY_DISPLAY3_0", "DEL1111") - 27.5) < 0.01);
+    ASSERT_TRUE(brightness_find_custom_diagonal_for_ids(&mon_s, "MON_SAM_2222", "PHY_DISPLAY2_0", "SAM2222") == 0.0);
+    ASSERT_TRUE(fabs(brightness_find_custom_diagonal_for_ids(&mon_s, "MON_AUO21ED", "PHY_DISPLAY1_0", "AUO21ED") - 15.6) < 0.01);
+    ASSERT_TRUE(fabs(brightness_find_custom_diagonal_for_ids(&mon_s, "MON_NEW_9999", "PHY_DISPLAY9_0", "NEW9999") - 32.0) < 0.01);
+
+    wchar_t mon_exp_path[MAX_PATH];
+    swprintf(mon_exp_path, MAX_PATH, L"%lsstpp_audit_mondiag_%lu.json", temp_dir, GetCurrentProcessId());
+    ASSERT_TRUE(settings_export_to_file(&mon_s, mon_exp_path));
+    AppSettings mon_imp;
+    ASSERT_TRUE(settings_import_from_file(mon_exp_path, &mon_imp, imp_err, sizeof(imp_err)));
+    ASSERT_TRUE(mon_imp.known_monitor_count == 3);
+    ASSERT_TRUE(fabs(mon_imp.known_monitors[0].custom_diagonal_inches - 27.5) < 0.01);
+    ASSERT_TRUE(fabs(mon_imp.known_monitors[1].custom_diagonal_inches - 15.6) < 0.01);
+    DeleteFileW(mon_exp_path);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
 int main(void) {
     printf("===========================================\n");
     printf("SmartTaskbar++ Unit Tests\n");
@@ -657,6 +808,7 @@ int main(void) {
     res |= test_ddc_features_and_rules();
     res |= test_custom_color_matrices();
     res |= test_preferences_export_import();
+    res |= test_audit_regression_fixes();
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);

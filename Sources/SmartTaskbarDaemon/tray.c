@@ -28,10 +28,14 @@ static HICON get_tray_icon(void) {
                              LR_DEFAULTCOLOR);
 }
 
+static bool g_rbuttonSuppressOpen = false;
+
 void tray_update_icon(void) {
     if (!g_hwnd) return;
+    HICON hNewIcon = get_tray_icon();
+    if (!hNewIcon) return;
     HICON hOldIcon = g_nid.hIcon;
-    g_nid.hIcon = get_tray_icon();
+    g_nid.hIcon = hNewIcon;
     g_nid.uFlags = NIF_ICON;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     if (hOldIcon) DestroyIcon(hOldIcon);
@@ -182,7 +186,16 @@ void tray_on_message(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, AppSett
                 handle_tray_click(settings);
                 break;
             }
+            case WM_RBUTTONDOWN:
+                g_rbuttonSuppressOpen = flyout_is_visible() || flyout_consume_recent_dismiss(350);
+                break;
             case WM_RBUTTONUP:
+                if (g_rbuttonSuppressOpen || flyout_consume_recent_dismiss(350)) {
+                    g_rbuttonSuppressOpen = false;
+                    flyout_hide();
+                    daemon_log("tray: WM_RBUTTONUP suppressed reopen after dismiss");
+                    break;
+                }
                 daemon_log("tray: WM_RBUTTONUP -> opening unified native menu");
                 SetForegroundWindow(hwnd);
                 flyout_toggle(hwnd);

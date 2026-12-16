@@ -147,7 +147,14 @@ static uint32_t parse_virtual_key(const char *key) {
     if (_stricmp(key, "NUMDIV") == 0) return VK_DIVIDE;
 
     if ((key[0] == 'f' || key[0] == 'F') && isdigit((unsigned char)key[1])) {
-        int fnum = atoi(key + 1);
+        const char *p = key + 1;
+        int fnum = 0;
+        while (*p) {
+            if (!isdigit((unsigned char)*p)) { fnum = 0; break; }
+            fnum = fnum * 10 + (*p - '0');
+            if (fnum > 24) { fnum = 0; break; }
+            p++;
+        }
         if (fnum >= 1 && fnum <= 24) {
             return VK_F1 + (uint32_t)(fnum - 1);
         }
@@ -161,6 +168,28 @@ static uint32_t parse_virtual_key(const char *key) {
     }
 
     return 0;
+}
+
+static bool parse_modifier_token(const char *token, UINT *io_mods) {
+    if (!token || !*token || !io_mods) return false;
+    if (_stricmp(token, "Ctrl") == 0 || _stricmp(token, "Control") == 0 ||
+        _stricmp(token, "CommandOrControl") == 0) {
+        *io_mods |= MOD_CONTROL;
+        return true;
+    }
+    if (_stricmp(token, "Alt") == 0 || _stricmp(token, "Menu") == 0) {
+        *io_mods |= MOD_ALT;
+        return true;
+    }
+    if (_stricmp(token, "Shift") == 0) {
+        *io_mods |= MOD_SHIFT;
+        return true;
+    }
+    if (_stricmp(token, "Win") == 0 || _stricmp(token, "Super") == 0 || _stricmp(token, "Meta") == 0) {
+        *io_mods |= MOD_WIN;
+        return true;
+    }
+    return false;
 }
 
 bool hotkeys_parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out_vk) {
@@ -210,14 +239,8 @@ bool hotkeys_parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out
         token[tlen] = '\0';
         if (tlen == 0) continue;
 
-        if (_stricmp(token, "Ctrl") == 0 || _stricmp(token, "Control") == 0 || _stricmp(token, "CommandOrControl") == 0) {
-            mods |= MOD_CONTROL;
-        } else if (_stricmp(token, "Alt") == 0 || _stricmp(token, "Menu") == 0) {
-            mods |= MOD_ALT;
-        } else if (_stricmp(token, "Shift") == 0) {
-            mods |= MOD_SHIFT;
-        } else if (_stricmp(token, "Win") == 0 || _stricmp(token, "Super") == 0 || _stricmp(token, "Meta") == 0) {
-            mods |= MOD_WIN;
+        if (parse_modifier_token(token, &mods)) {
+            continue;
         } else {
             if (vk != 0) return false; /* Reject multiple primary keys */
             vk = parse_virtual_key(token);
@@ -225,7 +248,7 @@ bool hotkeys_parse_accelerator(const char *accel, UINT *out_modifiers, UINT *out
         }
     }
 
-    if (vk == 0) return false;
+    if (vk == 0 || (mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN)) == 0) return false;
     *out_modifiers = mods;
     *out_vk = vk;
     return true;
@@ -278,11 +301,16 @@ void hotkeys_reload(void) {
             r->is_valid = hotkeys_parse_accelerator(r->accelerator, &mods, &vk);
         } else if (r->key[0] && _stricmp(r->key, "None") != 0) {
             mods = MOD_NOREPEAT;
-            if (strstr(r->modifiers, "Control")) mods |= MOD_CONTROL;
-            if (strstr(r->modifiers, "Alt")) mods |= MOD_ALT;
-            if (strstr(r->modifiers, "Shift")) mods |= MOD_SHIFT;
+            char mcopy[128];
+            settings_copy_str(mcopy, sizeof(mcopy), r->modifiers);
+            char *ctx = NULL;
+            char *tok = strtok_s(mcopy, ",+ |\t", &ctx);
+            while (tok) {
+                parse_modifier_token(tok, &mods);
+                tok = strtok_s(NULL, ",+ |\t", &ctx);
+            }
             vk = parse_virtual_key(r->key);
-            r->is_valid = (vk != 0);
+            r->is_valid = (vk != 0 && (mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN)) != 0);
         }
 
         if (r->is_valid) {

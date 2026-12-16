@@ -11,3 +11,4 @@ void flyout_hide(void);
 void flyout_toggle(HWND hTrayWnd);
 void flyout_update_values(void);
 bool flyout_is_visible(void);
+bool flyout_consume_recent_dismiss(ULONGLONG window_ms);

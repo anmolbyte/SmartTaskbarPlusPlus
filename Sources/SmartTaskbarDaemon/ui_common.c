@@ -230,12 +230,23 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
             break;
         }
 
+        case WM_KEYDOWN: {
+            if (wParam == VK_ESCAPE) {
+                HWND hParent = GetParent(hwnd);
+                if (hParent && (GetWindowLongPtrW(hParent, GWL_STYLE) & WS_POPUP) != 0) {
+                    SendMessageW(hParent, uMsg, wParam, lParam);
+                    return 0;
+                }
+            }
+            break;
+        }
+
         case WM_MOUSEWHEEL: {
             HWND hParent = GetParent(hwnd);
-            if (hParent) {
+            if (hParent && (GetWindowLongPtrW(hParent, GWL_STYLE) & WS_VSCROLL) != 0) {
                 return SendMessageW(hParent, uMsg, wParam, lParam);
             }
-            return 0;
+            break;
         }
 
         case WM_NCDESTROY:
@@ -249,6 +260,10 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
 
 void ui_attach_jump_slider(HWND hTrack) {
     if (!hTrack) return;
+    DWORD_PTR existing = 0;
+    if (GetWindowSubclass(hTrack, JumpSliderSubclassProc, 1, &existing)) {
+        return;
+    }
     JumpSliderState *st = (JumpSliderState *)calloc(1, sizeof(JumpSliderState));
     if (!st) return;
     st->last_sent_val = -1;

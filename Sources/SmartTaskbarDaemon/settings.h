@@ -9,9 +9,9 @@
 #define _STPP_STR(x) _STPP_STR2(x)
 #define APP_VERSION_A _STPP_STR(APP_VER_MAJ) "." _STPP_STR(APP_VER_MIN) "." _STPP_STR(APP_VER_PAT)
 #else
-#define APP_VERSION_A "2.3.6"
+#define APP_VERSION_A "2.3.7"
 #endif
-#define APP_VERSION_W L"2.3.6"
+#define APP_VERSION_W L"2.3.7"
 
 #define SETTINGS_FILE_MUTEX_NAME      L"SmartTaskbar_Settings_File_Mutex"
 #define SETTINGS_RELOAD_EVENT_NAME    L"SmartTaskbar_ReloadSettings"
@@ -89,6 +89,7 @@ typedef struct {
     char system_model_name[128];
     char nickname[64];
     bool is_internal;
+    double custom_diagonal_inches; /* <= 0 means use auto-detected EDID/Windows size */
     char first_seen[64];
     char last_seen[64];
     char display_name[128];

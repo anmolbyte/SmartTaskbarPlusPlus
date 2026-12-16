@@ -30,6 +30,11 @@ void daemon_log(const char *fmt, ...);
 #define IDT_THRESHOLD_SAVE  101
 #define IDT_NICKNAME_SAVE   102
 #define IDT_HK_VAL_SAVE     103
+#define IDT_MON_SIZE_SAVE   104
+
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER     0x1501
+#endif
 
 /* Notification code sent by HotkeyInputBox via WM_COMMAND */
 #define HN_CHANGED 0x100
@@ -44,6 +49,7 @@ void daemon_log(const char *fmt, ...);
 #define IDC_GEN_THRESH_LABEL     1007
 #define IDC_GEN_THRESH_SLIDER    1008
 #define IDC_GEN_DETECT_COMBO     1009
+#define IDC_GEN_THRESH_DETECTED  1010
 
 #define IDC_CLR_ENABLE           2001
 #define IDC_CLR_THEME_LIST       2002
@@ -62,6 +68,7 @@ void daemon_log(const char *fmt, ...);
 #define IDC_MON_SLIDER_BASE      3150
 #define IDC_MON_VAL_BASE         3200
 #define IDC_MON_REMOVE_BASE      3250
+#define IDC_MON_SIZE_BASE        3280
 
 #define IDC_HK_BOX_BASE          3300
 #define IDC_HK_CLEAR_BASE        3400
@@ -91,7 +98,9 @@ void daemon_log(const char *fmt, ...);
 typedef struct {
     char hardware_id[128];
     bool is_connected;
+    bool supports_brightness;
     HWND hNickEdit;
+    HWND hSizeEdit;
     HWND hSlider;
     HWND hValLabel;
     HWND hRemoveBtn;
@@ -122,7 +131,7 @@ typedef struct {
 static const wchar_t * const g_tabTitles[NUM_SETTINGS_TABS] = {
     L"General",
     L"Color Effects",
-    L"Brightness",
+    L"Displays",
     L"Updates",
     L"Import / Export"
 };
@@ -200,6 +209,8 @@ static HWND g_hStartupCheck = NULL;
 static HWND g_hDisableLargeCheck = NULL;
 static HWND g_hClickCombo = NULL;
 static HWND g_hThreshLabel = NULL;
+static HWND g_hThreshDetectedLabel = NULL;
+static int  g_threshStatusKind = 0; /* 0=disabled/neutral, 1=active keep shown, 2=unknown/0" */
 static HWND g_hThreshSlider = NULL;
 static HWND g_hDetectCombo = NULL;
 static HWND g_hClrEnableCheck = NULL;
@@ -273,6 +284,7 @@ typedef struct {
     char down_keys[HKBOX_MAX_DOWN][24];
     int down_count;
     bool is_recording;
+    bool has_captured;
     UINT ctrl_id;
 } HotkeyBoxData;
 
@@ -283,23 +295,54 @@ static bool is_modifier_token(const char *k) {
            _stricmp(k, "CommandOrControl") == 0;
 }
 
-static bool accel_has_primary(const char *accel) {
-    if (!accel || !*accel) return false;
-    char copy[128];
-    strncpy(copy, accel, sizeof(copy) - 1);
-    copy[sizeof(copy) - 1] = '\0';
-    char *ctx = NULL;
-    char *tok = strtok_s(copy, "+ ", &ctx);
-    while (tok) {
-        if (*tok && !is_modifier_token(tok)) return true;
-        tok = strtok_s(NULL, "+ ", &ctx);
+static bool accel_scan_tokens(const char *accel, bool *out_has_mod, bool *out_has_prim) {
+    bool has_mod = false;
+    bool has_prim = false;
+    if (accel && *accel) {
+        const char *p = accel;
+        while (*p) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            char tok[64];
+            size_t tlen = 0;
+            if (*p == '+') {
+                tok[tlen++] = '+';
+                p++;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '+') p++;
+            } else {
+                while (*p && *p != '+') {
+                    if (tlen + 1 < sizeof(tok)) tok[tlen++] = *p;
+                    p++;
+                }
+                while (tlen > 0 && (tok[tlen - 1] == ' ' || tok[tlen - 1] == '\t')) tlen--;
+                if (*p == '+') p++;
+            }
+            tok[tlen] = '\0';
+            if (tok[0]) {
+                if (is_modifier_token(tok)) has_mod = true;
+                else has_prim = true;
+            }
+        }
     }
-    return false;
+    if (out_has_mod) *out_has_mod = has_mod;
+    if (out_has_prim) *out_has_prim = has_prim;
+    return has_prim;
+}
+
+static bool accel_has_primary(const char *accel) {
+    return accel_scan_tokens(accel, NULL, NULL);
+}
+
+static bool accel_is_complete(const char *accel) {
+    bool hm = false, hp = false;
+    accel_scan_tokens(accel, &hm, &hp);
+    return hm && hp;
 }
 
 static void hkbox_build_accel(HotkeyBoxData *d) {
     bool has_ctrl = false, has_alt = false, has_shift = false, has_super = false;
-    char primaries[128] = "";
+    char primaries[96] = "";
 
     for (int i = 0; i < d->down_count; i++) {
         const char *k = d->down_keys[i];
@@ -313,7 +356,7 @@ static void hkbox_build_accel(HotkeyBoxData *d) {
         }
     }
 
-    snprintf(d->accel, sizeof(d->accel), "%s%s%s%s%s",
+    snprintf(d->accel, sizeof(d->accel), "%s%s%s%s%.95s",
              has_ctrl ? "Ctrl+" : "",
              has_alt ? "Alt+" : "",
              has_shift ? "Shift+" : "",
@@ -390,6 +433,7 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             if (d) {
                 d->is_recording = true;
                 d->down_count = 0;
+                d->has_captured = false;
                 hotkeys_suspend(true);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -398,14 +442,18 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
         case WM_KILLFOCUS:
             if (d) {
                 bool was_rec = d->is_recording;
+                bool captured = d->has_captured;
                 d->is_recording = false;
                 d->down_count = 0;
+                d->has_captured = false;
                 if (was_rec) {
-                    if (d->accel[0] && !accel_has_primary(d->accel)) {
+                    if (captured && d->accel[0] && !accel_is_complete(d->accel)) {
                         d->accel[0] = '\0';
                     }
                     hotkeys_suspend(false);
-                    hkbox_notify_parent(hwnd, d);
+                    if (captured) {
+                        hkbox_notify_parent(hwnd, d);
+                    }
                 }
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -424,6 +472,7 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             if ((vk == VK_BACK || vk == VK_DELETE || vk == VK_ESCAPE) && d->down_count == 0) {
                 d->accel[0] = '\0';
                 d->is_recording = false;
+                d->has_captured = false;
                 hotkeys_suspend(false); /* Resume BEFORE notifying parent so hotkeys_reload() runs */
                 hkbox_notify_parent(hwnd, d);
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -434,8 +483,28 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             char key_name[24];
             if (!hotkeys_vk_to_name(vk, key_name, sizeof(key_name))) return 0;
 
-            /* Allow at most one non-modifier primary key */
-            if (!is_modifier_token(key_name) && accel_has_primary(d->accel)) {
+            bool is_mod = is_modifier_token(key_name);
+            /* Require at least one held modifier before accepting a primary key */
+            if (!is_mod) {
+                bool has_mod_down = false;
+                for (int i = 0; i < d->down_count; i++) {
+                    if (is_modifier_token(d->down_keys[i])) {
+                        has_mod_down = true;
+                        break;
+                    }
+                }
+                if (!has_mod_down) {
+                    return 0;
+                }
+            }
+
+            if (!d->has_captured) {
+                d->accel[0] = '\0';
+                d->has_captured = true;
+            }
+
+            /* Allow at most one non-modifier primary key in the current capture */
+            if (!is_mod && accel_has_primary(d->accel)) {
                 return 0;
             }
 
@@ -451,10 +520,6 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
                 d->down_count++;
                 hkbox_build_accel(d);
                 InvalidateRect(hwnd, NULL, FALSE);
-                if (accel_has_primary(d->accel)) {
-                    hotkeys_suspend(false); /* temporarily resume on complete capture save */
-                    hkbox_notify_parent(hwnd, d);
-                }
             }
             return 0;
         }
@@ -469,11 +534,14 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             }
             hkbox_prune_released(d);
 
-            if (d->down_count == 0 && d->is_recording) {
-                if (!accel_has_primary(d->accel)) {
+            if (d->down_count == 0 && d->is_recording && d->has_captured) {
+                if (!accel_is_complete(d->accel)) {
                     d->accel[0] = '\0';
-                    hkbox_notify_parent(hwnd, d);
                 }
+                d->is_recording = false;
+                d->has_captured = false;
+                hotkeys_suspend(false);
+                hkbox_notify_parent(hwnd, d);
                 InvalidateRect(hwnd, NULL, FALSE);
                 SetFocus(GetParent(hwnd));
             }
@@ -484,10 +552,20 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             if (d && lParam) {
                 const wchar_t *wtxt = (const wchar_t *)lParam;
                 wide_to_utf8(wtxt, d->accel, sizeof(d->accel));
+                d->has_captured = false;
                 InvalidateRect(hwnd, NULL, FALSE);
                 return TRUE;
             }
             return FALSE;
+        }
+
+        case WM_GETTEXTLENGTH: {
+            if (d) {
+                wchar_t tmp[128];
+                utf8_to_wide(d->accel, tmp, sizeof(tmp) / sizeof(tmp[0]));
+                return (LRESULT)wcslen(tmp);
+            }
+            return 0;
         }
 
         case WM_GETTEXT: {
@@ -565,6 +643,12 @@ static HWND make_checkbox(HWND parent, const wchar_t *text, int x, int y, int w,
 }
 
 static void destroy_all_page_children(void) {
+    if (g_hPageWnd) {
+        KillTimer(g_hPageWnd, IDT_THRESHOLD_SAVE);
+        KillTimer(g_hPageWnd, IDT_NICKNAME_SAVE);
+        KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE);
+        KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
+    }
     HWND child = NULL;
     HWND prev = NULL;
     while ((child = GetWindow(g_hPageWnd, GW_CHILD)) != NULL && child != prev) {
@@ -583,6 +667,8 @@ static void destroy_all_page_children(void) {
     g_hDisableLargeCheck = NULL;
     g_hClickCombo = NULL;
     g_hThreshLabel = NULL;
+    g_hThreshDetectedLabel = NULL;
+    g_threshStatusKind = 0;
     g_hThreshSlider = NULL;
     g_hDetectCombo = NULL;
     g_hClrEnableCheck = NULL;
@@ -666,11 +752,15 @@ static void scroll_page_to(int newY) {
 
 static void update_card_status_label(const HotkeyCardCtrls *card) {
     if (!card || !card->hStatusLabel || !g_settings) return;
-    if (card->rule_index < 0 || card->rule_index >= g_settings->shortcut_count) return;
 
     settings_lock();
-    BrightnessShortcutRule r = g_settings->shortcuts[card->rule_index];
+    bool valid_idx = (card->rule_index >= 0 && card->rule_index < g_settings->shortcut_count);
+    BrightnessShortcutRule r;
+    if (valid_idx) {
+        r = g_settings->shortcuts[card->rule_index];
+    }
     settings_unlock();
+    if (!valid_idx) return;
 
     const wchar_t *txt = L"Ready";
     if (!r.enabled) {
@@ -687,6 +777,39 @@ static void update_card_status_label(const HotkeyCardCtrls *card) {
     SetWindowTextW(card->hStatusLabel, txt);
 }
 
+static void sync_large_screen_ui_controls(bool disable_override, int thresh_val, LargeScreenDetectionMode det_mode) {
+    bool enabled = !disable_override;
+    if (g_hThreshSlider && IsWindow(g_hThreshSlider)) {
+        EnableWindow(g_hThreshSlider, enabled ? TRUE : FALSE);
+    }
+    if (g_hDetectCombo && IsWindow(g_hDetectCombo)) {
+        EnableWindow(g_hDetectCombo, enabled ? TRUE : FALSE);
+    }
+    if (g_hThreshDetectedLabel && IsWindow(g_hThreshDetectedLabel)) {
+        double diag = taskbar_engine_get_detected_diagonal_inches(det_mode);
+        wchar_t buf[160];
+        if (!enabled) {
+            g_threshStatusKind = 0;
+            if (diag > 0.0) {
+                swprintf(buf, 160, L"Detected: %.1f\" (Override disabled)", diag);
+            } else {
+                swprintf(buf, 160, L"Detected: Unavailable (Override disabled)");
+            }
+        } else if (diag <= 0.0) {
+            g_threshStatusKind = 2;
+            swprintf(buf, 160, L"Detected: Unknown (0.0\" \x2022 size unavailable)");
+        } else if (diag > (double)thresh_val) {
+            g_threshStatusKind = 1;
+            swprintf(buf, 160, L"Detected: %.1f\" (Above %d\" \x2022 taskbar stays visible)", diag, thresh_val);
+        } else {
+            g_threshStatusKind = 0;
+            swprintf(buf, 160, L"Detected: %.1f\" (At or below %d\" \x2022 auto-hide active)", diag, thresh_val);
+        }
+        SetWindowTextW(g_hThreshDetectedLabel, buf);
+        InvalidateRect(g_hThreshDetectedLabel, NULL, TRUE);
+    }
+}
+
 static void build_general_page(int pageW) {
     int padX = ui_dip(24, g_dpi);
     int y = ui_dip(18, g_dpi) - g_scrollY;
@@ -698,28 +821,26 @@ static void build_general_page(int pageW) {
     settings_lock();
     *ps = *g_settings;
     settings_unlock();
-    AppSettings s = *ps; /* scalar fields used below */
-    free(ps);
 
     make_label(g_hPageWnd, L"Application Behavior", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(32, g_dpi);
 
     g_hAutoModeCheck = make_checkbox(g_hPageWnd, L"Enable Smart Auto-Hide",
                                      padX, y, colW, ui_dip(24, g_dpi), IDC_GEN_AUTO_MODE,
-                                     s.auto_mode == AUTO_MODE_AUTO);
+                                     ps->auto_mode == AUTO_MODE_AUTO);
     y += ui_dip(28, g_dpi);
 
     g_hFullscreenCheck = make_checkbox(g_hPageWnd, L"Hide taskbar when fullscreen",
                                        padX, y, colW, ui_dip(24, g_dpi), IDC_GEN_FULLSCREEN,
-                                       s.hide_taskbar_when_fullscreen);
+                                       ps->hide_taskbar_when_fullscreen);
     y += ui_dip(28, g_dpi);
 
     g_hShowExitCheck = make_checkbox(g_hPageWnd, L"Restore taskbar visibility when exiting SmartTaskbar++",
                                      padX, y, colW, ui_dip(24, g_dpi), IDC_GEN_SHOW_EXIT,
-                                     s.show_taskbar_when_exit);
+                                     ps->show_taskbar_when_exit);
     y += ui_dip(28, g_dpi);
 
-    bool startup = s.start_on_login || startup_is_enabled();
+    bool startup = startup_is_enabled();
     g_hStartupCheck = make_checkbox(g_hPageWnd, L"Launch SmartTaskbar++ on Windows Startup",
                                     padX, y, colW, ui_dip(24, g_dpi), IDC_GEN_STARTUP,
                                     startup);
@@ -727,7 +848,7 @@ static void build_general_page(int pageW) {
 
     g_hDisableLargeCheck = make_checkbox(g_hPageWnd, L"Disable Large Screen Override",
                                          padX, y, colW, ui_dip(24, g_dpi), IDC_GEN_DISABLE_LARGE,
-                                         s.disable_large_screen_override);
+                                         ps->disable_large_screen_override);
     y += ui_dip(24, g_dpi);
 
     make_label(g_hPageWnd,
@@ -751,20 +872,23 @@ static void build_general_page(int pageW) {
     SendMessageW(g_hClickCombo, CB_ADDSTRING, 0, (LPARAM)L"Show Taskbar (Always Visible)");
     SendMessageW(g_hClickCombo, CB_ADDSTRING, 0, (LPARAM)L"Hide Taskbar (Always Hidden)");
     SendMessageW(g_hClickCombo, CB_ADDSTRING, 0, (LPARAM)L"None");
-    SendMessageW(g_hClickCombo, CB_SETCURSEL, (WPARAM)s.click_action, 0);
+    SendMessageW(g_hClickCombo, CB_SETCURSEL, (WPARAM)ps->click_action, 0);
     y += ui_dip(42, g_dpi);
 
     make_label(g_hPageWnd, L"Large Screen Threshold", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(30, g_dpi);
 
     wchar_t threshBuf[64];
-    int tVal = (int)s.large_screen_threshold;
+    int tVal = (int)ps->large_screen_threshold;
     if (tVal < 10) tVal = 10;
     if (tVal > 85) tVal = 85;
     swprintf(threshBuf, 64, L"Threshold: %d\"", tVal);
-    g_hThreshLabel = make_label(g_hPageWnd, threshBuf, padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi),
+    g_hThreshLabel = make_label(g_hPageWnd, threshBuf, padX, y, ui_dip(130, g_dpi), ui_dip(20, g_dpi),
                                 g_fRegular, IDC_GEN_THRESH_LABEL, 0);
-    y += ui_dip(22, g_dpi);
+    g_hThreshDetectedLabel = make_label(g_hPageWnd, L"", padX + ui_dip(134, g_dpi), y + ui_dip(1, g_dpi),
+                                        colW - ui_dip(134, g_dpi), ui_dip(20, g_dpi),
+                                        g_fSmall, IDC_GEN_THRESH_DETECTED, 0);
+    y += ui_dip(24, g_dpi);
 
     g_hThreshSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_AUTOTICKS,
@@ -786,9 +910,11 @@ static void build_general_page(int pageW) {
     SendMessageW(g_hDetectCombo, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
     SendMessageW(g_hDetectCombo, CB_ADDSTRING, 0, (LPARAM)L"Primary Monitor Only");
     SendMessageW(g_hDetectCombo, CB_ADDSTRING, 0, (LPARAM)L"Any Monitor (Highest)");
-    SendMessageW(g_hDetectCombo, CB_SETCURSEL, (WPARAM)(s.detection_mode == SCREEN_DETECTION_ANY ? 1 : 0), 0);
+    SendMessageW(g_hDetectCombo, CB_SETCURSEL, (WPARAM)(ps->detection_mode == SCREEN_DETECTION_ANY ? 1 : 0), 0);
     y += ui_dip(52, g_dpi);
 
+    sync_large_screen_ui_controls(ps->disable_large_screen_override, tVal, ps->detection_mode);
+    free(ps);
     g_contentHeight = y + g_scrollY;
 }
 
@@ -828,17 +954,19 @@ static void build_color_page(int pageW) {
     int colW = pageW - padX * 2;
     if (colW < ui_dip(520, g_dpi)) colW = ui_dip(520, g_dpi);
 
+    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!ps) return;
     settings_lock();
-    AppSettings snap = *g_settings;
+    *ps = *g_settings;
     settings_unlock();
 
-    g_clrCachedCustomCount = snap.custom_matrix_count;
+    g_clrCachedCustomCount = ps->custom_matrix_count;
 
     make_label(g_hPageWnd, L"Screen Inversion", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(30, g_dpi);
 
     g_hClrEnableCheck = make_checkbox(g_hPageWnd, L"Enable Color Transformation",
-                                      padX, y, colW, ui_dip(24, g_dpi), IDC_CLR_ENABLE, snap.is_negative_enabled);
+                                      padX, y, colW, ui_dip(24, g_dpi), IDC_CLR_ENABLE, ps->is_negative_enabled);
     y += ui_dip(34, g_dpi);
 
     make_label(g_hPageWnd, L"Active Theme & Custom Matrices", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
@@ -860,17 +988,17 @@ static void build_color_page(int pageW) {
         wchar_t tw[64];
         utf8_to_wide(bname, tw, 64);
         SendMessageW(g_hClrThemeList, LB_ADDSTRING, 0, (LPARAM)tw);
-        if (_stricmp(snap.active_color_effect, bname) == 0) {
+        if (_stricmp(ps->active_color_effect, bname) == 0) {
             selIdx = i;
             selCustomIdx = -1;
         }
     }
-    for (int i = 0; i < snap.custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
+    for (int i = 0; i < ps->custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
         wchar_t cw[64], itemW[96];
-        utf8_to_wide(snap.custom_matrices[i].name, cw, 64);
+        utf8_to_wide(ps->custom_matrices[i].name, cw, 64);
         swprintf(itemW, 96, L"[Custom] %ls", cw);
         SendMessageW(g_hClrThemeList, LB_ADDSTRING, 0, (LPARAM)itemW);
-        if (_stricmp(snap.active_color_effect, snap.custom_matrices[i].name) == 0) {
+        if (_stricmp(ps->active_color_effect, ps->custom_matrices[i].name) == 0) {
             selIdx = builtinCount + i;
             selCustomIdx = i;
         }
@@ -960,10 +1088,11 @@ static void build_color_page(int pageW) {
                padX, y, colW, ui_dip(32, g_dpi), g_fSmall, 0, 0);
     y += ui_dip(38, g_dpi);
 
-    const char *initEff = (selCustomIdx >= 0) ? snap.custom_matrices[selCustomIdx].name : mag_get_builtin_name(selIdx);
+    const char *initEff = (selCustomIdx >= 0) ? ps->custom_matrices[selCustomIdx].name : mag_get_builtin_name(selIdx);
     MAGCOLOREFFECT initFx;
-    mag_get_matrix_for_settings(initEff ? initEff : "Negative", &snap, &initFx);
+    mag_get_matrix_for_settings(initEff ? initEff : "Negative", ps, &initFx);
     populate_matrix_editor(initEff ? initEff : "Negative", selCustomIdx, &initFx);
+    free(ps);
 
     g_contentHeight = y + g_scrollY;
 }
@@ -976,51 +1105,56 @@ static void build_brightness_page(int pageW) {
     if (colW < ui_dip(520, g_dpi)) colW = ui_dip(520, g_dpi);
 
     AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
-    if (!ps) return;
+    KnownMonitorView *known = (KnownMonitorView *)calloc(MAX_KNOWN_MONITORS, sizeof(KnownMonitorView));
+    if (!ps || !known) {
+        free(ps);
+        free(known);
+        return;
+    }
     settings_lock();
     *ps = *g_settings;
     settings_unlock();
-    AppSettings s = *ps; /* scalar fields used below */
-    free(ps);
 
     /* Header row + Unit dropdown */
-    make_label(g_hPageWnd, L"Connected Monitors & Nicknames", padX, y, ui_dip(300, g_dpi), ui_dip(26, g_dpi), g_fHeader, 0, 0);
-    make_label(g_hPageWnd, L"Display unit:", padX + ui_dip(320, g_dpi), y + ui_dip(4, g_dpi), ui_dip(92, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    make_label(g_hPageWnd, L"Displays, Screen Sizes & Brightness", padX, y, ui_dip(320, g_dpi), ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    make_label(g_hPageWnd, L"Display unit:", padX + ui_dip(336, g_dpi), y + ui_dip(4, g_dpi), ui_dip(86, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
 
     HWND hUnitCombo = CreateWindowExW(0, L"COMBOBOX", L"",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                      padX + ui_dip(416, g_dpi), y, ui_dip(140, g_dpi), ui_dip(120, g_dpi),
+                                      padX + ui_dip(426, g_dpi), y, ui_dip(140, g_dpi), ui_dip(120, g_dpi),
                                       g_hPageWnd, (HMENU)IDC_BRI_UNIT_COMBO, g_hInstance, NULL);
     SendMessageW(hUnitCombo, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
     SendMessageW(hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"Percentage (%)");
     SendMessageW(hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"Points (pts)");
-    SendMessageW(hUnitCombo, CB_SETCURSEL, s.use_points_for_brightness ? 1 : 0, 0);
+    SendMessageW(hUnitCombo, CB_SETCURSEL, ps->use_points_for_brightness ? 1 : 0, 0);
     y += ui_dip(32, g_dpi);
 
-    make_label(g_hPageWnd, L"Custom nicknames are saved automatically and can be targeted in your shortcut rules.",
+    make_label(g_hPageWnd, L"Custom nicknames and sizes (in inches; blank or 0 = Auto) are saved per monitor and remembered when replugged.",
                padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
     y += ui_dip(26, g_dpi);
 
-    KnownMonitorView known[MAX_KNOWN_MONITORS];
     int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
     g_briCachedMonCount = knownCount;
-    g_briCachedRuleCount = s.shortcut_count;
+    g_briCachedRuleCount = ps->shortcut_count;
     populate_shared_targets(known, knownCount);
 
     if (knownCount == 0) {
         make_label(g_hPageWnd,
-                   L"No DDC/CI or internal displays detected. Ensure DDC/CI is enabled in your external monitor's OSD menu.",
+                   L"No displays detected yet.",
                    padX, y, colW, ui_dip(36, g_dpi), g_fRegular, 0, 0);
         y += ui_dip(44, g_dpi);
     } else {
-        int c0W = ui_dip(205, g_dpi);
-        int c1X = padX + c0W + ui_dip(12, g_dpi);
-        int c1W = ui_dip(145, g_dpi);
-        int c2X = c1X + c1W + ui_dip(16, g_dpi);
+        int c0W = ui_dip(188, g_dpi);
+        int c1X = padX + c0W + ui_dip(10, g_dpi);
+        int c1W = ui_dip(116, g_dpi);
+        int c2X = c1X + c1W + ui_dip(10, g_dpi);
+        int c2W = ui_dip(64, g_dpi);
+        int c3X = c2X + c2W + ui_dip(12, g_dpi);
 
         make_label(g_hPageWnd, L"Display", padX, y, c0W, ui_dip(20, g_dpi), g_fBold, 0, 0);
         make_label(g_hPageWnd, L"Nickname", c1X, y, c1W, ui_dip(20, g_dpi), g_fBold, 0, 0);
-        make_label(g_hPageWnd, L"Status / Test Brightness", c2X, y, ui_dip(230, g_dpi), ui_dip(20, g_dpi), g_fBold, 0, 0);
+        make_label(g_hPageWnd, L"Size (\")", c2X, y, c2W, ui_dip(20, g_dpi), g_fBold, 0, 0);
+        make_label(g_hPageWnd, L"Status / Brightness", c3X, y, ui_dip(210, g_dpi), ui_dip(20, g_dpi), g_fBold, 0, 0);
         y += ui_dip(26, g_dpi);
 
         for (int i = 0; i < knownCount && i < MAX_KNOWN_MONITORS; i++) {
@@ -1029,14 +1163,19 @@ static void build_brightness_page(int pageW) {
             memset(mc, 0, sizeof(*mc));
             settings_copy_str(mc->hardware_id, sizeof(mc->hardware_id), m->hardware_id);
             mc->is_connected = m->is_connected;
+            mc->supports_brightness = m->supports_brightness;
 
-            const wchar_t *typeStr = m->is_internal ? L"Internal Screen" :
-                (m->device_name[0] ? m->device_name : L"External Display");
+            const wchar_t *typeStr = m->is_internal ? L"Internal" :
+                (m->device_name[0] ? m->device_name : L"External");
             wchar_t dispBuf[256];
             if (m->is_connected) {
-                swprintf(dispBuf, 256, L"%ls\n(%ls)", m->system_model_name, typeStr);
+                if (m->auto_diagonal_inches > 0.0) {
+                    swprintf(dispBuf, 256, L"%ls\n(%ls \x2022 Auto: %.1f\")", m->system_model_name, typeStr, m->auto_diagonal_inches);
+                } else {
+                    swprintf(dispBuf, 256, L"%ls\n(%ls \x2022 Auto: Unknown)", m->system_model_name, typeStr);
+                }
             } else {
-                swprintf(dispBuf, 256, L"%ls\n(%ls • Disconnected)", m->system_model_name, typeStr);
+                swprintf(dispBuf, 256, L"%ls\n(%ls \x2022 Disconnected)", m->system_model_name, typeStr);
             }
             make_label(g_hPageWnd, dispBuf, padX, y, c0W, ui_dip(36, g_dpi), g_fSmall, 0, 0);
 
@@ -1045,12 +1184,29 @@ static void build_brightness_page(int pageW) {
                                             c1X, y + ui_dip(4, g_dpi), c1W, ui_dip(24, g_dpi),
                                             g_hPageWnd, (HMENU)(UINT_PTR)(IDC_MON_NICK_BASE + i), g_hInstance, NULL);
             SendMessageW(mc->hNickEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+            SendMessageW(mc->hNickEdit, EM_LIMITTEXT, 63, 0);
 
-            if (m->is_connected) {
-                int sliderW = ui_dip(155, g_dpi);
+            wchar_t szBuf[32] = L"";
+            if (m->custom_diagonal_inches > 0.0) {
+                swprintf(szBuf, 32, L"%.1f", m->custom_diagonal_inches);
+                size_t slen = wcslen(szBuf);
+                if (slen >= 2 && szBuf[slen - 2] == L'.' && szBuf[slen - 1] == L'0') {
+                    szBuf[slen - 2] = L'\0';
+                }
+            }
+            mc->hSizeEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", szBuf,
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_CENTER,
+                                            c2X, y + ui_dip(4, g_dpi), c2W, ui_dip(24, g_dpi),
+                                            g_hPageWnd, (HMENU)(UINT_PTR)(IDC_MON_SIZE_BASE + i), g_hInstance, NULL);
+            SendMessageW(mc->hSizeEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+            SendMessageW(mc->hSizeEdit, EM_LIMITTEXT, 10, 0);
+            SendMessageW(mc->hSizeEdit, EM_SETCUEBANNER, FALSE, (LPARAM)L"Auto");
+
+            if (m->is_connected && m->supports_brightness) {
+                int sliderW = ui_dip(132, g_dpi);
                 mc->hSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                                              c2X, y + ui_dip(2, g_dpi), sliderW, ui_dip(28, g_dpi),
+                                              c3X, y + ui_dip(2, g_dpi), sliderW, ui_dip(28, g_dpi),
                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_MON_SLIDER_BASE + i), g_hInstance, NULL);
                 SendMessageW(mc->hSlider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
                 SendMessageW(mc->hSlider, TBM_SETPOS, TRUE, m->current_brightness);
@@ -1058,15 +1214,17 @@ static void build_brightness_page(int pageW) {
                 ui_attach_jump_slider(mc->hSlider);
 
                 wchar_t vbuf[32];
-                ui_format_brightness_text(m->current_brightness, s.use_points_for_brightness, vbuf, 32);
-                mc->hValLabel = make_label(g_hPageWnd, vbuf, c2X + sliderW + ui_dip(6, g_dpi), y + ui_dip(6, g_dpi),
-                                           ui_dip(56, g_dpi), ui_dip(20, g_dpi), g_fRegular,
+                ui_format_brightness_text(m->current_brightness, ps->use_points_for_brightness, vbuf, 32);
+                mc->hValLabel = make_label(g_hPageWnd, vbuf, c3X + sliderW + ui_dip(4, g_dpi), y + ui_dip(6, g_dpi),
+                                           ui_dip(52, g_dpi), ui_dip(20, g_dpi), g_fRegular,
                                            (UINT)(IDC_MON_VAL_BASE + i), 0);
+            } else if (m->is_connected) {
+                make_label(g_hPageWnd, L"Basic display (no DDC/CI)", c3X, y + ui_dip(6, g_dpi), ui_dip(185, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
             } else {
-                make_label(g_hPageWnd, L"(Offline)", c2X, y + ui_dip(6, g_dpi), ui_dip(65, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+                make_label(g_hPageWnd, L"(Offline)", c3X, y + ui_dip(6, g_dpi), ui_dip(62, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
                 mc->hRemoveBtn = CreateWindowExW(0, L"BUTTON", L"Remove",
                                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                                 c2X + ui_dip(70, g_dpi), y + ui_dip(2, g_dpi), ui_dip(72, g_dpi), ui_dip(24, g_dpi),
+                                                 c3X + ui_dip(66, g_dpi), y + ui_dip(2, g_dpi), ui_dip(72, g_dpi), ui_dip(24, g_dpi),
                                                  g_hPageWnd, (HMENU)(UINT_PTR)(IDC_MON_REMOVE_BASE + i), g_hInstance, NULL);
                 SendMessageW(mc->hRemoveBtn, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
             }
@@ -1082,7 +1240,7 @@ static void build_brightness_page(int pageW) {
                padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
     y += ui_dip(26, g_dpi);
 
-    if (s.shortcut_count == 0) {
+    if (ps->shortcut_count == 0) {
         make_label(g_hPageWnd, L"No hotkeys configured yet. Click '+ Add Hotkey' below to set up a shortcut.",
                    padX, y, colW, ui_dip(24, g_dpi), g_fSmall, 0, 0);
         y += ui_dip(32, g_dpi);
@@ -1092,8 +1250,8 @@ static void build_brightness_page(int pageW) {
         if (cardW > pageW - padX * 2) cardW = pageW - padX * 2;
         int cardH = ui_dip(108, g_dpi);
 
-        for (int i = 0; i < s.shortcut_count && i < MAX_SHORTCUT_RULES; i++) {
-            const BrightnessShortcutRule *r = &s.shortcuts[i];
+        for (int i = 0; i < ps->shortcut_count && i < MAX_SHORTCUT_RULES; i++) {
+            const BrightnessShortcutRule *r = &ps->shortcuts[i];
             HotkeyCardCtrls *cc = &g_cardCtrls[g_cardCtrlCount++];
             memset(cc, 0, sizeof(*cc));
             cc->rule_index = i;
@@ -1293,6 +1451,8 @@ static void build_brightness_page(int pageW) {
     SendMessageW(hAddBtn, WM_SETFONT, (WPARAM)g_fBold, FALSE);
     y += ui_dip(52, g_dpi);
 
+    free(known);
+    free(ps);
     g_contentHeight = y + g_scrollY;
 }
 
@@ -1319,8 +1479,6 @@ static void build_updates_page(int pageW) {
     settings_lock();
     *ps = *g_settings;
     settings_unlock();
-    AppSettings s = *ps; /* scalar fields used below */
-    free(ps);
 
     make_label(g_hPageWnd, L"Automatic Updates", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(32, g_dpi);
@@ -1335,7 +1493,7 @@ static void build_updates_page(int pageW) {
     y += ui_dip(32, g_dpi);
 
     g_hUpdAutoCheck = make_checkbox(g_hPageWnd, L"Check for updates automatically",
-                                    padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_AUTO_CHECK, s.check_for_updates);
+                                    padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_AUTO_CHECK, ps->check_for_updates);
     y += ui_dip(34, g_dpi);
 
     make_label(g_hPageWnd, L"Check Frequency:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
@@ -1350,8 +1508,8 @@ static void build_updates_page(int pageW) {
     SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Day");
     SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Week");
     SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Month");
-    SendMessageW(g_hUpdFreqCombo, CB_SETCURSEL, (WPARAM)s.update_frequency, 0);
-    EnableWindow(g_hUpdFreqCombo, s.check_for_updates ? TRUE : FALSE);
+    SendMessageW(g_hUpdFreqCombo, CB_SETCURSEL, (WPARAM)ps->update_frequency, 0);
+    EnableWindow(g_hUpdFreqCombo, ps->check_for_updates ? TRUE : FALSE);
     y += ui_dip(48, g_dpi);
 
     bool checking = updater_is_checking();
@@ -1365,7 +1523,8 @@ static void build_updates_page(int pageW) {
     y += ui_dip(48, g_dpi);
 
     wchar_t lastBuf[128];
-    format_last_check_text(s.last_update_check, lastBuf, 128);
+    format_last_check_text(ps->last_update_check, lastBuf, 128);
+    free(ps);
     g_hUpdLastLabel = make_label(g_hPageWnd, lastBuf, padX, y, colW, ui_dip(22, g_dpi), g_fSmall, IDC_UPD_LAST_LABEL, 0);
     y += ui_dip(36, g_dpi);
 
@@ -1508,6 +1667,94 @@ static void flush_pending_threshold(void) {
     }
 }
 
+static void format_size_input_w(double val, wchar_t *out, size_t max_chars) {
+    if (!out || max_chars == 0) return;
+    if (!isfinite(val) || val <= 0.0) {
+        out[0] = L'\0';
+        return;
+    }
+    swprintf(out, max_chars, L"%.1f", val);
+    size_t len = wcslen(out);
+    if (len >= 2 && out[len - 2] == L'.' && out[len - 1] == L'0') {
+        out[len - 2] = L'\0';
+    }
+}
+
+static bool parse_size_override_input(const wchar_t *txt, bool finalize, double *out_val) {
+    if (!out_val) return false;
+    *out_val = 0.0;
+    if (!txt) return true;
+
+    const wchar_t *p = txt;
+    while (*p == L' ' || *p == L'\t') p++;
+    if (!*p || _wcsicmp(p, L"auto") == 0) {
+        *out_val = 0.0;
+        return true;
+    }
+
+    wchar_t *end = NULL;
+    double val = wcstod(p, &end);
+    if (end == p) return false;
+    while (*end == L' ' || *end == L'\t' || *end == L'\"') end++;
+    if (*end != L'\0') return false;
+    if (!isfinite(val) || val < 0.0) return false;
+    if (val == 0.0) {
+        *out_val = 0.0;
+        return true;
+    }
+    if (val < 1.0 || val > 200.0) {
+        if (!finalize) return false;
+        if (val < 1.0) val = 1.0;
+        if (val > 200.0) val = 200.0;
+    }
+    *out_val = val;
+    return true;
+}
+
+static void save_pending_monitor_sizes(bool normalize_ui) {
+    if (!g_settings) return;
+    bool any_changed = false;
+    for (int i = 0; i < g_monCtrlCount; i++) {
+        if (!g_monCtrls[i].hSizeEdit || !IsWindow(g_monCtrls[i].hSizeEdit)) continue;
+        wchar_t buf[32] = L"";
+        GetWindowTextW(g_monCtrls[i].hSizeEdit, buf, 32);
+        double parsed = 0.0;
+        if (parse_size_override_input(buf, normalize_ui, &parsed)) {
+            if (brightness_set_custom_diagonal(g_monCtrls[i].hardware_id, parsed)) {
+                any_changed = true;
+            }
+            if (normalize_ui) {
+                wchar_t norm[32] = L"";
+                format_size_input_w(parsed, norm, 32);
+                if (wcscmp(buf, norm) != 0) {
+                    g_suppressEvents = true;
+                    SetWindowTextW(g_monCtrls[i].hSizeEdit, norm);
+                    g_suppressEvents = false;
+                }
+            }
+        } else if (normalize_ui) {
+            double saved = 0.0;
+            settings_lock();
+            for (int k = 0; k < g_settings->known_monitor_count; k++) {
+                if (_stricmp(g_settings->known_monitors[k].hardware_id, g_monCtrls[i].hardware_id) == 0) {
+                    saved = g_settings->known_monitors[k].custom_diagonal_inches;
+                    break;
+                }
+            }
+            settings_unlock();
+            wchar_t norm[32] = L"";
+            format_size_input_w(saved, norm, 32);
+            g_suppressEvents = true;
+            SetWindowTextW(g_monCtrls[i].hSizeEdit, norm);
+            g_suppressEvents = false;
+        }
+    }
+    if (any_changed) {
+        settings_save_locked_snapshot();
+        taskbar_engine_invalidate_cache();
+    }
+}
+
 static void save_pending_nicknames_and_sync_combos(void) {
     if (!g_settings) return;
     bool any_changed = false;
@@ -1523,41 +1770,65 @@ static void save_pending_nicknames_and_sync_combos(void) {
     if (any_changed) {
         settings_save_locked_snapshot();
 
-        /* Update Target ComboBox display labels in-place without destroying focus */
-        KnownMonitorView known[MAX_KNOWN_MONITORS];
-        int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
-        populate_shared_targets(known, knownCount);
-
-        g_suppressEvents = true;
-        for (int c = 0; c < g_cardCtrlCount; c++) {
+        /* Capture existing target IDs BEFORE overwriting g_sharedTargetIds */
+        char (*selIds)[128] = (g_cardCtrlCount > 0)
+            ? (char (*)[128])calloc((size_t)g_cardCtrlCount, sizeof(char[128]))
+            : NULL;
+        for (int c = 0; c < g_cardCtrlCount && selIds; c++) {
             HotkeyCardCtrls *cc = &g_cardCtrls[c];
-            if (!cc->hTargetCombo || !IsWindow(cc->hTargetCombo)) continue;
-            int prevSel = (int)SendMessageW(cc->hTargetCombo, CB_GETCURSEL, 0, 0);
-            char selId[128] = "ALL";
-            settings_copy_str(selId, sizeof(selId), get_card_target_id(cc, prevSel));
-
-            SendMessageW(cc->hTargetCombo, CB_RESETCONTENT, 0, 0);
-            cc->extra_target_id[0] = '\0';
-            SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)L"All Displays");
-            int newSel = (_stricmp(selId, "ALL") == 0) ? 0 : -1;
-            cc->target_count = 1;
-
-            for (int m = 0; m < knownCount && cc->target_count < g_sharedTargetCount; m++) {
-                wchar_t label[160];
-                if (known[m].is_connected) {
-                    wcsncpy(label, known[m].display_name, 159);
-                    label[159] = L'\0';
-                } else {
-                    swprintf(label, 160, L"%ls (Offline)", known[m].display_name);
-                }
-                SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)label);
-                if (newSel == -1 && _stricmp(selId, known[m].hardware_id) == 0) newSel = cc->target_count;
-                cc->target_count++;
+            if (cc->hTargetCombo && IsWindow(cc->hTargetCombo)) {
+                int prevSel = (int)SendMessageW(cc->hTargetCombo, CB_GETCURSEL, 0, 0);
+                settings_copy_str(selIds[c], sizeof(selIds[c]), get_card_target_id(cc, prevSel));
+            } else {
+                settings_copy_str(selIds[c], sizeof(selIds[c]), "ALL");
             }
-            if (newSel == -1) newSel = 0;
-            SendMessageW(cc->hTargetCombo, CB_SETCURSEL, (WPARAM)newSel, 0);
         }
-        g_suppressEvents = false;
+
+        KnownMonitorView *known = (KnownMonitorView *)calloc(MAX_KNOWN_MONITORS, sizeof(KnownMonitorView));
+        if (known && (g_cardCtrlCount == 0 || selIds)) {
+            int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
+            populate_shared_targets(known, knownCount);
+
+            g_suppressEvents = true;
+            for (int c = 0; c < g_cardCtrlCount; c++) {
+                HotkeyCardCtrls *cc = &g_cardCtrls[c];
+                if (!cc->hTargetCombo || !IsWindow(cc->hTargetCombo)) continue;
+                const char *selId = selIds[c];
+
+                SendMessageW(cc->hTargetCombo, CB_RESETCONTENT, 0, 0);
+                cc->extra_target_id[0] = '\0';
+                SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)L"All Displays");
+                int newSel = (_stricmp(selId, "ALL") == 0 || !selId[0]) ? 0 : -1;
+                cc->target_count = 1;
+
+                for (int m = 0; m < knownCount && cc->target_count < g_sharedTargetCount; m++) {
+                    wchar_t label[160];
+                    if (known[m].is_connected) {
+                        wcsncpy(label, known[m].display_name, 159);
+                        label[159] = L'\0';
+                    } else {
+                        swprintf(label, 160, L"%ls (Offline)", known[m].display_name);
+                    }
+                    SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)label);
+                    if (newSel == -1 && _stricmp(selId, known[m].hardware_id) == 0) newSel = cc->target_count;
+                    cc->target_count++;
+                }
+                if (newSel == -1 && selId[0] && _stricmp(selId, "ALL") != 0) {
+                    wchar_t unk[160], hwW[128];
+                    utf8_to_wide(selId, hwW, 128);
+                    swprintf(unk, 160, L"Display (%ls)", hwW);
+                    settings_copy_str(cc->extra_target_id, sizeof(cc->extra_target_id), selId);
+                    SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)unk);
+                    newSel = cc->target_count;
+                    cc->target_count++;
+                }
+                if (newSel == -1) newSel = 0;
+                SendMessageW(cc->hTargetCombo, CB_SETCURSEL, (WPARAM)newSel, 0);
+            }
+            g_suppressEvents = false;
+        }
+        free(known);
+        free(selIds);
     }
 }
 
@@ -1714,6 +1985,11 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 save_pending_nicknames_and_sync_combos();
                 return 0;
             }
+            if (wParam == IDT_MON_SIZE_SAVE) {
+                KillTimer(hwnd, IDT_MON_SIZE_SAVE);
+                save_pending_monitor_sizes(false);
+                return 0;
+            }
             if (wParam == IDT_HK_VAL_SAVE) {
                 KillTimer(hwnd, IDT_HK_VAL_SAVE);
                 settings_save_locked_snapshot();
@@ -1780,6 +2056,10 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             }
             if (id == IDC_UPD_LAST_LABEL) {
                 textCol = RGB(110, 115, 125);
+            } else if (id == IDC_GEN_THRESH_DETECTED) {
+                if (g_threshStatusKind == 1) textCol = RGB(16, 124, 16);
+                else if (g_threshStatusKind == 2) textCol = RGB(196, 43, 28);
+                else textCol = RGB(110, 115, 125);
             } else if (id == IDC_IMP_STATUS) {
                 textCol = g_impStatusIsError ? RGB(196, 43, 28) : RGB(16, 124, 16);
             }
@@ -1802,6 +2082,13 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     wchar_t buf[64];
                     swprintf(buf, 64, L"Threshold: %d\"", pos);
                     SetWindowTextW(g_hThreshLabel, buf);
+                }
+                if (g_settings) {
+                    settings_lock();
+                    bool dis = g_settings->disable_large_screen_override;
+                    LargeScreenDetectionMode dm = g_settings->detection_mode;
+                    settings_unlock();
+                    sync_large_screen_ui_controls(dis, pos, dm);
                 }
                 SetTimer(hwnd, IDT_THRESHOLD_SAVE, 200, NULL);
                 return 0;
@@ -1876,9 +2163,12 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 settings_lock();
                 g_settings->disable_large_screen_override = chk;
+                int curThresh = (int)g_settings->large_screen_threshold;
+                LargeScreenDetectionMode dm = g_settings->detection_mode;
                 settings_unlock();
                 settings_save_locked_snapshot();
                 taskbar_engine_invalidate_cache();
+                sync_large_screen_ui_controls(chk, curThresh, dm);
                 return 0;
             }
             if (id == IDC_GEN_CLICK_COMBO && code == CBN_SELCHANGE) {
@@ -1896,9 +2186,13 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 if (sel >= 0 && sel <= 1) {
                     settings_lock();
                     g_settings->detection_mode = (sel == 1) ? SCREEN_DETECTION_ANY : SCREEN_DETECTION_PRIMARY;
+                    bool dis = g_settings->disable_large_screen_override;
+                    int curThresh = (int)g_settings->large_screen_threshold;
+                    LargeScreenDetectionMode dm = g_settings->detection_mode;
                     settings_unlock();
                     settings_save_locked_snapshot();
                     taskbar_engine_invalidate_cache();
+                    sync_large_screen_ui_controls(dis, curThresh, dm);
                 }
                 return 0;
             }
@@ -2177,6 +2471,17 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             if (id >= IDC_MON_NICK_BASE && id < IDC_MON_NICK_BASE + MAX_KNOWN_MONITORS && code == EN_KILLFOCUS) {
                 KillTimer(hwnd, IDT_NICKNAME_SAVE);
                 save_pending_nicknames_and_sync_combos();
+                return 0;
+            }
+
+            /* Monitor Size Override Edit */
+            if (id >= IDC_MON_SIZE_BASE && id < IDC_MON_SIZE_BASE + MAX_KNOWN_MONITORS && code == EN_CHANGE) {
+                SetTimer(hwnd, IDT_MON_SIZE_SAVE, 400, NULL);
+                return 0;
+            }
+            if (id >= IDC_MON_SIZE_BASE && id < IDC_MON_SIZE_BASE + MAX_KNOWN_MONITORS && code == EN_KILLFOCUS) {
+                KillTimer(hwnd, IDT_MON_SIZE_SAVE);
+                save_pending_monitor_sizes(true);
                 return 0;
             }
 
@@ -2694,7 +2999,15 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
             int idx = hit_test_tab_bar(hwnd, pt);
             if (idx >= 0 && idx != g_activeTab) {
                 if (g_activeTab == 0) flush_pending_threshold();
-                if (g_activeTab == 2) save_pending_nicknames_and_sync_combos();
+                if (g_activeTab == 2) {
+                    save_pending_nicknames_and_sync_combos();
+                    if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
+                    save_pending_monitor_sizes(true);
+                    if (g_hPageWnd && KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE)) {
+                        settings_save_locked_snapshot();
+                        hotkeys_reload();
+                    }
+                }
                 g_activeTab = idx;
                 RECT barRc = { 0, 0, 4096, ui_dip(44, g_dpi) };
                 InvalidateRect(hwnd, &barRc, FALSE);
@@ -2732,6 +3045,12 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
             }
             if (g_activeTab == 2) {
                 save_pending_nicknames_and_sync_combos();
+                if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
+                save_pending_monitor_sizes(true);
+                if (g_hPageWnd && KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE)) {
+                    settings_save_locked_snapshot();
+                    hotkeys_reload();
+                }
             }
             hotkeys_suspend(false);
             DestroyWindow(hwnd);
@@ -2742,6 +3061,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
                 KillTimer(g_hPageWnd, IDT_THRESHOLD_SAVE);
                 KillTimer(g_hPageWnd, IDT_NICKNAME_SAVE);
                 KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE);
+                KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
                 destroy_all_page_children();
                 g_hPageWnd = NULL;
             }
@@ -2876,6 +3196,7 @@ void settings_ui_refresh(void) {
             swprintf(tbuf, 64, L"Threshold: %d\"", (int)s->large_screen_threshold);
             SetWindowTextW(g_hThreshLabel, tbuf);
         }
+        sync_large_screen_ui_controls(s->disable_large_screen_override, (int)s->large_screen_threshold, s->detection_mode);
     } else if (g_activeTab == 1) {
         if (g_hClrEnableCheck) SendMessageW(g_hClrEnableCheck, BM_SETCHECK, s->is_negative_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
         if (s->custom_matrix_count != g_clrCachedCustomCount) {

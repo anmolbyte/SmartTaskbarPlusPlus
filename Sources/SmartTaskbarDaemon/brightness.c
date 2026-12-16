@@ -12,7 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include "brightness.h"
+#include "taskbar_engine.h"
 #include "resource.h"
 
 void flyout_update_values(void);
@@ -63,12 +65,14 @@ static volatile LONG g_workerStop = 0;
 
 static CRITICAL_SECTION g_cs;       /* Protects g_monitors, g_monitorCount, targets, pending flags */
 static CRITICAL_SECTION g_physLock; /* Protects g_allocatedPhys & active DDC/CI / WMI hardware calls */
+static CRITICAL_SECTION g_refreshLock; /* Serializes monitor refresh calls */
 static INIT_ONCE g_briLocksOnce = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK init_bri_locks_cb(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *lpContext) {
     (void)InitOnce; (void)Parameter; (void)lpContext;
     InitializeCriticalSection(&g_cs);
     InitializeCriticalSection(&g_physLock);
+    InitializeCriticalSection(&g_refreshLock);
     return TRUE;
 }
 
@@ -111,7 +115,32 @@ static void extract_edid_model_w(const wchar_t *id, char *out, size_t max_len) {
     }
 }
 
-static int get_active_desktop_edids(char edids[][32], int max_edids) {
+typedef struct {
+    char edid[32];
+    wchar_t device[64];
+} ActiveEdidMap;
+
+static void extract_edid_model_a(const char *id, char *out, size_t max_len) {
+    out[0] = '\0';
+    if (!id || !*id) return;
+    const char *p = id;
+    if (_strnicmp(p, "\\\\?\\", 4) == 0 || _strnicmp(p, "\\\\.\\", 4) == 0) p += 4;
+    while (*p == '\\' || *p == '#' || *p == '/') p++;
+    const char *next_sep = p;
+    while (*next_sep && *next_sep != '\\' && *next_sep != '#' && *next_sep != '/') next_sep++;
+    if (*next_sep) {
+        p = next_sep + 1;
+        while (*p == '\\' || *p == '#' || *p == '/') p++;
+        size_t len = 0;
+        while (p[len] && p[len] != '\\' && p[len] != '#' && p[len] != '/' && len + 1 < max_len) {
+            out[len] = p[len];
+            len++;
+        }
+        out[len] = '\0';
+    }
+}
+
+static int get_active_desktop_map(ActiveEdidMap *out_map, int max_edids) {
     int count = 0;
     const DWORD ATTACHED_FLAG = 0x00000001;
     const DWORD ACTIVE_FLAG = 0x00000001;
@@ -134,16 +163,15 @@ static int get_active_desktop_edids(char edids[][32], int max_edids) {
                 if (edid[0] != '\0' && count < max_edids) {
                     bool already = false;
                     for (int k = 0; k < count; k++) {
-                        if (_stricmp(edids[k], edid) == 0) {
+                        if (_stricmp(out_map[k].edid, edid) == 0) {
                             already = true;
                             break;
                         }
                     }
                     if (!already) {
-                        size_t elen = strlen(edid);
-                        if (elen >= sizeof(edids[count])) elen = sizeof(edids[count]) - 1;
-                        memcpy(edids[count], edid, elen);
-                        edids[count][elen] = '\0';
+                        settings_copy_str(out_map[count].edid, sizeof(out_map[count].edid), edid);
+                        wcsncpy(out_map[count].device, adapter.DeviceName, 63);
+                        out_map[count].device[63] = L'\0';
                         count++;
                     }
                 }
@@ -267,7 +295,7 @@ static const wchar_t *match_wmi_friendly_by_edid_or_instance(const WmiIdEntry *e
 }
 
 static void detect_wmi_monitors(MonitorInfo *out_mons, int *io_count,
-                                const char active_edids[][32], int active_edids_count,
+                                const ActiveEdidMap *active_map, int active_map_count,
                                 const WmiIdEntry *wmi_names, int wmi_names_count) {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool need_uninit = (hr == S_OK || hr == S_FALSE);
@@ -326,11 +354,13 @@ static void detect_wmi_monitors(MonitorInfo *out_mons, int *io_count,
                 char edid[32];
                 extract_edid_model_w(inst, edid, sizeof(edid));
                 bool attached = true;
-                if (active_edids_count > 0 && edid[0] != '\0') {
+                const wchar_t *mapped_dev = NULL;
+                if (active_map_count > 0 && edid[0] != '\0') {
                     attached = false;
-                    for (int k = 0; k < active_edids_count; k++) {
-                        if (_stricmp(active_edids[k], edid) == 0) {
+                    for (int k = 0; k < active_map_count; k++) {
+                        if (_stricmp(active_map[k].edid, edid) == 0) {
                             attached = true;
+                            mapped_dev = active_map[k].device;
                             break;
                         }
                     }
@@ -340,8 +370,13 @@ static void detect_wmi_monitors(MonitorInfo *out_mons, int *io_count,
                     MonitorInfo *m = &out_mons[*io_count];
                     memset(m, 0, sizeof(MonitorInfo));
                     m->is_internal = true;
+                    m->supports_brightness = true;
                     wcsncpy(m->wmi_instance_name, inst, 255);
                     wcsncpy(m->device_name, inst, 255);
+                    if (mapped_dev && *mapped_dev) {
+                        wcsncpy(m->desktop_device, mapped_dev, 63);
+                        m->desktop_device[63] = L'\0';
+                    }
 
                     char san[120];
                     sanitize_id_w(inst, san, sizeof(san));
@@ -391,6 +426,7 @@ typedef struct {
 } DetectEnumCtx;
 
 static bool get_nth_active_monitor_device(const wchar_t *adapter_name, DWORD target_idx, DISPLAY_DEVICEW *out_dd) {
+    if (!adapter_name || !adapter_name[0] || !out_dd) return false;
     DISPLAY_DEVICEW tmp;
     DWORD active_seen = 0;
     for (DWORD j = 0; ; j++) {
@@ -406,8 +442,76 @@ static bool get_nth_active_monitor_device(const wchar_t *adapter_name, DWORD tar
         }
     }
     memset(out_dd, 0, sizeof(*out_dd));
-    out_dd->cb = sizeof(*out_dd);
-    return EnumDisplayDevicesW(adapter_name, target_idx, out_dd, 0) != FALSE;
+    return false;
+}
+
+static bool dedup_internal_panel(DetectEnumCtx *ctx, const wchar_t *stable_id,
+                                 const wchar_t *model_str, const wchar_t *desktop_dev) {
+    char edid[32];
+    extract_edid_model_w(stable_id, edid, sizeof(edid));
+    if (edid[0] == '\0') return false;
+
+    for (int k = 0; k < *ctx->io_count; k++) {
+        if (!ctx->out_mons[k].is_internal) continue;
+        char k_edid[32];
+        extract_edid_model_w(ctx->out_mons[k].wmi_instance_name, k_edid, sizeof(k_edid));
+        if (k_edid[0] && _stricmp(k_edid, edid) == 0) {
+            if (!ctx->out_mons[k].desktop_device[0] && desktop_dev && desktop_dev[0]) {
+                wcsncpy(ctx->out_mons[k].desktop_device, desktop_dev, 63);
+                ctx->out_mons[k].desktop_device[63] = L'\0';
+            }
+            if (wcscmp(ctx->out_mons[k].model_name, L"Built-in Display") == 0 &&
+                model_str && model_str[0] && wcsstr(model_str, L"Generic") == NULL) {
+                wcsncpy(ctx->out_mons[k].model_name, model_str, 127);
+                wcsncpy(ctx->out_mons[k].display_name, model_str, 127);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void init_external_monitor_entry(MonitorInfo *m, const DetectEnumCtx *ctx,
+                                        const wchar_t *desktop_dev, const wchar_t *stable_id,
+                                        const wchar_t *model_str, const wchar_t *phys_desc,
+                                        DWORD phys_idx, HANDLE phys_handle, bool supports_bri) {
+    memset(m, 0, sizeof(MonitorInfo));
+    m->is_internal = false;
+    m->supports_brightness = supports_bri;
+    m->has_physical_handle = (supports_bri && phys_handle != NULL);
+    m->physical_handle = phys_handle;
+    m->physical_index = (int)phys_idx;
+    if (desktop_dev && desktop_dev[0]) {
+        wcsncpy(m->device_name, desktop_dev, 255);
+        wcsncpy(m->desktop_device, desktop_dev, 63);
+    }
+
+    char san_stable[120];
+    sanitize_id_w(stable_id, san_stable, sizeof(san_stable));
+    char san_dev[64];
+    sanitize_id_w(desktop_dev ? desktop_dev : L"", san_dev, sizeof(san_dev));
+
+    if (san_stable[0]) {
+        snprintf(m->hardware_id, sizeof(m->hardware_id), "MON_%s", san_stable);
+    } else {
+        snprintf(m->hardware_id, sizeof(m->hardware_id), "PHY_%s_%lu", san_dev, phys_idx);
+    }
+    snprintf(m->legacy_id, sizeof(m->legacy_id), "PHY_%s_%lu", san_dev, phys_idx);
+
+    const wchar_t *wmi_friendly = match_wmi_friendly_by_edid_or_instance(ctx->wmi_names, ctx->wmi_names_count, stable_id);
+    if (wmi_friendly && *wmi_friendly) {
+        wcsncpy(m->model_name, wmi_friendly, 127);
+    } else if (phys_desc && phys_desc[0] && wcsstr(phys_desc, L"Generic") == NULL) {
+        wcsncpy(m->model_name, phys_desc, 127);
+    } else if (model_str && model_str[0] && wcsstr(model_str, L"Generic") == NULL) {
+        wcsncpy(m->model_name, model_str, 127);
+    } else {
+        swprintf(m->model_name, 128, L"External Monitor %d", *ctx->io_count + 1);
+    }
+    wcsncpy(m->display_name, m->model_name, 127);
+    m->current_brightness = 50;
+    m->min_brightness = 0;
+    m->max_brightness = 100;
 }
 
 static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPARAM lParam) {
@@ -415,23 +519,44 @@ static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPA
     DetectEnumCtx *ctx = (DetectEnumCtx *)lParam;
     if (*ctx->io_count >= MAX_APP_MONITORS) return FALSE;
 
-    DWORD physCount = 0;
-    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &physCount) || physCount == 0) {
-        return TRUE;
-    }
-
-    PHYSICAL_MONITOR *pPhys = (PHYSICAL_MONITOR *)malloc(sizeof(PHYSICAL_MONITOR) * physCount);
-    if (!pPhys) return TRUE;
-
-    if (!GetPhysicalMonitorsFromHMONITOR(hMon, physCount, pPhys)) {
-        free(pPhys);
-        return TRUE;
-    }
-
     MONITORINFOEXW mi;
     memset(&mi, 0, sizeof(mi));
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(hMon, (LPMONITORINFO)&mi);
+    if (!GetMonitorInfoW(hMon, (LPMONITORINFO)&mi)) {
+        mi.szDevice[0] = L'\0';
+    }
+
+    DWORD physCount = 0;
+    PHYSICAL_MONITOR *pPhys = NULL;
+    BOOL gotPhys = FALSE;
+    if (GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &physCount) && physCount > 0) {
+        pPhys = (PHYSICAL_MONITOR *)malloc(sizeof(PHYSICAL_MONITOR) * physCount);
+        if (pPhys) {
+            if (GetPhysicalMonitorsFromHMONITOR(hMon, physCount, pPhys)) {
+                gotPhys = TRUE;
+            } else {
+                free(pPhys);
+                pPhys = NULL;
+            }
+        }
+    }
+
+    if (!gotPhys) {
+        DISPLAY_DEVICEW dd;
+        wchar_t stable_id[256] = L"";
+        wchar_t model_str[128] = L"";
+        if (mi.szDevice[0] && get_nth_active_monitor_device(mi.szDevice, 0, &dd)) {
+            wcsncpy(stable_id, dd.DeviceID, 255);
+            wcsncpy(model_str, dd.DeviceString, 127);
+        }
+        if (!dedup_internal_panel(ctx, stable_id, model_str, mi.szDevice) &&
+            *ctx->io_count < MAX_APP_MONITORS) {
+            MonitorInfo *m = &ctx->out_mons[*ctx->io_count];
+            init_external_monitor_entry(m, ctx, mi.szDevice, stable_id, model_str, NULL, 0, NULL, false);
+            (*ctx->io_count)++;
+        }
+        return TRUE;
+    }
 
     for (DWORD i = 0; i < physCount; i++) {
         if (*ctx->io_count >= MAX_APP_MONITORS) {
@@ -442,28 +567,12 @@ static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPA
         DISPLAY_DEVICEW dd;
         wchar_t stable_id[256] = L"";
         wchar_t model_str[128] = L"";
-        if (get_nth_active_monitor_device(mi.szDevice, i, &dd)) {
+        if (mi.szDevice[0] && get_nth_active_monitor_device(mi.szDevice, i, &dd)) {
             wcsncpy(stable_id, dd.DeviceID, 255);
             wcsncpy(model_str, dd.DeviceString, 127);
         }
 
-        /* Deduplication: check if internal display already handled via WMI */
-        char edid[32];
-        extract_edid_model_w(stable_id, edid, sizeof(edid));
-        bool duplicate = false;
-        if (edid[0] != '\0') {
-            for (int k = 0; k < *ctx->io_count; k++) {
-                if (ctx->out_mons[k].is_internal && strstr(ctx->out_mons[k].hardware_id, edid)) {
-                    if (model_str[0] && wcsstr(model_str, L"Generic") == NULL) {
-                        wcsncpy(ctx->out_mons[k].model_name, model_str, 127);
-                        wcsncpy(ctx->out_mons[k].display_name, model_str, 127);
-                    }
-                    duplicate = true;
-                    break;
-                }
-            }
-        }
-        if (duplicate) {
+        if (dedup_internal_panel(ctx, stable_id, model_str, mi.szDevice)) {
             DestroyPhysicalMonitors(1, &pPhys[i]);
             continue;
         }
@@ -475,40 +584,9 @@ static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPA
         g_allocatedPhys[g_allocatedPhysCount++] = pPhys[i];
 
         MonitorInfo *m = &ctx->out_mons[*ctx->io_count];
-        memset(m, 0, sizeof(MonitorInfo));
-        m->is_internal = false;
+        init_external_monitor_entry(m, ctx, mi.szDevice, stable_id, model_str,
+                                    pPhys[i].szPhysicalMonitorDescription, i, pPhys[i].hPhysicalMonitor, true);
         m->has_physical_handle = true;
-        m->physical_handle = pPhys[i].hPhysicalMonitor;
-        m->physical_index = (int)i;
-        wcsncpy(m->device_name, mi.szDevice, 255);
-
-        char san_stable[120];
-        sanitize_id_w(stable_id, san_stable, sizeof(san_stable));
-        if (san_stable[0]) {
-            snprintf(m->hardware_id, sizeof(m->hardware_id), "MON_%s", san_stable);
-        } else {
-            char san_dev[64];
-            sanitize_id_w(mi.szDevice, san_dev, sizeof(san_dev));
-            snprintf(m->hardware_id, sizeof(m->hardware_id), "PHY_%s_%lu", san_dev, i);
-        }
-
-        char san_dev[64];
-        sanitize_id_w(mi.szDevice, san_dev, sizeof(san_dev));
-        snprintf(m->legacy_id, sizeof(m->legacy_id), "PHY_%s_%lu", san_dev, i);
-
-        /* Friendly name resolution: WmiMonitorID -> DXVA2 desc -> PnP string -> Device fallback */
-        const wchar_t *wmi_friendly = match_wmi_friendly_by_edid_or_instance(ctx->wmi_names, ctx->wmi_names_count, stable_id);
-        if (wmi_friendly && *wmi_friendly) {
-            wcsncpy(m->model_name, wmi_friendly, 127);
-        } else if (pPhys[i].szPhysicalMonitorDescription[0] &&
-                   wcsstr(pPhys[i].szPhysicalMonitorDescription, L"Generic") == NULL) {
-            wcsncpy(m->model_name, pPhys[i].szPhysicalMonitorDescription, 127);
-        } else if (model_str[0] && wcsstr(model_str, L"Generic") == NULL) {
-            wcsncpy(m->model_name, model_str, 127);
-        } else {
-            swprintf(m->model_name, 128, L"External Monitor %d", *ctx->io_count + 1);
-        }
-        wcsncpy(m->display_name, m->model_name, 127);
 
         /* Query initial brightness: VCP 0x10 luminance first, then high level */
         MC_VCP_CODE_TYPE pvct;
@@ -524,20 +602,26 @@ static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPA
             m->current_brightness = val;
             m->min_brightness = 0;
             m->max_brightness = (int)vcpMax;
+            m->use_high_level_bri = false;
         } else if (GetMonitorBrightness(pPhys[i].hPhysicalMonitor, &minB, &curB, &maxB)) {
-            int val = (int)curB;
+            int val = (curB >= minB) ? (int)(curB - minB) : 0;
             if (maxB > minB && (maxB != 100 || minB != 0)) {
-                val = (int)(((curB - minB) * 100ULL) / (maxB - minB));
+                DWORD adj = (curB > minB) ? (curB - minB) : 0;
+                val = (int)(((unsigned long long)adj * 100ULL) / (unsigned long long)(maxB - minB));
+            } else if (minB == 0 && maxB == 100) {
+                val = (int)curB;
             }
             if (val < 0) val = 0;
             if (val > 100) val = 100;
             m->current_brightness = val;
             m->min_brightness = (int)minB;
             m->max_brightness = (int)maxB;
+            m->use_high_level_bri = true;
         } else {
             m->current_brightness = 50;
             m->min_brightness = 0;
             m->max_brightness = 100;
+            m->use_high_level_bri = false;
         }
 
         daemon_log("EnumMonitorsProc: slot=%d dev='%ls' model='%ls' pPhys[%lu]=%p cur=%d",
@@ -557,6 +641,22 @@ static void cleanup_physical_monitors_locked(void) {
     }
 }
 
+bool brightness_match_known_monitor(const char *km_hw_id, const char *km_legacy_id, bool km_internal,
+                                    const char *m_hw_id, const char *m_legacy_id, bool m_internal) {
+    if (!km_hw_id || !*km_hw_id || !m_hw_id || !*m_hw_id) return false;
+    if (km_internal != m_internal) return false;
+    if (_stricmp(km_hw_id, m_hw_id) == 0) return true;
+    if (!m_legacy_id || !*m_legacy_id) return false;
+    if (_stricmp(km_hw_id, m_legacy_id) == 0) return true;
+
+    /* Only match by legacy port ID when the saved entry did not already have a distinct MON_/WMI_ EDID ID */
+    bool km_has_stable = (_strnicmp(km_hw_id, "MON_", 4) == 0 || _strnicmp(km_hw_id, "WMI_", 4) == 0);
+    if (!km_has_stable && km_legacy_id && *km_legacy_id && _stricmp(km_legacy_id, m_legacy_id) == 0) {
+        return true;
+    }
+    return false;
+}
+
 static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
     if (!g_settings) return;
 
@@ -572,10 +672,8 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
         int match = -1;
         for (int k = 0; k < g_settings->known_monitor_count; k++) {
             KnownMonitorEntry *km = &g_settings->known_monitors[k];
-            if (_stricmp(km->hardware_id, m->hardware_id) == 0 ||
-                (km->is_internal == m->is_internal && m->legacy_id[0] &&
-                 (_stricmp(km->hardware_id, m->legacy_id) == 0 ||
-                  (km->legacy_id[0] && _stricmp(km->legacy_id, m->legacy_id) == 0)))) {
+            if (brightness_match_known_monitor(km->hardware_id, km->legacy_id, km->is_internal,
+                                               m->hardware_id, m->legacy_id, m->is_internal)) {
                 match = k;
                 break;
             }
@@ -588,12 +686,13 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
             if (!m->is_internal && strcmp(km->hardware_id, m->hardware_id) != 0) {
                 for (int s = 0; s < g_settings->shortcut_count; s++) {
                     if (_stricmp(g_settings->shortcuts[s].target_monitor_id, km->hardware_id) == 0) {
-                        strncpy(g_settings->shortcuts[s].target_monitor_id, m->hardware_id,
-                                sizeof(g_settings->shortcuts[s].target_monitor_id) - 1);
+                        settings_copy_str(g_settings->shortcuts[s].target_monitor_id,
+                                          sizeof(g_settings->shortcuts[s].target_monitor_id),
+                                          m->hardware_id);
                         shortcuts_changed = true;
                     }
                 }
-                strncpy(km->hardware_id, m->hardware_id, sizeof(km->hardware_id) - 1);
+                settings_copy_str(km->hardware_id, sizeof(km->hardware_id), m->hardware_id);
                 known_changed = true;
             }
 
@@ -650,21 +749,76 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
     }
 }
 
+typedef struct {
+    MonitorInfo detected[MAX_APP_MONITORS];
+    int detected_count;
+    ActiveEdidMap active_edids[MAX_APP_MONITORS];
+    int active_edids_count;
+    WmiIdEntry wmi_names[MAX_APP_MONITORS];
+    int wmi_names_count;
+    volatile LONG ref_count;
+} WmiDetectCtx;
+
+static void wmi_ctx_release(WmiDetectCtx *wctx) {
+    if (wctx && InterlockedDecrement(&wctx->ref_count) == 0) {
+        free(wctx);
+    }
+}
+
+static DWORD WINAPI WmiDetectThreadProc(LPVOID lpParam) {
+    WmiDetectCtx *wctx = (WmiDetectCtx *)lpParam;
+    wctx->wmi_names_count = query_wmi_friendly_names(wctx->wmi_names, MAX_APP_MONITORS);
+    detect_wmi_monitors(wctx->detected, &wctx->detected_count,
+                        wctx->active_edids, wctx->active_edids_count,
+                        wctx->wmi_names, wctx->wmi_names_count);
+    wmi_ctx_release(wctx);
+    return 0;
+}
+
 void brightness_refresh_monitors(void) {
     ensure_bri_locks();
+    EnterCriticalSection(&g_refreshLock);
+
     MonitorInfo *detected = (MonitorInfo *)calloc(MAX_APP_MONITORS, sizeof(MonitorInfo));
     WmiIdEntry *wmi_names = (WmiIdEntry *)calloc(MAX_APP_MONITORS, sizeof(WmiIdEntry));
     if (!detected || !wmi_names) {
         free(detected);
         free(wmi_names);
+        LeaveCriticalSection(&g_refreshLock);
         return;
     }
     int detected_count = 0;
 
-    char active_edids[MAX_APP_MONITORS][32];
-    int active_edids_count = get_active_desktop_edids(active_edids, MAX_APP_MONITORS);
-
-    int wmi_names_count = query_wmi_friendly_names(wmi_names, MAX_APP_MONITORS);
+    /* Run WMI out-of-proc COM on a dedicated MTA thread to avoid STA modal message loop re-entrancy */
+    WmiDetectCtx *wctx = (WmiDetectCtx *)calloc(1, sizeof(WmiDetectCtx));
+    int wmi_names_count = 0;
+    if (wctx) {
+        wctx->active_edids_count = get_active_desktop_map(wctx->active_edids, MAX_APP_MONITORS);
+        wctx->ref_count = 2; /* Caller + worker thread; last releaser frees */
+        HANDLE hWmi = CreateThread(NULL, 0, WmiDetectThreadProc, wctx, 0, NULL);
+        if (hWmi) {
+            if (WaitForSingleObject(hWmi, 4000) == WAIT_OBJECT_0) {
+                if (wctx->detected_count > 0) {
+                    int n = wctx->detected_count;
+                    if (n > MAX_APP_MONITORS) n = MAX_APP_MONITORS;
+                    memcpy(detected, wctx->detected, (size_t)n * sizeof(MonitorInfo));
+                    detected_count = n;
+                }
+                if (wctx->wmi_names_count > 0) {
+                    int n = wctx->wmi_names_count;
+                    if (n > MAX_APP_MONITORS) n = MAX_APP_MONITORS;
+                    memcpy(wmi_names, wctx->wmi_names, (size_t)n * sizeof(WmiIdEntry));
+                    wmi_names_count = n;
+                }
+            } else {
+                daemon_log("brightness: WMI detection timed out after 4s; continuing without stalled WMI results");
+            }
+            CloseHandle(hWmi);
+            wmi_ctx_release(wctx);
+        } else {
+            free(wctx);
+        }
+    }
 
     /* Invalidate generation BEFORE destroying old physical handles so worker skips stale work */
     EnterCriticalSection(&g_cs);
@@ -674,10 +828,7 @@ void brightness_refresh_monitors(void) {
     EnterCriticalSection(&g_physLock);
     cleanup_physical_monitors_locked();
 
-    /* 1. Detect WMI monitors (internal panel) */
-    detect_wmi_monitors(detected, &detected_count, active_edids, active_edids_count, wmi_names, wmi_names_count);
-
-    /* 2. Detect external DDC/CI monitors */
+    /* Detect external DDC/CI monitors */
     DetectEnumCtx ctx;
     ctx.out_mons = detected;
     ctx.io_count = &detected_count;
@@ -686,6 +837,14 @@ void brightness_refresh_monitors(void) {
     EnumDisplayMonitors(NULL, NULL, EnumMonitorsProc, (LPARAM)&ctx);
 
     LeaveCriticalSection(&g_physLock);
+
+    /* Measure raw auto-detected diagonal size per connected display outside locks */
+    for (int i = 0; i < detected_count && i < MAX_APP_MONITORS; i++) {
+        if (detected[i].desktop_device[0]) {
+            detected[i].auto_diagonal_inches =
+                taskbar_engine_measure_device_diagonal_inches(detected[i].desktop_device);
+        }
+    }
 
     /* 3. Merge nicknames & KnownMonitors (outside g_cs / g_physLock) */
     sync_detected_monitors_with_settings(detected, detected_count);
@@ -732,6 +891,7 @@ void brightness_refresh_monitors(void) {
     LeaveCriticalSection(&g_cs);
     free(detected);
     free(wmi_names);
+    LeaveCriticalSection(&g_refreshLock);
 }
 
 static void set_wmi_brightness_val(const wchar_t *target_instance, int val) {
@@ -780,8 +940,8 @@ static void set_wmi_brightness_val(const wchar_t *target_instance, int val) {
                         pBestObj = pObj;
                         break;
                     }
-                }
-                if (!pBestObj) {
+                    IWbemClassObject_Release(pObj);
+                } else if (!pBestObj) {
                     pBestObj = pObj;
                 } else {
                     IWbemClassObject_Release(pObj);
@@ -971,7 +1131,8 @@ static bool ddc_read_vcp_pct_locked(int mon_idx, HANDLE *io_phys, const wchar_t 
     if (!ok && allow_contrast_hl) {
         DWORD minC = 0, curC = 0, maxC = 0;
         if (GetMonitorContrast(*io_phys, &minC, &curC, &maxC) && maxC > minC) {
-            *out_pct = ddc_scale_from_raw(curC - minC, maxC - minC);
+            DWORD adj = (curC > minC) ? (curC - minC) : 0;
+            *out_pct = ddc_scale_from_raw(adj, maxC - minC);
             *out_max = 100;
             return true;
         }
@@ -984,7 +1145,8 @@ static bool ddc_read_vcp_pct_locked(int mon_idx, HANDLE *io_phys, const wchar_t 
             if (!ok && allow_contrast_hl) {
                 DWORD minC = 0, curC = 0, maxC = 0;
                 if (GetMonitorContrast(*io_phys, &minC, &curC, &maxC) && maxC > minC) {
-                    *out_pct = ddc_scale_from_raw(curC - minC, maxC - minC);
+                    DWORD adj = (curC > minC) ? (curC - minC) : 0;
+                    *out_pct = ddc_scale_from_raw(adj, maxC - minC);
                     *out_max = 100;
                     return true;
                 }
@@ -1075,9 +1237,13 @@ static void process_ddc_continuous_locked(int mon_idx, HANDLE *io_phys, const wc
 
 static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
     (void)lpParam;
+    HRESULT hrCom = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool need_co_uninit = (hrCom == S_OK || hrCom == S_FALSE);
 
     while (!InterlockedCompareExchange(&g_workerStop, 0, 0)) {
-        WaitForSingleObject(g_hWriteEvent, 200);
+        if (!g_hWriteEvent || WaitForSingleObject(g_hWriteEvent, INFINITE) != WAIT_OBJECT_0) {
+            break;
+        }
         if (InterlockedCompareExchange(&g_workerStop, 0, 0)) break;
 
         for (int i = 0; i < MAX_APP_MONITORS; i++) {
@@ -1087,6 +1253,7 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
             int target_bri = 50;
             bool is_internal = false;
             bool has_phys = false;
+            bool use_hl_bri = false;
             HANDLE phys = NULL;
             wchar_t dev_name[256] = L"";
             wchar_t wmi_inst[256] = L"";
@@ -1111,6 +1278,7 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
             if (i < g_monitorCount) {
                 is_internal = g_monitors[i].is_internal;
                 has_phys = g_monitors[i].has_physical_handle;
+                use_hl_bri = g_monitors[i].use_high_level_bri;
                 phys = g_monitors[i].physical_handle;
                 wcsncpy(dev_name, g_monitors[i].device_name, 255);
                 wcsncpy(wmi_inst, g_monitors[i].wmi_instance_name, 255);
@@ -1170,24 +1338,39 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                         DWORD raw_hl = (max_bri > min_bri)
                             ? ((DWORD)min_bri + ddc_scale_to_raw(target_bri, (DWORD)(max_bri - min_bri)))
                             : (DWORD)target_bri;
-                        BOOL ok = SetVCPFeature(phys, 0x10, raw_vcp);
-                        DWORD err1 = ok ? 0 : GetLastError();
-                        DWORD err2 = 0;
-                        if (!ok) {
+                        BOOL ok = FALSE;
+                        DWORD err1 = 0, err2 = 0;
+                        if (use_hl_bri) {
                             ok = SetMonitorBrightness(phys, raw_hl);
                             err2 = ok ? 0 : GetLastError();
+                            if (!ok) {
+                                ok = SetVCPFeature(phys, 0x10, raw_vcp);
+                                err1 = ok ? 0 : GetLastError();
+                            }
+                        } else {
+                            ok = SetVCPFeature(phys, 0x10, raw_vcp);
+                            err1 = ok ? 0 : GetLastError();
+                            if (!ok) {
+                                ok = SetMonitorBrightness(phys, raw_hl);
+                                err2 = ok ? 0 : GetLastError();
+                            }
                         }
                         if (!ok) {
                             HANDLE fresh = NULL;
                             if (reacquire_physical_handle_locked(i, dev_name, phys_idx, has_phys, phys, gen, &fresh)) {
                                 phys = fresh;
-                                ok = SetVCPFeature(fresh, 0x10, raw_vcp);
-                                if (!ok) ok = SetMonitorBrightness(fresh, raw_hl);
+                                if (use_hl_bri) {
+                                    ok = SetMonitorBrightness(fresh, raw_hl);
+                                    if (!ok) ok = SetVCPFeature(fresh, 0x10, raw_vcp);
+                                } else {
+                                    ok = SetVCPFeature(fresh, 0x10, raw_vcp);
+                                    if (!ok) ok = SetMonitorBrightness(fresh, raw_hl);
+                                }
                                 daemon_log("BrightnessWorker: reacquired handle=%p retry=%d", fresh, ok);
                             }
                         }
                         daemon_log("BrightnessWorker: mon[%d] phys=%p target=%d raw=%lu ok=%d (err1=%lu err2=%lu)",
-                                   i, phys, target_bri, raw_vcp, ok, err1, err2);
+                                   i, phys, target_bri, use_hl_bri ? raw_hl : raw_vcp, ok, err1, err2);
                         Sleep(30);
                     }
                 }
@@ -1282,6 +1465,7 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
         }
     }
 
+    if (need_co_uninit) CoUninitialize();
     return 0;
 }
 
@@ -1293,7 +1477,9 @@ void brightness_init(HWND main_hwnd, AppSettings *settings) {
     InterlockedExchange(&g_workerStop, 0);
     brightness_refresh_monitors();
 
-    g_hWorkerThread = CreateThread(NULL, 0, BrightnessWorkerProc, NULL, 0, NULL);
+    if (g_hWriteEvent) {
+        g_hWorkerThread = CreateThread(NULL, 0, BrightnessWorkerProc, NULL, 0, NULL);
+    }
 }
 
 void brightness_cleanup(void) {
@@ -1358,7 +1544,7 @@ void brightness_set_direct(int index, int brightness) {
 
     char hw_id[128] = "";
     EnterCriticalSection(&g_cs);
-    if (index >= 0 && index < g_monitorCount) {
+    if (index >= 0 && index < g_monitorCount && g_monitors[index].supports_brightness) {
         g_monitors[index].current_brightness = brightness;
         g_targetBrightness[index] = brightness;
         g_pendingWrite[index] = true;
@@ -1381,6 +1567,7 @@ bool brightness_set_by_hardware_id(const char *hardware_id, int brightness) {
     char matched_id[128] = "";
     EnterCriticalSection(&g_cs);
     for (int i = 0; i < g_monitorCount; i++) {
+        if (!g_monitors[i].supports_brightness) continue;
         if (_stricmp(g_monitors[i].hardware_id, hardware_id) == 0 ||
             (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, hardware_id) == 0)) {
             g_monitors[i].current_brightness = brightness;
@@ -1438,6 +1625,7 @@ void brightness_adjust_feature(const char *target_id, int feature, int action, i
     bool match_all = (!target_id || !*target_id || _stricmp(target_id, "ALL") == 0);
 
     for (int i = 0; i < g_monitorCount; i++) {
+        if (!g_monitors[i].supports_brightness) continue;
         if (match_all ||
             _stricmp(g_monitors[i].hardware_id, target_id) == 0 ||
             (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_id) == 0)) {
@@ -1506,6 +1694,12 @@ static int compare_known_views(const void *a, const void *b) {
     if (va->is_connected != vb->is_connected) {
         return vb->is_connected ? 1 : -1;
     }
+    FILETIME fa, fb;
+    if (settings_parse_iso_to_filetime_utc(va->last_seen, &fa) &&
+        settings_parse_iso_to_filetime_utc(vb->last_seen, &fb)) {
+        LONG cmp = CompareFileTime(&fb, &fa);
+        if (cmp != 0) return (int)cmp;
+    }
     return strcmp(vb->last_seen, va->last_seen);
 }
 
@@ -1530,19 +1724,22 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
             KnownMonitorView *v = &out_list[out_count];
             memset(v, 0, sizeof(KnownMonitorView));
 
-            strncpy(v->hardware_id, km->hardware_id, sizeof(v->hardware_id) - 1);
-            strncpy(v->legacy_id, km->legacy_id, sizeof(v->legacy_id) - 1);
+            settings_copy_str(v->hardware_id, sizeof(v->hardware_id), km->hardware_id);
+            settings_copy_str(v->legacy_id, sizeof(v->legacy_id), km->legacy_id);
             utf8_to_wide(km->device_name, v->device_name, 256);
             utf8_to_wide(km->system_model_name, v->system_model_name, 128);
             utf8_to_wide(km->nickname, v->nickname, 64);
             v->is_internal = km->is_internal;
-            strncpy(v->last_seen, km->last_seen, sizeof(v->last_seen) - 1);
+            settings_copy_str(v->last_seen, sizeof(v->last_seen), km->last_seen);
+            v->custom_diagonal_inches = km->custom_diagonal_inches;
 
             for (int m = 0; m < live_count; m++) {
                 if (_stricmp(live[m].hardware_id, km->hardware_id) == 0 ||
                     (!km->is_internal && live[m].legacy_id[0] && _stricmp(live[m].legacy_id, km->hardware_id) == 0)) {
                     v->is_connected = true;
+                    v->supports_brightness = live[m].supports_brightness;
                     v->current_brightness = live[m].current_brightness;
+                    v->auto_diagonal_inches = live[m].auto_diagonal_inches;
                     break;
                 }
             }
@@ -1577,7 +1774,9 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
             wcsncpy(v->display_name, live[m].display_name, 127);
             v->is_internal = live[m].is_internal;
             v->is_connected = true;
+            v->supports_brightness = live[m].supports_brightness;
             v->current_brightness = live[m].current_brightness;
+            v->auto_diagonal_inches = live[m].auto_diagonal_inches;
         }
     }
 
@@ -1620,13 +1819,16 @@ bool brightness_set_nickname(const char *hardware_id, const wchar_t *nickname) {
     }
     settings_unlock();
 
+    wchar_t canon[64];
+    utf8_to_wide(nick_utf8, canon, 64);
+
     EnterCriticalSection(&g_cs);
     for (int m = 0; m < g_monitorCount; m++) {
         if (_stricmp(g_monitors[m].hardware_id, hardware_id) == 0) {
-            wcsncpy(g_monitors[m].nickname, start, 63);
+            wcsncpy(g_monitors[m].nickname, canon, 63);
             g_monitors[m].nickname[63] = L'\0';
             wcsncpy(g_monitors[m].display_name,
-                    start[0] ? start : g_monitors[m].model_name, 127);
+                    canon[0] ? canon : g_monitors[m].model_name, 127);
             g_monitors[m].display_name[127] = L'\0';
             break;
         }
@@ -1660,4 +1862,115 @@ bool brightness_forget_monitor(const char *hardware_id) {
         settings_save_locked(g_settings);
     }
     return removed;
+}
+
+bool brightness_set_custom_diagonal(const char *hardware_id, double custom_inches) {
+    if (!hardware_id || !*hardware_id || !g_settings) return false;
+    if (!isfinite(custom_inches) || custom_inches < 0.0) custom_inches = 0.0;
+    if (custom_inches > 200.0) custom_inches = 200.0;
+
+    bool changed = false;
+    settings_lock();
+    for (int k = 0; k < g_settings->known_monitor_count; k++) {
+        KnownMonitorEntry *km = &g_settings->known_monitors[k];
+        if (_stricmp(km->hardware_id, hardware_id) == 0) {
+            if (fabs(km->custom_diagonal_inches - custom_inches) > 0.01) {
+                km->custom_diagonal_inches = custom_inches;
+                changed = true;
+            }
+            break;
+        }
+    }
+    settings_unlock();
+    return changed;
+}
+
+double brightness_find_custom_diagonal_for_ids(const AppSettings *settings,
+                                             const char *hw_id, const char *legacy_id, const char *edid_model) {
+    if (!settings) return 0.0;
+
+    /* 1. Exact hardware_id match (handles MON_..., WMI_..., or legacy PHY_...) */
+    if (hw_id && hw_id[0]) {
+        for (int k = 0; k < settings->known_monitor_count; k++) {
+            const KnownMonitorEntry *km = &settings->known_monitors[k];
+            if (km->hardware_id[0] && _stricmp(km->hardware_id, hw_id) == 0) {
+                return km->custom_diagonal_inches;
+            }
+        }
+    }
+
+    /* 2. Internal panel match by extracted EDID model when caller resolved device before WMI ID */
+    if (edid_model && edid_model[0]) {
+        for (int k = 0; k < settings->known_monitor_count; k++) {
+            const KnownMonitorEntry *km = &settings->known_monitors[k];
+            if (!km->is_internal) continue;
+            char km_edid[32];
+            extract_edid_model_a(km->device_name, km_edid, sizeof(km_edid));
+            if (km_edid[0] && _stricmp(km_edid, edid_model) == 0) {
+                return km->custom_diagonal_inches;
+            }
+        }
+    }
+
+    /* 3. Legacy port fallback only for saved entries lacking a stable MON_/WMI_ ID */
+    if (legacy_id && legacy_id[0]) {
+        for (int k = 0; k < settings->known_monitor_count; k++) {
+            const KnownMonitorEntry *km = &settings->known_monitors[k];
+            bool km_stable = (_strnicmp(km->hardware_id, "MON_", 4) == 0 ||
+                              _strnicmp(km->hardware_id, "WMI_", 4) == 0);
+            if (!km_stable &&
+                (_stricmp(km->hardware_id, legacy_id) == 0 ||
+                 (km->legacy_id[0] && _stricmp(km->legacy_id, legacy_id) == 0))) {
+                return km->custom_diagonal_inches;
+            }
+        }
+    }
+    return 0.0;
+}
+
+double brightness_get_custom_diagonal_for_device(const wchar_t *display_device) {
+    if (!display_device || !*display_device || !g_settings) return 0.0;
+    ensure_bri_locks();
+
+    char hw_id[128] = "";
+    char legacy_id[128] = "";
+    char edid_model[32] = "";
+
+    /* Fast path: reuse cached live monitor mapping populated during refresh */
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < g_monitorCount; i++) {
+        if (g_monitors[i].desktop_device[0] &&
+            _wcsicmp(g_monitors[i].desktop_device, display_device) == 0) {
+            settings_copy_str(hw_id, sizeof(hw_id), g_monitors[i].hardware_id);
+            settings_copy_str(legacy_id, sizeof(legacy_id), g_monitors[i].legacy_id);
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+
+    if (!hw_id[0]) {
+        DISPLAY_DEVICEW dd;
+        wchar_t stable_id[256] = L"";
+        if (get_nth_active_monitor_device(display_device, 0, &dd)) {
+            wcsncpy(stable_id, dd.DeviceID, 255);
+            extract_edid_model_w(stable_id, edid_model, sizeof(edid_model));
+        }
+        char san_stable[120];
+        sanitize_id_w(stable_id, san_stable, sizeof(san_stable));
+        char san_dev[64];
+        sanitize_id_w(display_device, san_dev, sizeof(san_dev));
+        if (san_stable[0]) {
+            snprintf(hw_id, sizeof(hw_id), "MON_%s", san_stable);
+        } else if (san_dev[0]) {
+            snprintf(hw_id, sizeof(hw_id), "PHY_%s_0", san_dev);
+        }
+        if (san_dev[0]) {
+            snprintf(legacy_id, sizeof(legacy_id), "PHY_%s_0", san_dev);
+        }
+    }
+
+    settings_lock();
+    double custom = brightness_find_custom_diagonal_for_ids(g_settings, hw_id, legacy_id, edid_model);
+    settings_unlock();
+    return custom;
 }

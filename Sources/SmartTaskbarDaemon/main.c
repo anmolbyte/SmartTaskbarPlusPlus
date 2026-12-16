@@ -23,7 +23,8 @@
 #define IDT_UPDATE_PERIODIC_TIMER 3
 #define IDT_UPDATE_PENDING_TIMER  4
 
-#define ENGINE_ACTIVE_MS          125
+#define ENGINE_FAST_MS            100
+#define ENGINE_STEADY_MS          250
 #define MAX_LOG_FILE_BYTES        (256 * 1024)
 
 #ifndef WM_WTSSESSION_CHANGE
@@ -118,7 +119,10 @@ static void sync_engine_timer(HWND hwnd) {
     bool auto_enabled = (g_settings.auto_mode == AUTO_MODE_AUTO);
     settings_unlock();
 
-    UINT desired = (auto_enabled && !g_sessionLocked && !g_systemSuspended) ? ENGINE_ACTIVE_MS : 0;
+    UINT desired = 0;
+    if (auto_enabled && !g_sessionLocked && !g_systemSuspended) {
+        desired = taskbar_engine_needs_fast_tick() ? ENGINE_FAST_MS : ENGINE_STEADY_MS;
+    }
     if (desired == g_engineTimerMs) return;
 
     if (desired == 0) {
@@ -135,6 +139,7 @@ static void CALLBACK win_event_proc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
     (void)hHook; (void)event; (void)hwnd; (void)idObject; (void)idChild;
     (void)dwEventThread; (void)dwmsEventTime;
     taskbar_engine_on_shell_event();
+    if (g_hMainWnd) sync_engine_timer(g_hMainWnd);
 }
 
 static void install_shell_hooks(HWND hwnd) {
@@ -208,6 +213,10 @@ static void cleanup_all(HWND hwnd) {
 
     settings_ui_cleanup();
     updater_cleanup();
+    MSG pendMsg;
+    while (PeekMessageW(&pendMsg, NULL, WM_APP_UPDATE_RESULT, WM_APP_UPDATE_RESULT, PM_REMOVE)) {
+        free((void *)pendMsg.lParam);
+    }
     hotkeys_cleanup();
     flyout_cleanup();
     brightness_cleanup();
@@ -376,6 +385,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
             MAGCOLOREFFECT eff;
             settings_lock();
+            AutoModeType prevMode = g_settings.auto_mode;
             g_settings = *loaded;
             bool negEnabled = g_settings.is_negative_enabled;
             AutoModeType mode = g_settings.auto_mode;
@@ -388,7 +398,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             if (negEnabled) mag_apply_matrix(&eff);
             else mag_restore_default();
 
-            if (mode == AUTO_MODE_NONE) taskbar_engine_restore(true);
+            if (prevMode != AUTO_MODE_NONE && mode == AUTO_MODE_NONE) {
+                taskbar_engine_restore(true);
+            }
+            flyout_hide();
             taskbar_engine_invalidate_cache();
             brightness_refresh_monitors();
             hotkeys_reload();
@@ -407,6 +420,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_DISPLAYCHANGE:
+            flyout_hide();
             taskbar_engine_invalidate_cache();
             brightness_refresh_monitors();
             hotkeys_reload();
@@ -440,11 +454,65 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 
+static void crash_append_str(char *dst, size_t cap, size_t *pos, const char *s) {
+    while (*s && *pos + 1 < cap) {
+        dst[(*pos)++] = *s++;
+    }
+}
+
+static void crash_append_hex(char *dst, size_t cap, size_t *pos, ULONG_PTR val, int nibbles) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (int i = nibbles - 1; i >= 0 && *pos + 1 < cap; i--) {
+        dst[(*pos)++] = hex[(val >> (i * 4)) & 0xFU];
+    }
+}
+
 static LONG WINAPI unhandled_exception_handler(EXCEPTION_POINTERS *pExceptionInfo) {
-    daemon_log_error("CRASH: Unhandled Exception Code 0x%08X at address %p",
-                     pExceptionInfo->ExceptionRecord->ExceptionCode,
-                     pExceptionInfo->ExceptionRecord->ExceptionAddress);
+    /* Avoid acquiring g_logCs or CRT stdio/heap on crash */
+    if (g_logPath[0] && pExceptionInfo && pExceptionInfo->ExceptionRecord) {
+        HANDLE hFile = CreateFileW(g_logPath, FILE_APPEND_DATA,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            char line[160];
+            size_t pos = 0;
+            crash_append_str(line, sizeof(line), &pos, "CRASH: Unhandled Exception Code 0x");
+            crash_append_hex(line, sizeof(line), &pos, pExceptionInfo->ExceptionRecord->ExceptionCode, 8);
+            crash_append_str(line, sizeof(line), &pos, " at 0x");
+            crash_append_hex(line, sizeof(line), &pos,
+                             (ULONG_PTR)pExceptionInfo->ExceptionRecord->ExceptionAddress,
+                             (int)(sizeof(void *) * 2));
+            crash_append_str(line, sizeof(line), &pos, "\r\n");
+            DWORD written = 0;
+            WriteFile(hFile, line, (DWORD)pos, &written, NULL);
+            CloseHandle(hFile);
+        }
+    }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static bool cmdline_has_flag(LPCWSTR cmdLine, LPCWSTR flag) {
+    if (!cmdLine || !flag || !*flag) return false;
+    size_t flen = wcslen(flag);
+    const wchar_t *p = cmdLine;
+    while (*p) {
+        while (*p == L' ' || *p == L'\t') p++;
+        if (!*p) break;
+        const wchar_t *start = p;
+        if (*p == L'\"') {
+            p++;
+            start = p;
+            while (*p && *p != L'\"') p++;
+            size_t tlen = (size_t)(p - start);
+            if (tlen == flen && _wcsnicmp(start, flag, flen) == 0) return true;
+            if (*p == L'\"') p++;
+        } else {
+            while (*p && *p != L' ' && *p != L'\t') p++;
+            size_t tlen = (size_t)(p - start);
+            if (tlen == flen && _wcsnicmp(start, flag, flen) == 0) return true;
+        }
+    }
+    return false;
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nShowCmd) {
@@ -456,9 +524,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
     daemon_log("wWinMain: starting SmartTaskbar++ v%s", APP_VERSION_A);
 
-    bool is_silent = (lpCmdLine && (wcsstr(lpCmdLine, L"--startup") ||
-                                    wcsstr(lpCmdLine, L"--silent") ||
-                                    wcsstr(lpCmdLine, L"--background")));
+    bool is_silent = (cmdline_has_flag(lpCmdLine, L"--startup") ||
+                      cmdline_has_flag(lpCmdLine, L"--silent") ||
+                      cmdline_has_flag(lpCmdLine, L"--background"));
 
     /* 1. Single Instance Check */
     g_hDaemonMutex = CreateMutexW(NULL, TRUE, DAEMON_MUTEX_NAME);
@@ -532,7 +600,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     sync_engine_timer(hwnd);
 
     /* Open Settings on cold start unless launched silently, or if --settings is explicitly passed */
-    if (!is_silent || (lpCmdLine && wcsstr(lpCmdLine, L"--settings"))) {
+    if (!is_silent || cmdline_has_flag(lpCmdLine, L"--settings")) {
         settings_ui_show(hwnd);
     }
 
@@ -558,6 +626,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         DispatchMessageW(&msg);
     }
     daemon_log("wWinMain: message loop exited with code %d", (int)msg.wParam);
+    cleanup_all(hwnd);
 
     /* 8. Release Mutex & COM */
     if (g_hDaemonMutex) {

@@ -2,6 +2,8 @@
 #include "json_util.h"
 #include <math.h>
 #include <ctype.h>
+#include <locale.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -181,7 +183,10 @@ static bool parse_hex4(const char *p, unsigned int *out) {
     return true;
 }
 
-static void append_utf8(char **buf, size_t *len, size_t *cap, unsigned int cp) {
+static bool append_utf8(char **buf, size_t *len, size_t *cap, unsigned int cp) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        return false;
+    }
     char tmp[4];
     size_t n = 0;
     if (cp <= 0x7F) {
@@ -196,23 +201,32 @@ static void append_utf8(char **buf, size_t *len, size_t *cap, unsigned int cp) {
         tmp[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
         tmp[2] = (char)(0x80 | (cp & 0x3F));
         n = 3;
-    } else if (cp <= 0x10FFFF) {
+    } else {
         tmp[0] = (char)(0xF0 | ((cp >> 18) & 0x07));
         tmp[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
         tmp[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
         tmp[3] = (char)(0x80 | (cp & 0x3F));
         n = 4;
     }
-    if (*len + n + 1 > *cap) {
-        size_t nc = *cap ? *cap * 2 : 64;
-        while (nc < *len + n + 1) nc *= 2;
+    if (*len > SIZE_MAX - n - 1) return false;
+    size_t needed = *len + n + 1;
+    if (needed > *cap) {
+        size_t nc = *cap ? *cap : 64;
+        while (nc < needed) {
+            if (nc > SIZE_MAX / 2) {
+                nc = needed;
+                break;
+            }
+            nc *= 2;
+        }
         char *nb = (char *)realloc(*buf, nc);
-        if (!nb) return;
+        if (!nb) return false;
         *buf = nb;
         *cap = nc;
     }
     memcpy(*buf + *len, tmp, n);
     *len += n;
+    return true;
 }
 
 static char *parse_raw_string(Parser *ps) {
@@ -237,23 +251,24 @@ static char *parse_raw_string(Parser *ps) {
                 free(buf);
                 return NULL;
             }
+            unsigned int cp = 0;
             if (esc == '\"' || esc == '\\' || esc == '/') {
-                append_utf8(&buf, &len, &cap, (unsigned char)esc);
+                cp = (unsigned char)esc;
                 ps->p++;
             } else if (esc == 'b') {
-                append_utf8(&buf, &len, &cap, '\b');
+                cp = '\b';
                 ps->p++;
             } else if (esc == 'f') {
-                append_utf8(&buf, &len, &cap, '\f');
+                cp = '\f';
                 ps->p++;
             } else if (esc == 'n') {
-                append_utf8(&buf, &len, &cap, '\n');
+                cp = '\n';
                 ps->p++;
             } else if (esc == 'r') {
-                append_utf8(&buf, &len, &cap, '\r');
+                cp = '\r';
                 ps->p++;
             } else if (esc == 't') {
-                append_utf8(&buf, &len, &cap, '\t');
+                cp = '\t';
                 ps->p++;
             } else if (esc == 'u') {
                 unsigned int u1 = 0;
@@ -262,20 +277,37 @@ static char *parse_raw_string(Parser *ps) {
                     return NULL;
                 }
                 ps->p += 5;
-                if (u1 >= 0xD800 && u1 <= 0xDBFF && ps->p[0] == '\\' && ps->p[1] == 'u') {
-                    unsigned int u2 = 0;
-                    if (parse_hex4(ps->p + 2, &u2) && u2 >= 0xDC00 && u2 <= 0xDFFF) {
-                        u1 = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
-                        ps->p += 6;
+                if (u1 >= 0xD800 && u1 <= 0xDBFF) {
+                    if (ps->p[0] != '\\' || ps->p[1] != 'u') {
+                        free(buf);
+                        return NULL;
                     }
+                    unsigned int u2 = 0;
+                    if (!parse_hex4(ps->p + 2, &u2) || u2 < 0xDC00 || u2 > 0xDFFF) {
+                        free(buf);
+                        return NULL;
+                    }
+                    u1 = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
+                    ps->p += 6;
+                } else if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+                    free(buf);
+                    return NULL;
                 }
-                append_utf8(&buf, &len, &cap, u1);
+                cp = u1;
             } else {
-                append_utf8(&buf, &len, &cap, (unsigned char)esc);
-                ps->p++;
+                free(buf);
+                return NULL;
+            }
+            if (!append_utf8(&buf, &len, &cap, cp)) {
+                free(buf);
+                return NULL;
             }
         } else {
             if (len + 2 > cap) {
+                if (cap > SIZE_MAX / 2) {
+                    free(buf);
+                    return NULL;
+                }
                 size_t nc = cap * 2;
                 char *nb = (char *)realloc(buf, nc);
                 if (!nb) {
@@ -429,11 +461,52 @@ static JsonValue *parse_value(Parser *ps) {
         ps->p += 4;
         res = json_new_null();
     } else if (c == '-' || (c >= '0' && c <= '9')) {
+        const char *start = ps->p;
+        const char *q = start;
+        if (*q == '-') q++;
+        if (*q == '0') {
+            q++;
+            if (*q >= '0' && *q <= '9') { ps->depth--; return NULL; }
+        } else if (*q >= '1' && *q <= '9') {
+            while (*q >= '0' && *q <= '9') q++;
+        } else {
+            ps->depth--;
+            return NULL;
+        }
+        const char *dot_pos = NULL;
+        if (*q == '.') {
+            dot_pos = q++;
+            if (*q < '0' || *q > '9') { ps->depth--; return NULL; }
+            while (*q >= '0' && *q <= '9') q++;
+        }
+        if (*q == 'e' || *q == 'E') {
+            q++;
+            if (*q == '+' || *q == '-') q++;
+            if (*q < '0' || *q > '9') { ps->depth--; return NULL; }
+            while (*q >= '0' && *q <= '9') q++;
+        }
+
+        size_t num_len = (size_t)(q - start);
+        const struct lconv *lc = localeconv();
+        char dec_pt = (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point[0] : '.';
+        double d = 0.0;
         char *endptr = NULL;
-        double d = strtod(ps->p, &endptr);
-        if (endptr != ps->p && isfinite(d)) {
-            ps->p = endptr;
-            res = json_new_number(d);
+        if (dec_pt == '.' || !dot_pos || num_len >= 128) {
+            d = strtod(start, &endptr);
+            if (endptr == q && isfinite(d)) {
+                ps->p = q;
+                res = json_new_number(d);
+            }
+        } else {
+            char tmp_num[128];
+            memcpy(tmp_num, start, num_len);
+            tmp_num[num_len] = '\0';
+            tmp_num[(size_t)(dot_pos - start)] = dec_pt;
+            d = strtod(tmp_num, &endptr);
+            if (endptr == tmp_num + num_len && isfinite(d)) {
+                ps->p = q;
+                res = json_new_number(d);
+            }
         }
     }
 
@@ -471,9 +544,20 @@ typedef struct {
 
 static void sb_append_n(StrBuf *sb, const char *s, size_t n) {
     if (sb->err || n == 0) return;
-    if (sb->len + n + 1 > sb->cap) {
-        size_t nc = sb->cap ? sb->cap * 2 : 256;
-        while (nc < sb->len + n + 1) nc *= 2;
+    if (n > SIZE_MAX - sb->len - 1) {
+        sb->err = true;
+        return;
+    }
+    size_t needed = sb->len + n + 1;
+    if (needed > sb->cap) {
+        size_t nc = sb->cap ? sb->cap : 256;
+        while (nc < needed) {
+            if (nc > SIZE_MAX / 2) {
+                nc = needed;
+                break;
+            }
+            nc *= 2;
+        }
         char *nb = (char *)realloc(sb->buf, nc);
         if (!nb) {
             sb->err = true;
@@ -536,11 +620,21 @@ static void serialize_val(StrBuf *sb, const JsonValue *v, int level, bool pretty
             double d = v->u.num_val;
             if (!isfinite(d)) {
                 sb_append(sb, "null");
-            } else if (d == (double)(long long)d && d >= -1e15 && d <= 1e15) {
+            } else if (d >= -1e15 && d <= 1e15 && d == (double)(long long)d) {
                 snprintf(num, sizeof(num), "%lld", (long long)d);
                 sb_append(sb, num);
             } else {
                 snprintf(num, sizeof(num), "%.15g", d);
+                const struct lconv *lc = localeconv();
+                char dec_pt = (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point[0] : '.';
+                if (dec_pt != '.') {
+                    for (char *p = num; *p; p++) {
+                        if (*p == dec_pt) {
+                            *p = '.';
+                            break;
+                        }
+                    }
+                }
                 sb_append(sb, num);
             }
             break;
