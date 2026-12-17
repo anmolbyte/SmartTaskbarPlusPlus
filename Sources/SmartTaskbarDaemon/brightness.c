@@ -20,6 +20,7 @@
 void flyout_update_values(void);
 void settings_ui_on_brightness_changed(const char *hardware_id, int brightness);
 void daemon_log(const char *fmt, ...);
+void daemon_log_error(const char *fmt, ...);
 
 static HWND g_mainHwnd = NULL;
 static AppSettings *g_settings = NULL;
@@ -910,113 +911,285 @@ void brightness_refresh_monitors(void) {
     LeaveCriticalSection(&g_refreshLock);
 }
 
-static void set_wmi_brightness_val(const wchar_t *target_instance, int val) {
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    bool need_uninit = (hr == S_OK || hr == S_FALSE);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return;
+typedef struct {
+    IWbemServices *pSvc;
+    IWbemClassObject *pInParamsDef;
+    BSTR bstrMethod;
+    BSTR bstrPath;
+    wchar_t cached_instance[256];
+    LONG cached_gen;
+} WmiWorkerCache;
 
-    IWbemLocator *pLoc = NULL;
-    hr = CoCreateInstance(&CLSID_WbemLocator, 0, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (LPVOID *)&pLoc);
-    if (!SUCCEEDED(hr) || !pLoc) {
-        if (need_uninit) CoUninitialize();
-        return;
+static void wmi_cache_reset(WmiWorkerCache *c) {
+    if (!c) return;
+    if (c->bstrPath) {
+        SysFreeString(c->bstrPath);
+        c->bstrPath = NULL;
+    }
+    if (c->bstrMethod) {
+        SysFreeString(c->bstrMethod);
+        c->bstrMethod = NULL;
+    }
+    if (c->pInParamsDef) {
+        IWbemClassObject_Release(c->pInParamsDef);
+        c->pInParamsDef = NULL;
+    }
+    if (c->pSvc) {
+        IWbemServices_Release(c->pSvc);
+        c->pSvc = NULL;
+    }
+    c->cached_instance[0] = L'\0';
+    c->cached_gen = 0;
+}
+
+static bool wmi_cache_ensure(WmiWorkerCache *c, const wchar_t *target_instance, LONG gen, bool log_errors) {
+    if (!c) return false;
+    const wchar_t *want_inst = (target_instance && target_instance[0]) ? target_instance : L"";
+
+    if (c->pSvc && c->cached_gen != gen) {
+        wmi_cache_reset(c);
     }
 
-    BSTR bstrNamespace = SysAllocString(L"ROOT\\WMI");
-    IWbemServices *pSvc = NULL;
-    hr = IWbemLocator_ConnectServer(pLoc, bstrNamespace, NULL, NULL, 0, 0, 0, 0, &pSvc);
-    SysFreeString(bstrNamespace);
+    if (c->pSvc && c->pInParamsDef && c->bstrMethod && c->bstrPath &&
+        _wcsicmp(c->cached_instance, want_inst) == 0) {
+        return true;
+    }
 
-    if (SUCCEEDED(hr) && pSvc) {
+    if (!c->pSvc || !c->pInParamsDef || !c->bstrMethod) {
+        wmi_cache_reset(c);
+
+        IWbemLocator *pLoc = NULL;
+        HRESULT hr = CoCreateInstance(&CLSID_WbemLocator, 0, CLSCTX_INPROC_SERVER,
+                                      &IID_IWbemLocator, (LPVOID *)&pLoc);
+        if (FAILED(hr) || !pLoc) {
+            if (log_errors) {
+                daemon_log_error("set_wmi_brightness_val: CoCreateInstance(WbemLocator) failed hr=0x%08lX",
+                                 (unsigned long)hr);
+            }
+            return false;
+        }
+
+        BSTR bstrNamespace = SysAllocString(L"ROOT\\WMI");
+        IWbemServices *pSvc = NULL;
+        if (!bstrNamespace) {
+            IWbemLocator_Release(pLoc);
+            return false;
+        }
+        hr = IWbemLocator_ConnectServer(pLoc, bstrNamespace, NULL, NULL, 0, 0, 0, 0, &pSvc);
+        SysFreeString(bstrNamespace);
+        IWbemLocator_Release(pLoc);
+
+        if (FAILED(hr) || !pSvc) {
+            if (log_errors) {
+                daemon_log_error("set_wmi_brightness_val: ConnectServer(ROOT\\WMI) failed hr=0x%08lX",
+                                 (unsigned long)hr);
+            }
+            return false;
+        }
+
         CoSetProxyBlanket((IUnknown *)pSvc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL,
                           RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
 
-        BSTR bstrQuery = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessMethods");
-        BSTR bstrWQL = SysAllocString(L"WQL");
-        IEnumWbemClassObject *pEnum = NULL;
-        hr = IWbemServices_ExecQuery(pSvc, bstrWQL, bstrQuery,
-                                     WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &pEnum);
-        SysFreeString(bstrQuery);
-        SysFreeString(bstrWQL);
-
-        if (SUCCEEDED(hr) && pEnum) {
-            IWbemClassObject *pObj = NULL;
-            IWbemClassObject *pBestObj = NULL;
-            ULONG uRet = 0;
-            while (IEnumWbemClassObject_Next(pEnum, WBEM_INFINITE, 1, &pObj, &uRet) == S_OK && uRet == 1) {
-                if (target_instance && target_instance[0]) {
-                    VARIANT vtInst;
-                    VariantInit(&vtInst);
-                    IWbemClassObject_Get(pObj, L"InstanceName", 0, &vtInst, 0, 0);
-                    bool matched = (vtInst.vt == VT_BSTR && vtInst.bstrVal &&
-                                    _wcsicmp(vtInst.bstrVal, target_instance) == 0);
-                    VariantClear(&vtInst);
-                    if (matched) {
-                        if (pBestObj) IWbemClassObject_Release(pBestObj);
-                        pBestObj = pObj;
-                        break;
-                    }
-                    IWbemClassObject_Release(pObj);
-                } else if (!pBestObj) {
-                    pBestObj = pObj;
-                } else {
-                    IWbemClassObject_Release(pObj);
-                }
-            }
-            if (pBestObj) {
-                IWbemClassObject *pClass = NULL;
-                BSTR bstrClassName = SysAllocString(L"WmiMonitorBrightnessMethods");
-                IWbemServices_GetObject(pSvc, bstrClassName, 0, NULL, &pClass, NULL);
-                SysFreeString(bstrClassName);
-
-                if (pClass) {
-                    IWbemClassObject *pInParamsDef = NULL;
-                    BSTR bstrMethod = SysAllocString(L"WmiSetBrightness");
-                    IWbemClassObject_GetMethod(pClass, bstrMethod, 0, &pInParamsDef, NULL);
-
-                    if (pInParamsDef) {
-                        IWbemClassObject *pInParams = NULL;
-                        IWbemClassObject_SpawnInstance(pInParamsDef, 0, &pInParams);
-
-                        if (pInParams) {
-                            VARIANT vTimeout, vBright;
-                            VariantInit(&vTimeout);
-                            vTimeout.vt = VT_UI4;
-                            vTimeout.ulVal = 1;
-
-                            VariantInit(&vBright);
-                            vBright.vt = VT_UI1;
-                            vBright.bVal = (BYTE)val;
-
-                            IWbemClassObject_Put(pInParams, L"Timeout", 0, &vTimeout, 0);
-                            IWbemClassObject_Put(pInParams, L"Brightness", 0, &vBright, 0);
-
-                            VARIANT vPath;
-                            VariantInit(&vPath);
-                            IWbemClassObject_Get(pBestObj, L"__PATH", 0, &vPath, 0, 0);
-
-                            if (vPath.vt == VT_BSTR && vPath.bstrVal) {
-                                IWbemServices_ExecMethod(pSvc, vPath.bstrVal, bstrMethod, 0, NULL, pInParams, NULL, NULL);
-                            }
-
-                            VariantClear(&vPath);
-                            VariantClear(&vTimeout);
-                            VariantClear(&vBright);
-                            IWbemClassObject_Release(pInParams);
-                        }
-                        IWbemClassObject_Release(pInParamsDef);
-                    }
-                    SysFreeString(bstrMethod);
-                    IWbemClassObject_Release(pClass);
-                }
-                IWbemClassObject_Release(pBestObj);
-            }
-            IEnumWbemClassObject_Release(pEnum);
+        BSTR bstrClassName = SysAllocString(L"WmiMonitorBrightnessMethods");
+        IWbemClassObject *pClass = NULL;
+        if (!bstrClassName) {
+            IWbemServices_Release(pSvc);
+            return false;
         }
-        IWbemServices_Release(pSvc);
+        hr = IWbemServices_GetObject(pSvc, bstrClassName, 0, NULL, &pClass, NULL);
+        SysFreeString(bstrClassName);
+
+        if (FAILED(hr) || !pClass) {
+            if (log_errors) {
+                daemon_log_error("set_wmi_brightness_val: GetObject(WmiMonitorBrightnessMethods) failed hr=0x%08lX",
+                                 (unsigned long)hr);
+            }
+            IWbemServices_Release(pSvc);
+            return false;
+        }
+
+        BSTR bstrMethod = SysAllocString(L"WmiSetBrightness");
+        IWbemClassObject *pInParamsDef = NULL;
+        if (!bstrMethod) {
+            IWbemClassObject_Release(pClass);
+            IWbemServices_Release(pSvc);
+            return false;
+        }
+        hr = IWbemClassObject_GetMethod(pClass, bstrMethod, 0, &pInParamsDef, NULL);
+        IWbemClassObject_Release(pClass);
+
+        if (FAILED(hr) || !pInParamsDef) {
+            if (log_errors) {
+                daemon_log_error("set_wmi_brightness_val: GetMethod(WmiSetBrightness) failed hr=0x%08lX",
+                                 (unsigned long)hr);
+            }
+            SysFreeString(bstrMethod);
+            IWbemServices_Release(pSvc);
+            return false;
+        }
+
+        c->pSvc = pSvc;
+        c->pInParamsDef = pInParamsDef;
+        c->bstrMethod = bstrMethod;
+        c->cached_gen = gen;
     }
-    IWbemLocator_Release(pLoc);
-    if (need_uninit) CoUninitialize();
+
+    if (c->bstrPath) {
+        SysFreeString(c->bstrPath);
+        c->bstrPath = NULL;
+    }
+    c->cached_instance[0] = L'\0';
+
+    BSTR bstrQuery = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessMethods");
+    BSTR bstrWQL = SysAllocString(L"WQL");
+    if (!bstrQuery || !bstrWQL) {
+        if (bstrQuery) SysFreeString(bstrQuery);
+        if (bstrWQL) SysFreeString(bstrWQL);
+        return false;
+    }
+
+    IEnumWbemClassObject *pEnum = NULL;
+    HRESULT hr = IWbemServices_ExecQuery(c->pSvc, bstrWQL, bstrQuery,
+                                         WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &pEnum);
+    SysFreeString(bstrQuery);
+    SysFreeString(bstrWQL);
+
+    if (FAILED(hr) || !pEnum) {
+        if (log_errors) {
+            daemon_log_error("set_wmi_brightness_val: ExecQuery(WmiMonitorBrightnessMethods) failed hr=0x%08lX",
+                             (unsigned long)hr);
+        }
+        return false;
+    }
+
+    IWbemClassObject *pObj = NULL;
+    IWbemClassObject *pBestObj = NULL;
+    ULONG uRet = 0;
+    while (IEnumWbemClassObject_Next(pEnum, WBEM_INFINITE, 1, &pObj, &uRet) == S_OK && uRet == 1) {
+        if (want_inst[0]) {
+            VARIANT vtInst;
+            VariantInit(&vtInst);
+            IWbemClassObject_Get(pObj, L"InstanceName", 0, &vtInst, 0, 0);
+            bool matched = (vtInst.vt == VT_BSTR && vtInst.bstrVal &&
+                            _wcsicmp(vtInst.bstrVal, want_inst) == 0);
+            VariantClear(&vtInst);
+            if (matched) {
+                if (pBestObj) IWbemClassObject_Release(pBestObj);
+                pBestObj = pObj;
+                break;
+            }
+            if (!pBestObj) {
+                pBestObj = pObj;
+            } else {
+                IWbemClassObject_Release(pObj);
+            }
+        } else if (!pBestObj) {
+            pBestObj = pObj;
+        } else {
+            IWbemClassObject_Release(pObj);
+        }
+    }
+    IEnumWbemClassObject_Release(pEnum);
+
+    if (!pBestObj) {
+        if (log_errors) {
+            daemon_log_error("set_wmi_brightness_val: no WmiMonitorBrightnessMethods instance found");
+        }
+        return false;
+    }
+
+    VARIANT vPath;
+    VariantInit(&vPath);
+    hr = IWbemClassObject_Get(pBestObj, L"__PATH", 0, &vPath, 0, 0);
+    IWbemClassObject_Release(pBestObj);
+
+    if (FAILED(hr) || vPath.vt != VT_BSTR || !vPath.bstrVal) {
+        if (log_errors) {
+            daemon_log_error("set_wmi_brightness_val: failed to read __PATH hr=0x%08lX vt=%u",
+                             (unsigned long)hr, (unsigned int)vPath.vt);
+        }
+        VariantClear(&vPath);
+        return false;
+    }
+
+    c->bstrPath = SysAllocString(vPath.bstrVal);
+    VariantClear(&vPath);
+    if (!c->bstrPath) {
+        return false;
+    }
+
+    wcsncpy(c->cached_instance, want_inst, 255);
+    c->cached_instance[255] = L'\0';
+    c->cached_gen = gen;
+    return true;
+}
+
+static void set_wmi_brightness_val(WmiWorkerCache *cache, const wchar_t *target_instance, LONG gen, int val) {
+    if (!cache) return;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool reusing = (cache->pSvc != NULL && cache->cached_gen == gen);
+        bool log_errors = (!reusing || attempt > 0);
+
+        if (!wmi_cache_ensure(cache, target_instance, gen, log_errors)) {
+            wmi_cache_reset(cache);
+            if (attempt == 0 && reusing) {
+                continue;
+            }
+            return;
+        }
+
+        IWbemClassObject *pInParams = NULL;
+        HRESULT hrSpawn = IWbemClassObject_SpawnInstance(cache->pInParamsDef, 0, &pInParams);
+        if (FAILED(hrSpawn) || !pInParams) {
+            wmi_cache_reset(cache);
+            if (attempt == 0 && reusing) {
+                continue;
+            }
+            daemon_log_error("set_wmi_brightness_val: SpawnInstance failed hr=0x%08lX",
+                             (unsigned long)hrSpawn);
+            return;
+        }
+
+        VARIANT vTimeout, vBright;
+        VariantInit(&vTimeout);
+        vTimeout.vt = VT_I4;
+        vTimeout.lVal = 0;
+
+        VariantInit(&vBright);
+        vBright.vt = VT_UI1;
+        vBright.bVal = (BYTE)val;
+
+        HRESULT hrPutT = IWbemClassObject_Put(pInParams, L"Timeout", 0, &vTimeout, 0);
+        HRESULT hrPutB = IWbemClassObject_Put(pInParams, L"Brightness", 0, &vBright, 0);
+        VariantClear(&vTimeout);
+        VariantClear(&vBright);
+
+        if (FAILED(hrPutT) || FAILED(hrPutB)) {
+            IWbemClassObject_Release(pInParams);
+            daemon_log_error("set_wmi_brightness_val: Put failed hrT=0x%08lX hrB=0x%08lX",
+                             (unsigned long)hrPutT, (unsigned long)hrPutB);
+            return;
+        }
+
+        HRESULT hrExec = IWbemServices_ExecMethod(cache->pSvc, cache->bstrPath, cache->bstrMethod,
+                                                  0, NULL, pInParams, NULL, NULL);
+        IWbemClassObject_Release(pInParams);
+
+        if (SUCCEEDED(hrExec)) {
+            return;
+        }
+
+        wmi_cache_reset(cache);
+        if (attempt == 0 && reusing) {
+            daemon_log("set_wmi_brightness_val: stale WMI proxy (hr=0x%08lX), reconnecting",
+                       (unsigned long)hrExec);
+            continue;
+        }
+        daemon_log_error("set_wmi_brightness_val: ExecMethod failed hr=0x%08lX (val=%d)",
+                         (unsigned long)hrExec, val);
+        return;
+    }
 }
 
 typedef struct {
@@ -1257,12 +1430,19 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
     (void)lpParam;
     HRESULT hrCom = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool need_co_uninit = (hrCom == S_OK || hrCom == S_FALSE);
+    WmiWorkerCache wmi_cache;
+    memset(&wmi_cache, 0, sizeof(wmi_cache));
 
     while (!InterlockedCompareExchange(&g_workerStop, 0, 0)) {
         if (!g_hWriteEvent || WaitForSingleObject(g_hWriteEvent, INFINITE) != WAIT_OBJECT_0) {
             break;
         }
         if (InterlockedCompareExchange(&g_workerStop, 0, 0)) break;
+
+        if (wmi_cache.pSvc &&
+            wmi_cache.cached_gen != InterlockedCompareExchange(&g_monitorGeneration, 0, 0)) {
+            wmi_cache_reset(&wmi_cache);
+        }
 
         for (int i = 0; i < MAX_APP_MONITORS; i++) {
             if (InterlockedCompareExchange(&g_workerStop, 0, 0)) break;
@@ -1351,7 +1531,8 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                 if (pending_bri) {
                     if (is_internal) {
                         daemon_log("BrightnessWorker: setting WMI brightness=%d", target_bri);
-                        set_wmi_brightness_val(wmi_inst, target_bri);
+                        set_wmi_brightness_val(&wmi_cache, wmi_inst, gen, target_bri);
+                        if (InterlockedCompareExchange(&g_workerStop, 0, 0) == 0) Sleep(15);
                     } else if (has_phys) {
                         DWORD raw_vcp = ddc_scale_to_raw(target_bri, (max_bri > 0) ? (DWORD)max_bri : 100);
                         DWORD raw_hl = (max_bri > min_bri)
@@ -1490,6 +1671,7 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
         }
     }
 
+    wmi_cache_reset(&wmi_cache);
     if (need_co_uninit) CoUninitialize();
     return 0;
 }

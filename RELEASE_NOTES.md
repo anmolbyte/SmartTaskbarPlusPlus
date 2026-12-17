@@ -1,3 +1,2 @@
-- Hardened settings UI lifecycle, DPI scaling, monitor-swap live refresh, custom matrix editor/deletion, and hotkey recording edge cases
-- Fixed post-shutdown re-entry, sleep/unlock monitor refresh, WinHTTP handle ownership, and updater skipped-version handling
-- Fixed DDC/CI raw scaling overflow, EDID driver-key lookup, taskbar fullscreen/obscurer edge cases, and JSON/settings validation
+- Fixed WMI built-in display brightness writes (VT_I4 Timeout parameter)
+- Cached WMI brightness COM proxy in BrightnessWorkerProc with automatic generation/error recovery

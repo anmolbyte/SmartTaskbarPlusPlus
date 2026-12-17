@@ -18,6 +18,9 @@
 void daemon_log(const char *fmt, ...) {
     (void)fmt;
 }
+void daemon_log_error(const char *fmt, ...) {
+    (void)fmt;
+}
 void flyout_update_values(void) {}
 void settings_ui_on_brightness_changed(const char *hardware_id, int brightness) {
     (void)hardware_id; (void)brightness;
