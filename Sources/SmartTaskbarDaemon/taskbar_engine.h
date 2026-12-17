@@ -53,7 +53,6 @@ void taskbar_engine_restore(bool show_taskbar);
 void taskbar_engine_invalidate_cache(void);
 void taskbar_engine_on_shell_event(void);
 bool taskbar_engine_needs_fast_tick(void);
-bool taskbar_engine_is_foreground_fullscreen(void);
 double taskbar_engine_measure_device_diagonal_inches(const wchar_t *display_device_name);
 double taskbar_engine_get_detected_diagonal_inches(LargeScreenDetectionMode mode);
 bool taskbar_is_foreground_fullscreen(void);

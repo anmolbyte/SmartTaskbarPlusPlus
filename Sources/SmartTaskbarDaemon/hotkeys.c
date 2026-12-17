@@ -287,7 +287,15 @@ void hotkeys_suspend(bool pause) {
 
 void hotkeys_reload(void) {
     unregister_all_hotkeys();
-    if (!g_hwnd || !g_settings || g_suspended) return;
+    if (!g_settings) return;
+    if (!g_hwnd || g_suspended) {
+        settings_lock();
+        for (int i = 0; i < g_settings->shortcut_count && i < MAX_SHORTCUT_RULES; i++) {
+            g_settings->shortcuts[i].is_registered = false;
+        }
+        settings_unlock();
+        return;
+    }
 
     settings_lock();
     for (int i = 0; i < g_settings->shortcut_count && i < MAX_SHORTCUT_RULES; i++) {

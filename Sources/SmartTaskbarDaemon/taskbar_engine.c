@@ -72,6 +72,7 @@ typedef struct {
     RECT rect;
     HMONITOR monitor;
     bool is_zoomed;
+    bool had_frame;
 } VisibleWinInfo;
 
 /* Engine State */
@@ -608,8 +609,10 @@ static void refresh_all_taskbars(void) {
     EnumWindows(enum_taskbars_proc, (LPARAM)&dt);
 
     TaskbarState next_states[MAX_TASKBARS];
+    ShrinkTrack next_shrink[MAX_TASKBARS];
     int next_count = 0;
     memset(next_states, 0, sizeof(next_states));
+    memset(next_shrink, 0, sizeof(next_shrink));
 
     for (int pass = 0; pass < 2; pass++) {
         bool want_primary = (pass == 0);
@@ -632,6 +635,7 @@ static void refresh_all_taskbars(void) {
                 if (old_idx >= 0) {
                     next_states[next_count].hiding_windows = g_taskbars[old_idx].hiding_windows;
                     next_states[next_count].last_fg = g_taskbars[old_idx].last_fg;
+                    next_shrink[next_count] = g_shrinkTrack[old_idx];
                 }
                 next_count++;
             }
@@ -639,6 +643,7 @@ static void refresh_all_taskbars(void) {
     }
 
     memcpy(g_taskbars, next_states, sizeof(next_states));
+    memcpy(g_shrinkTrack, next_shrink, sizeof(next_shrink));
     g_taskbarCount = next_count;
     g_needDiscovery = false;
 }
@@ -727,6 +732,45 @@ static double read_edid_from_reg(const wchar_t *model, int modelLen, const wchar
     return 0.0;
 }
 
+static double read_edid_from_driver(const wchar_t *model, int modelLen, const wchar_t *driverVal) {
+    if (!model || modelLen <= 0 || !driverVal || !*driverVal) return 0.0;
+    wchar_t modelPath[256];
+    _snwprintf(modelPath, 256, L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\%.*ls", modelLen, model);
+    modelPath[255] = L'\0';
+
+    HKEY hModelKey = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, modelPath, 0, KEY_READ, &hModelKey) != ERROR_SUCCESS) {
+        return 0.0;
+    }
+
+    double diag = 0.0;
+    for (DWORD subIdx = 0; ; subIdx++) {
+        wchar_t instName[256];
+        DWORD instLen = 256;
+        if (RegEnumKeyExW(hModelKey, subIdx, instName, &instLen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        HKEY hInstKey = NULL;
+        if (RegOpenKeyExW(hModelKey, instName, 0, KEY_READ, &hInstKey) == ERROR_SUCCESS) {
+            wchar_t regDriver[256];
+            memset(regDriver, 0, sizeof(regDriver));
+            DWORD cb = sizeof(regDriver) - sizeof(wchar_t);
+            DWORD type = 0;
+            if (RegQueryValueExW(hInstKey, L"Driver", NULL, &type, (LPBYTE)regDriver, &cb) == ERROR_SUCCESS &&
+                type == REG_SZ) {
+                regDriver[cb / sizeof(wchar_t)] = L'\0';
+                if (_wcsicmp(regDriver, driverVal) == 0) {
+                    diag = read_edid_from_reg(model, modelLen, instName, (int)wcslen(instName));
+                }
+            }
+            RegCloseKey(hInstKey);
+            if (diag > 0.0) break;
+        }
+    }
+    RegCloseKey(hModelKey);
+    return diag;
+}
+
 static double read_edid_diagonal_inches(const wchar_t *display_device_name) {
     if (!display_device_name || !*display_device_name) return 0.0;
 
@@ -753,11 +797,16 @@ static double read_edid_diagonal_inches(const wchar_t *display_device_name) {
             const wchar_t *sep1 = wcschr(p, sep);
             if (!sep1 || sep1 == p) continue;
             const wchar_t *inst = sep1 + 1;
-            const wchar_t *sep2 = wcschr(inst, sep);
-            int instLen = sep2 ? (int)(sep2 - inst) : (int)wcslen(inst);
-            if (instLen <= 0) continue;
-
-            double diag = read_edid_from_reg(p, (int)(sep1 - p), inst, instLen);
+            double diag = 0.0;
+            if (pass == 0) {
+                const wchar_t *sep2 = wcschr(inst, sep);
+                int instLen = sep2 ? (int)(sep2 - inst) : (int)wcslen(inst);
+                if (instLen > 0) {
+                    diag = read_edid_from_reg(p, (int)(sep1 - p), inst, instLen);
+                }
+            } else {
+                diag = read_edid_from_driver(p, (int)(sep1 - p), inst);
+            }
             if (diag > 0.0) return diag;
         }
     }
@@ -912,6 +961,7 @@ static bool get_effective_window_rect(HWND hwnd, RECT *out_rect, bool *out_had_f
 
 static HMONITOR get_foreground_fullscreen_monitor(HWND fg) {
     if (!fg) return NULL;
+    if (is_window_invisible(fg) || IsIconic(fg)) return NULL;
 
     wchar_t cls[128];
     if (GetClassNameW(fg, cls, 128) > 0 && is_ignored_shell_class(cls)) {
@@ -923,6 +973,14 @@ static HMONITOR get_foreground_fullscreen_monitor(HWND fg) {
 
     LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
     if ((style & WS_CAPTION) == WS_CAPTION) return NULL;
+
+    WINDOWPLACEMENT wp;
+    memset(&wp, 0, sizeof(wp));
+    wp.length = sizeof(wp);
+    if (GetWindowPlacement(fg, &wp) && wp.showCmd == SW_SHOWMAXIMIZED &&
+        (style & WS_THICKFRAME) != 0) {
+        return NULL;
+    }
 
     RECT rect;
     if (!get_effective_window_rect(fg, &rect, NULL)) return NULL;
@@ -1004,7 +1062,8 @@ static bool is_taskbar_interaction_active(HWND fg, POINT cursorPt, bool hasCurso
         }
     }
 
-    /* 3. Visible classic Win32 popup menu (#32768) owned by Explorer while taskbar is visible */
+    /* 3. Visible classic Win32 popup menu (#32768) owned by Explorer or spawned right after tray hover */
+    bool recentHover = (g_lastHoverOrMenuTick != 0 && (GetTickCount64() - g_lastHoverOrMenuTick) < 1500ULL);
     HWND hMenu = NULL;
     while ((hMenu = FindWindowExW(NULL, hMenu, L"#32768", NULL)) != NULL) {
         if (!is_window_invisible(hMenu)) {
@@ -1013,6 +1072,20 @@ static bool is_taskbar_interaction_active(HWND fg, POINT cursorPt, bool hasCurso
             GetWindowThreadProcessId(hMenu, &menuPid);
             if (menuPid == shellPid) {
                 return true;
+            }
+            if (recentHover) {
+                RECT mr;
+                if (GetWindowRect(hMenu, &mr)) {
+                    for (int i = 0; i < g_taskbarCount; i++) {
+                        if (!g_taskbars[i].info.is_show) continue;
+                        RECT tr = g_taskbars[i].info.rect;
+                        const int pad = 64;
+                        if (mr.right >= tr.left - pad && mr.left <= tr.right + pad &&
+                            mr.bottom >= tr.top - pad && mr.top <= tr.bottom + pad) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1112,6 +1185,7 @@ static bool check_if_window_should_hide_taskbar(const TaskbarInfo *tb, HWND hwnd
     if (!had_frame && mon != tb->monitor) return false;
 
     if (!rects_intersect_strict(&rect, &tb->rect)) return false;
+    if (!area_compare(&rect, tb->monitor)) return false;
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -1167,6 +1241,7 @@ static BOOL CALLBACK enum_visible_windows_proc(HWND hwnd, LPARAM lParam) {
     v->rect = rect;
     v->monitor = mon;
     v->is_zoomed = is_zoomed;
+    v->had_frame = had_frame;
     return TRUE;
 }
 
@@ -1220,14 +1295,13 @@ static bool evaluate_enum_obscured(TaskbarState *st, const VisibleWinList *wins)
     for (int i = 0; i < wins->count; i++) {
         const VisibleWinInfo *v = &wins->items[i];
         if (v->is_zoomed && v->monitor != tb->monitor) continue;
+        if (!v->had_frame && v->monitor != tb->monitor) continue;
         if (!rects_intersect_strict(&v->rect, &tb->rect)) continue;
-        if (v->hwnd == fg || v->monitor == tb->monitor) {
-            if (v->hwnd == fg || area_compare(&v->rect, tb->monitor)) {
-                if (!stack_contains(&st->hiding_windows, v->hwnd) && area_compare(&v->rect, tb->monitor)) {
-                    stack_push(&st->hiding_windows, v->hwnd);
-                }
-                return true;
+        if (v->hwnd == fg || area_compare(&v->rect, tb->monitor)) {
+            if (!stack_contains(&st->hiding_windows, v->hwnd) && area_compare(&v->rect, tb->monitor)) {
+                stack_push(&st->hiding_windows, v->hwnd);
             }
+            return true;
         }
     }
 
@@ -1420,6 +1494,8 @@ void taskbar_engine_tick(const AppSettings *settings) {
             if (h) cancel_autohide(h);
             g_taskbarCount = 0;
             g_lastAutoHideChecked = false;
+            g_dispatchLatch.valid = false;
+            g_wasFullscreenPaused = false;
             return;
         }
     }
@@ -1473,7 +1549,7 @@ void taskbar_engine_tick(const AppSettings *settings) {
         }
         g_dispatchLatch.valid = false;
         g_wasFullscreenPaused = true;
-        g_timerCount++;
+        g_timerCount = (g_timerCount + 1) % 7200;
         return;
     } else if (g_wasFullscreenPaused || !g_lastAutoHideChecked || periodic_safety) {
         HWND h = get_main_taskbar_handle();
@@ -1499,7 +1575,7 @@ void taskbar_engine_tick(const AppSettings *settings) {
             g_lastHoverOrMenuTick = now;
             g_dispatchLatch.valid = false;
             g_fastTickRequested = true;
-            g_timerCount++;
+            g_timerCount = (g_timerCount + 1) % 7200;
             return;
         }
 
@@ -1593,7 +1669,7 @@ void taskbar_engine_tick(const AppSettings *settings) {
     }
 
     g_timerCount++;
-    if (g_timerCount > 7200) {
+    if (g_timerCount >= 7200) {
         g_timerCount = 0;
     }
 }

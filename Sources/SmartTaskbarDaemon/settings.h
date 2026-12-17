@@ -7,11 +7,14 @@
 #ifdef APP_VER_MAJ
 #define _STPP_STR2(x) #x
 #define _STPP_STR(x) _STPP_STR2(x)
+#define _STPP_WSTR2(x) L##x
+#define _STPP_WSTR(x) _STPP_WSTR2(x)
 #define APP_VERSION_A _STPP_STR(APP_VER_MAJ) "." _STPP_STR(APP_VER_MIN) "." _STPP_STR(APP_VER_PAT)
+#define APP_VERSION_W _STPP_WSTR(_STPP_STR(APP_VER_MAJ)) L"." _STPP_WSTR(_STPP_STR(APP_VER_MIN)) L"." _STPP_WSTR(_STPP_STR(APP_VER_PAT))
 #else
 #define APP_VERSION_A "2.3.7"
-#endif
 #define APP_VERSION_W L"2.3.7"
+#endif
 
 #define SETTINGS_FILE_MUTEX_NAME      L"SmartTaskbar_Settings_File_Mutex"
 #define SETTINGS_RELOAD_EVENT_NAME    L"SmartTaskbar_ReloadSettings"

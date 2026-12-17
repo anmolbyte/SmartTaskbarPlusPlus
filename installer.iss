@@ -27,6 +27,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 CloseApplicationsFilter=SmartTaskbar*.exe
+AppMutex=SmartTaskbar_Daemon_Mutex
 ; Request admin privileges so it shows up correctly in Control Panel for all users
 PrivilegesRequired=admin
 SetupIconFile=Sources\SmartTaskbarDaemon\Resources\Logo-White.ico
@@ -46,6 +47,7 @@ Name: "{autoprograms}\SmartTaskbar++"; Filename: "{app}\SmartTaskbarDaemon.exe"
 Name: "{commondesktop}\SmartTaskbar++"; Filename: "{app}\SmartTaskbarDaemon.exe"; Tasks: desktopicon
 
 [InstallDelete]
+Type: files; Name: "{app}\SmartTaskbarSettings.exe"
 Type: files; Name: "{group}\SmartTaskbar++.lnk"
 Type: files; Name: "{group}\SmartTaskbar++ Settings.lnk"
 Type: dirifempty; Name: "{group}"

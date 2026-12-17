@@ -154,7 +154,8 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
             RECT rcThumb = {0};
             SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (LPARAM)&rcThumb);
 
-            if (PtInRect(&rcThumb, pt)) {
+            bool clickedThumb = (PtInRect(&rcThumb, pt) != FALSE);
+            if (clickedThumb) {
                 int thumbCenter = (rcThumb.left + rcThumb.right) / 2;
                 st->grab_offset = pt.x - thumbCenter;
             } else {
@@ -170,7 +171,7 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
             int val = compute_slider_val_from_x(hwnd, pt.x - st->grab_offset);
             int curPos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
             st->last_sent_val = val;
-            if (val != curPos || st->grab_offset == 0) {
+            if (val != curPos || !clickedThumb) {
                 SendMessageW(hwnd, TBM_SETPOS, TRUE, val);
                 HWND hParent = GetParent(hwnd);
                 if (hParent) {
@@ -243,7 +244,7 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
 
         case WM_MOUSEWHEEL: {
             HWND hParent = GetParent(hwnd);
-            if (hParent && (GetWindowLongPtrW(hParent, GWL_STYLE) & WS_VSCROLL) != 0) {
+            if (hParent && (GetWindowLongPtrW(hParent, GWL_STYLE) & WS_CHILD) != 0) {
                 return SendMessageW(hParent, uMsg, wParam, lParam);
             }
             break;

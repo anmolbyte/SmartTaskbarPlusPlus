@@ -24,7 +24,7 @@ Start-Sleep -Milliseconds 500
 
 Write-Host "`n[TEST 1] Testing SmartTaskbar++ cold start and memory..." -ForegroundColor Yellow
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$daemonProc = Start-Process -FilePath $daemonExe -PassThru
+$daemonProc = Start-Process -FilePath $daemonExe -ArgumentList "--silent" -PassThru
 $sw.Stop()
 Start-Sleep -Milliseconds 700
 
@@ -89,29 +89,42 @@ Write-Host "  -> Exited cleanly, restored taskbar & released mutex." -Foreground
 Write-Host "`n[TEST 6] Running Native C Unit & Edge-Case Tests (test_daemon_units)..." -ForegroundColor Yellow
 $daemonDir = Join-Path $PSScriptRoot "Sources\SmartTaskbarDaemon"
 $unitsExe = Join-Path $daemonDir "test_daemon_units.exe"
-$gccPath = "C:\Users\anmol\tools\w64devkit\bin\gcc.exe"
+$gccCmd = Get-Command gcc.exe -ErrorAction SilentlyContinue
+if ($gccCmd) {
+    $gccPath = $gccCmd.Source
+} elseif (Test-Path "C:\Users\anmol\tools\w64devkit\bin\gcc.exe") {
+    $gccPath = "C:\Users\anmol\tools\w64devkit\bin\gcc.exe"
+} else {
+    Write-Error "[FAIL] gcc.exe not found in PATH or w64devkit."
+}
 
-& $gccPath -O2 -Wall -Wextra -std=c99 -D_WIN32_WINNT=0x0A00 "$daemonDir\test_daemon_units.c" "$daemonDir\json_util.c" "$daemonDir\settings.c" "$daemonDir\magnification_effect.c" "$daemonDir\taskbar_engine.c" "$daemonDir\hotkeys.c" "$daemonDir\brightness.c" "$daemonDir\updater.c" -o $unitsExe -lshell32 -luser32 -lgdi32 -ladvapi32 -ldwmapi -ldxva2 -lole32 -loleaut32 -lwbemuuid -luuid -lm
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "[FAIL] Failed to compile test_daemon_units.c"
+try {
+    & $gccPath -O2 -Wall -Wextra -std=c99 -D_WIN32_WINNT=0x0A00 "$daemonDir\test_daemon_units.c" "$daemonDir\json_util.c" "$daemonDir\settings.c" "$daemonDir\magnification_effect.c" "$daemonDir\taskbar_engine.c" "$daemonDir\hotkeys.c" "$daemonDir\brightness.c" "$daemonDir\updater.c" -o $unitsExe -lshell32 -luser32 -lgdi32 -ladvapi32 -ldwmapi -ldxva2 -lole32 -loleaut32 -lwbemuuid -luuid -lm
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "[FAIL] Failed to compile test_daemon_units.c"
+    }
+    $unitsProc = Start-Process -FilePath $unitsExe -NoNewWindow -PassThru -Wait
+    if ($unitsProc.ExitCode -ne 0) {
+        Write-Error "[FAIL] test_daemon_units failed with exit code $($unitsProc.ExitCode)"
+    }
+} finally {
+    Remove-Item $unitsExe -Force -ErrorAction SilentlyContinue
 }
-$unitsProc = Start-Process -FilePath $unitsExe -NoNewWindow -PassThru -Wait
-if ($unitsProc.ExitCode -ne 0) {
-    Write-Error "[FAIL] test_daemon_units failed with exit code $($unitsProc.ExitCode)"
-}
-Remove-Item $unitsExe -Force -ErrorAction SilentlyContinue
 
 Write-Host "`n[TEST 7] Running Multi-Threaded Race Condition Test (test_race_conditions)..." -ForegroundColor Yellow
 $raceExe = Join-Path $daemonDir "test_race_conditions.exe"
-& $gccPath -O2 -Wall -Wextra -std=c99 -D_WIN32_WINNT=0x0A00 "$daemonDir\test_race_conditions.c" "$daemonDir\json_util.c" "$daemonDir\settings.c" -o $raceExe -lshell32 -ladvapi32 -lole32 -luuid
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "[FAIL] Failed to compile test_race_conditions.c"
+try {
+    & $gccPath -O2 -Wall -Wextra -std=c99 -D_WIN32_WINNT=0x0A00 "$daemonDir\test_race_conditions.c" "$daemonDir\json_util.c" "$daemonDir\settings.c" -o $raceExe -lshell32 -ladvapi32 -luser32 -lole32 -luuid -lm
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "[FAIL] Failed to compile test_race_conditions.c"
+    }
+    $raceProc = Start-Process -FilePath $raceExe -NoNewWindow -PassThru -Wait
+    if ($raceProc.ExitCode -ne 0) {
+        Write-Error "[FAIL] test_race_conditions failed with exit code $($raceProc.ExitCode)"
+    }
+} finally {
+    Remove-Item $raceExe -Force -ErrorAction SilentlyContinue
 }
-$raceProc = Start-Process -FilePath $raceExe -NoNewWindow -PassThru -Wait
-if ($raceProc.ExitCode -ne 0) {
-    Write-Error "[FAIL] test_race_conditions failed with exit code $($raceProc.ExitCode)"
-}
-Remove-Item $raceExe -Force -ErrorAction SilentlyContinue
 
 Write-Host "`n==========================================================" -ForegroundColor Green
 Write-Host "ALL INTEGRATION, UNIT & CONCURRENCY TESTS PASSED!" -ForegroundColor Green

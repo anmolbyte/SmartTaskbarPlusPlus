@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <math.h>
 #include <string.h>
+#include <locale.h>
 #include "json_util.h"
 #include "settings.h"
 #include "magnification_effect.h"
@@ -704,13 +705,16 @@ int test_audit_regression_fixes(void) {
     FILE *f = _wfopen(imp_path, L"wb");
     ASSERT_TRUE(f != NULL);
     fputs("{\"AutoModeType\": 1e30, \"ClickAction\": -1e30, \"ActiveColorEffect\": \"Negative\", "
-          "\"LastUpdateCheckTime\": \"2026-06-01T12:00:00-0500\"}", f);
+          "\"LastUpdateCheck\": \"2026-06-01T12:00:00-0500\"}", f);
     fclose(f);
     AppSettings imp_s;
     char imp_err[128];
     ASSERT_TRUE(settings_import_from_file(imp_path, &imp_s, imp_err, sizeof(imp_err)));
     ASSERT_TRUE(imp_s.auto_mode == AUTO_MODE_AUTO);
     ASSERT_TRUE(imp_s.click_action == CLICK_ACTION_TOGGLE_INVERSION);
+    FILETIME ft_imp;
+    ASSERT_TRUE(settings_parse_iso_to_filetime_utc(imp_s.last_update_check, &ft_imp));
+    ASSERT_TRUE(memcmp(&ft_z, &ft_imp, sizeof(FILETIME)) == 0);
     DeleteFileW(imp_path);
 
     /* 5. Monitor identity collision resistance */
@@ -780,6 +784,102 @@ int test_audit_regression_fixes(void) {
     ASSERT_TRUE(fabs(mon_imp.known_monitors[1].custom_diagonal_inches - 15.6) < 0.01);
     DeleteFileW(mon_exp_path);
 
+    /* 9. MonitorNicknames WMI_ is_internal migration & out-of-range Feature/Action fallback */
+    wchar_t feat_path[MAX_PATH];
+    swprintf(feat_path, MAX_PATH, L"%lsstpp_audit_feat_%lu.json", temp_dir, GetCurrentProcessId());
+    f = _wfopen(feat_path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("{\"AutoModeType\":\"Auto\","
+          "\"BrightnessShortcuts\":[{\"Id\":\"f1\",\"Accelerator\":\"Ctrl+Alt+Up\",\"Feature\":1e30,\"Action\":-1e30,\"Value\":10,\"Enabled\":true}],"
+          "\"MonitorNicknames\":{\"WMI_PANEL1\":\"LaptopScreen\",\"MON_EXT1\":\"DeskScreen\"}}", f);
+    fclose(f);
+    AppSettings feat_imp;
+    ASSERT_TRUE(settings_import_from_file(feat_path, &feat_imp, imp_err, sizeof(imp_err)));
+    DeleteFileW(feat_path);
+    ASSERT_TRUE(feat_imp.shortcut_count == 1);
+    ASSERT_TRUE(feat_imp.shortcuts[0].feature == DDC_FEATURE_BRIGHTNESS);
+    ASSERT_TRUE(feat_imp.shortcuts[0].action == SHORTCUT_INCREASE);
+    bool found_wmi = false, found_ext = false;
+    for (int i = 0; i < feat_imp.known_monitor_count; i++) {
+        if (strcmp(feat_imp.known_monitors[i].hardware_id, "WMI_PANEL1") == 0) {
+            found_wmi = true;
+            ASSERT_TRUE(feat_imp.known_monitors[i].is_internal == true);
+        } else if (strcmp(feat_imp.known_monitors[i].hardware_id, "MON_EXT1") == 0) {
+            found_ext = true;
+            ASSERT_TRUE(feat_imp.known_monitors[i].is_internal == false);
+        }
+    }
+    ASSERT_TRUE(found_wmi && found_ext);
+
+    /* 10. brightness_set_custom_diagonal < 1.0 normalization & clean shutdown */
+    AppSettings bri_s;
+    settings_get_default(&bri_s);
+    brightness_init(NULL, &bri_s);
+    settings_lock();
+    int syn_idx = (bri_s.known_monitor_count < MAX_KNOWN_MONITORS) ? bri_s.known_monitor_count++ : (MAX_KNOWN_MONITORS - 1);
+    memset(&bri_s.known_monitors[syn_idx], 0, sizeof(KnownMonitorEntry));
+    settings_copy_str(bri_s.known_monitors[syn_idx].hardware_id, 128, "MON_TEST_CUST_01");
+    settings_unlock();
+    ASSERT_TRUE(brightness_set_custom_diagonal("MON_TEST_CUST_01", 24.0));
+    ASSERT_TRUE(fabs(bri_s.known_monitors[syn_idx].custom_diagonal_inches - 24.0) < 0.01);
+    ASSERT_TRUE(brightness_set_custom_diagonal("MON_TEST_CUST_01", 0.5));
+    ASSERT_TRUE(bri_s.known_monitors[syn_idx].custom_diagonal_inches == 0.0);
+    brightness_cleanup();
+
+    /* 11. Long >=128-char float parsing in default and comma locales */
+    char long_json[256];
+    strcpy(long_json, "{\"num\":123.456789012345");
+    size_t lj_len = strlen(long_json);
+    while (lj_len < 190) long_json[lj_len++] = '1';
+    long_json[lj_len++] = '}';
+    long_json[lj_len] = '\0';
+
+    JsonValue *lj = json_parse(long_json);
+    ASSERT_TRUE(lj != NULL);
+    JsonValue *lj_v = json_object_get(lj, "num");
+    ASSERT_TRUE(lj_v && lj_v->type == JSON_NUMBER && fabs(lj_v->u.num_val - 123.456789012345) < 1e-9);
+    json_free(lj);
+
+    const char *cur_loc = setlocale(LC_NUMERIC, NULL);
+    char saved_loc[128] = "C";
+    if (cur_loc) settings_copy_str(saved_loc, sizeof(saved_loc), cur_loc);
+    if (setlocale(LC_NUMERIC, "de-DE") != NULL || setlocale(LC_NUMERIC, "German") != NULL) {
+        JsonValue *lj_loc = json_parse(long_json);
+        setlocale(LC_NUMERIC, saved_loc);
+        ASSERT_TRUE(lj_loc != NULL);
+        JsonValue *lj_loc_v = json_object_get(lj_loc, "num");
+        ASSERT_TRUE(lj_loc_v && lj_loc_v->type == JSON_NUMBER && fabs(lj_loc_v->u.num_val - 123.456789012345) < 1e-9);
+        json_free(lj_loc);
+    } else {
+        setlocale(LC_NUMERIC, saved_loc);
+    }
+
+    /* 12. ddc_scale_from_raw huge-DWORD clamp & json_object_set same-pointer no-UAF */
+    ASSERT_TRUE(ddc_scale_from_raw(0x80000000UL, 100) == 100);
+    ASSERT_TRUE(ddc_scale_from_raw(0xFFFFFFFFUL, 1) == 100);
+    JsonValue *same_obj = json_new_object();
+    JsonValue *same_val = json_new_string("keep_alive");
+    ASSERT_TRUE(same_obj && same_val);
+    ASSERT_TRUE(json_object_set(same_obj, "k", same_val));
+    ASSERT_TRUE(json_object_set(same_obj, "k", same_val));
+    ASSERT_STR_EQ(json_get_string_member(same_obj, "k", ""), "keep_alive");
+    json_free(same_obj);
+
+    /* 13. Float-overflow rejection in CustomColorMatrices & yr > 9999 ISO rejection */
+    FILETIME ft_yr;
+    ASSERT_TRUE(!settings_parse_iso_to_filetime_utc("10000-01-01T00:00:00Z", &ft_yr));
+    wchar_t mat_ovf_path[MAX_PATH];
+    swprintf(mat_ovf_path, MAX_PATH, L"%lsstpp_audit_matovf_%lu.json", temp_dir, GetCurrentProcessId());
+    f = _wfopen(mat_ovf_path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("{\"AutoModeType\":\"Auto\",\"LargeScreenThreshold\":1e30,\"CustomColorMatrices\":[{\"Name\":\"InfMat\",\"Matrix\":[1e100,0,0,0,0,0,1,0,0,0,0,0,1,0,0,0,0,0,1,0,0,0,0,0,1]}]}", f);
+    fclose(f);
+    AppSettings ovf_s;
+    ASSERT_TRUE(settings_import_from_file(mat_ovf_path, &ovf_s, imp_err, sizeof(imp_err)));
+    ASSERT_TRUE(ovf_s.custom_matrix_count == 0);
+    ASSERT_TRUE(fabs(ovf_s.large_screen_threshold - 42.0) < 0.01);
+    DeleteFileW(mat_ovf_path);
+
     printf("  -> PASS\n");
     return 0;
 }
@@ -791,7 +891,7 @@ int main(void) {
 
     wchar_t path[MAX_PATH], bak[MAX_PATH];
     settings_get_path(path, MAX_PATH);
-    swprintf(bak, MAX_PATH, L"%ls.unittest.bak", path);
+    if (swprintf(bak, MAX_PATH, L"%ls.unittest.bak", path) < 0) return 1;
     BOOL had_orig = CopyFileW(path, bak, FALSE);
 
     int res = 0;
@@ -812,6 +912,8 @@ int main(void) {
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);
+    } else {
+        DeleteFileW(path);
     }
 
     if (res == 0) {

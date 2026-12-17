@@ -1,3 +1,3 @@
-- Added per-monitor custom screen size overrides on the Displays tab (with auto-detected size readout and persistence across replugs)
-- Updated General settings to show detected display size and disable threshold controls when Large Screen Override is disabled
-- Fixed large multi-block EDID parsing, monitor ID collisions, threading/shutdown races, hotkey recorder bugs, flyout/tray edge cases, and JSON/UTF handling
+- Hardened settings UI lifecycle, DPI scaling, monitor-swap live refresh, custom matrix editor/deletion, and hotkey recording edge cases
+- Fixed post-shutdown re-entry, sleep/unlock monitor refresh, WinHTTP handle ownership, and updater skipped-version handling
+- Fixed DDC/CI raw scaling overflow, EDID driver-key lookup, taskbar fullscreen/obscurer edge cases, and JSON/settings validation

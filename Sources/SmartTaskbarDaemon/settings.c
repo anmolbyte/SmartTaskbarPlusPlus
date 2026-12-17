@@ -62,7 +62,7 @@ void settings_copy_str(char *dst, size_t max_len, const char *src) {
         return;
     }
     size_t len = strnlen(src, max_len - 1);
-    if (len > 0) memcpy(dst, src, len);
+    if (len > 0) memmove(dst, src, len);
     dst[len] = '\0';
 }
 
@@ -149,7 +149,7 @@ static bool parse_iso_utc_components(const char *iso, SYSTEMTIME *out_utc) {
     if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc) < 6) {
         return false;
     }
-    if (yr < 1900 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
+    if (yr < 1900 || yr > 9999 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
         hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 59) return false;
 
     SYSTEMTIME st;
@@ -251,20 +251,26 @@ static BOOL CALLBACK init_settings_path_cb(PINIT_ONCE InitOnce, PVOID Parameter,
     wchar_t appdata_file[MAX_PATH] = L"";
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) {
         wchar_t dir[MAX_PATH];
-        swprintf(dir, MAX_PATH, L"%ls\\SmartTaskbar", appdata);
-        CreateDirectoryW(dir, NULL);
-        swprintf(appdata_file, MAX_PATH, L"%ls\\settings.json", dir);
+        if (swprintf(dir, MAX_PATH, L"%ls\\SmartTaskbar", appdata) > 0) {
+            CreateDirectoryW(dir, NULL);
+            if (swprintf(appdata_file, MAX_PATH, L"%ls\\settings.json", dir) < 0) {
+                appdata_file[0] = L'\0';
+            }
+        }
     }
 
     /* Check portable settings.json next to executable (only if writable) */
     wchar_t exe_path[MAX_PATH];
-    if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) > 0) {
+    DWORD exe_len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (exe_len > 0 && exe_len < MAX_PATH) {
         wchar_t *last_slash = wcsrchr(exe_path, L'\\');
         if (last_slash) {
             *last_slash = L'\0';
             wchar_t local_json[MAX_PATH];
-            swprintf(local_json, MAX_PATH, L"%ls\\settings.json", exe_path);
-            DWORD attrs = GetFileAttributesW(local_json);
+            if (swprintf(local_json, MAX_PATH, L"%ls\\settings.json", exe_path) < 0) {
+                local_json[0] = L'\0';
+            }
+            DWORD attrs = local_json[0] ? GetFileAttributesW(local_json) : INVALID_FILE_ATTRIBUTES;
             if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
                 HANDLE hTest = CreateFileW(local_json, GENERIC_READ | GENERIC_WRITE,
                                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -396,7 +402,7 @@ static bool parse_matrix_json(const JsonValue *v_mat, float out_m[5][5]) {
             if (!row || row->type != JSON_ARRAY || row->u.arr.count != 5) return false;
             for (int c = 0; c < 5; c++) {
                 JsonValue *cell = row->u.arr.items[c];
-                if (!cell || cell->type != JSON_NUMBER || !isfinite(cell->u.num_val)) return false;
+                if (!cell || cell->type != JSON_NUMBER || !isfinite(cell->u.num_val) || !isfinite((float)cell->u.num_val)) return false;
                 out_m[r][c] = (float)cell->u.num_val;
             }
         }
@@ -406,7 +412,7 @@ static bool parse_matrix_json(const JsonValue *v_mat, float out_m[5][5]) {
     if (v_mat->u.arr.count == 25) {
         for (int i = 0; i < 25; i++) {
             JsonValue *cell = v_mat->u.arr.items[i];
-            if (!cell || cell->type != JSON_NUMBER || !isfinite(cell->u.num_val)) return false;
+            if (!cell || cell->type != JSON_NUMBER || !isfinite(cell->u.num_val) || !isfinite((float)cell->u.num_val)) return false;
             out_m[i / 5][i % 5] = (float)cell->u.num_val;
         }
         return true;
@@ -434,7 +440,9 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
     settings->hide_taskbar_when_fullscreen = json_get_bool_member(root, "HideTaskbarWhenFullscreen", true);
     settings->start_on_login = json_get_bool_member(root, "StartOnLogin", false);
     settings->large_screen_threshold = json_get_number_member(root, "LargeScreenThreshold", 42.0);
-    if (!isfinite(settings->large_screen_threshold) || settings->large_screen_threshold < 1.0) {
+    if (!isfinite(settings->large_screen_threshold) ||
+        settings->large_screen_threshold < 1.0 ||
+        settings->large_screen_threshold > 200.0) {
         settings->large_screen_threshold = 42.0;
     }
     settings->disable_large_screen_override = json_get_bool_member(root, "DisableLargeScreenOverride", true);
@@ -557,7 +565,7 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
                 else if (_stricmp(fs, "Volume") == 0 || _stricmp(fs, "SpeakerVolume") == 0 || strcmp(fs, "2") == 0) r->feature = DDC_FEATURE_VOLUME;
                 else if (_stricmp(fs, "PowerMode") == 0 || _stricmp(fs, "Power") == 0 || strcmp(fs, "3") == 0) r->feature = DDC_FEATURE_POWER_MODE;
             } else if (vf && vf->type == JSON_NUMBER) {
-                int fv = (int)vf->u.num_val;
+                int fv = json_as_int(vf, -1);
                 if (fv >= 0 && fv <= 3) r->feature = (DdcFeatureType)fv;
             }
 
@@ -568,7 +576,7 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
                 else if (_stricmp(va->u.str_val, "Toggle") == 0 || strcmp(va->u.str_val, "3") == 0) r->action = SHORTCUT_TOGGLE;
                 else r->action = SHORTCUT_INCREASE;
             } else if (va && va->type == JSON_NUMBER) {
-                int av = (int)va->u.num_val;
+                int av = json_as_int(va, -1);
                 if (av >= 0 && av <= 3) r->action = (ShortcutAction)av;
             }
 
@@ -688,6 +696,7 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
                 KnownMonitorEntry *m = &settings->known_monitors[settings->known_monitor_count++];
                 memset(m, 0, sizeof(KnownMonitorEntry));
                 safe_copy_str(m->hardware_id, sizeof(m->hardware_id), hw);
+                m->is_internal = (_strnicmp(hw, "WMI_", 4) == 0);
                 safe_copy_str(m->system_model_name, sizeof(m->system_model_name), nick);
                 safe_copy_str(m->nickname, sizeof(m->nickname), nick);
                 safe_copy_str(m->display_name, sizeof(m->display_name), nick);
@@ -724,14 +733,16 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
     }
     if (!root) return NULL;
 
-    json_set_owned(root, "AutoModeType", json_new_string(settings->auto_mode == AUTO_MODE_AUTO ? "Auto" : "None"));
-    json_set_owned(root, "ShowTaskbarWhenExit", json_new_bool(settings->show_taskbar_when_exit));
-    json_set_owned(root, "HideTaskbarWhenFullscreen", json_new_bool(settings->hide_taskbar_when_fullscreen));
-    json_set_owned(root, "StartOnLogin", json_new_bool(settings->start_on_login));
-    json_set_owned(root, "LargeScreenThreshold", json_new_number(settings->large_screen_threshold));
-    json_set_owned(root, "DisableLargeScreenOverride", json_new_bool(settings->disable_large_screen_override));
-    json_set_owned(root, "IsNegativeModeEnabled", json_new_bool(settings->is_negative_enabled));
-    json_set_owned(root, "ActiveColorEffect", json_new_string(settings->active_color_effect));
+    bool ok = true;
+    ok = ok && json_set_owned(root, "AutoModeType", json_new_string(settings->auto_mode == AUTO_MODE_AUTO ? "Auto" : "None"));
+    ok = ok && json_set_owned(root, "ShowTaskbarWhenExit", json_new_bool(settings->show_taskbar_when_exit));
+    ok = ok && json_set_owned(root, "HideTaskbarWhenFullscreen", json_new_bool(settings->hide_taskbar_when_fullscreen));
+    ok = ok && json_set_owned(root, "StartOnLogin", json_new_bool(settings->start_on_login));
+    ok = ok && json_set_owned(root, "LargeScreenThreshold", json_new_number(settings->large_screen_threshold));
+    ok = ok && json_set_owned(root, "DisableLargeScreenOverride", json_new_bool(settings->disable_large_screen_override));
+    ok = ok && json_set_owned(root, "IsNegativeModeEnabled", json_new_bool(settings->is_negative_enabled));
+    ok = ok && json_set_owned(root, "ActiveColorEffect", json_new_string(settings->active_color_effect));
+    if (!ok) { json_free(root); return NULL; }
 
     const char *action_str = "ToggleInversion";
     switch (settings->click_action) {
@@ -741,10 +752,10 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
         case CLICK_ACTION_NONE:             action_str = "None"; break;
         default:                            action_str = "ToggleInversion"; break;
     }
-    json_set_owned(root, "ClickAction", json_new_string(action_str));
-    json_set_owned(root, "LargeScreenDetectionMode",
-                   json_new_string(settings->detection_mode == SCREEN_DETECTION_ANY ? "AnyMonitor" : "PrimaryOnly"));
-    json_set_owned(root, "CheckForUpdates", json_new_bool(settings->check_for_updates));
+    ok = ok && json_set_owned(root, "ClickAction", json_new_string(action_str));
+    ok = ok && json_set_owned(root, "LargeScreenDetectionMode",
+                              json_new_string(settings->detection_mode == SCREEN_DETECTION_ANY ? "AnyMonitor" : "PrimaryOnly"));
+    ok = ok && json_set_owned(root, "CheckForUpdates", json_new_bool(settings->check_for_updates));
 
     const char *uf_str = "Day";
     switch (settings->update_frequency) {
@@ -753,129 +764,198 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
         case UPDATE_FREQ_MONTH: uf_str = "Month"; break;
         default:                uf_str = "Day"; break;
     }
-    json_set_owned(root, "UpdateFrequency", json_new_string(uf_str));
-    json_set_owned(root, "LastUpdateCheck", json_new_string(settings->last_update_check[0] ? settings->last_update_check : "0001-01-01T00:00:00"));
-    json_set_owned(root, "SkippedVersion", json_new_string(settings->skipped_version));
+    ok = ok && json_set_owned(root, "UpdateFrequency", json_new_string(uf_str));
+    ok = ok && json_set_owned(root, "LastUpdateCheck", json_new_string(settings->last_update_check[0] ? settings->last_update_check : "0001-01-01T00:00:00"));
+    ok = ok && json_set_owned(root, "SkippedVersion", json_new_string(settings->skipped_version));
+    if (!ok) { json_free(root); return NULL; }
 
     /* CustomColorMatrices */
     JsonValue *arr_cm = json_new_array();
-    if (arr_cm) {
-        for (int i = 0; i < settings->custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
-            const CustomColorMatrix *cm = &settings->custom_matrices[i];
-            if (!cm->name[0]) continue;
-            JsonValue *obj = json_new_object();
-            JsonValue *mat_arr = json_new_array();
-            if (!obj || !mat_arr) {
-                json_free(obj);
-                json_free(mat_arr);
-                continue;
-            }
-            bool mat_ok = true;
-            for (int r = 0; r < 5 && mat_ok; r++) {
-                JsonValue *row_arr = json_new_array();
-                if (!row_arr) {
-                    mat_ok = false;
-                    break;
-                }
-                for (int c = 0; c < 5; c++) {
-                    double v = (double)cm->matrix[r][c];
-                    if (!isfinite(v)) v = (r == c) ? 1.0 : 0.0;
-                    if (!json_append_owned(row_arr, json_new_number(v))) {
-                        mat_ok = false;
-                        break;
-                    }
-                }
-                if (!mat_ok || !json_append_owned(mat_arr, row_arr)) {
-                    if (!mat_ok) json_free(row_arr);
-                    mat_ok = false;
-                    break;
-                }
-            }
-            if (!mat_ok ||
-                !json_set_owned(obj, "Name", json_new_string(cm->name)) ||
-                !json_set_owned(obj, "Matrix", mat_arr)) {
-                if (!mat_ok) json_free(mat_arr);
-                json_free(obj);
-                continue;
-            }
-            json_append_owned(arr_cm, obj);
+    if (!arr_cm) { json_free(root); return NULL; }
+    for (int i = 0; i < settings->custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
+        const CustomColorMatrix *cm = &settings->custom_matrices[i];
+        if (!cm->name[0]) continue;
+        JsonValue *obj = json_new_object();
+        JsonValue *mat_arr = json_new_array();
+        if (!obj || !mat_arr) {
+            json_free(obj);
+            json_free(mat_arr);
+            json_free(arr_cm);
+            json_free(root);
+            return NULL;
         }
-        json_set_owned(root, "CustomColorMatrices", arr_cm);
+        for (int r = 0; r < 5; r++) {
+            JsonValue *row_arr = json_new_array();
+            if (!row_arr) {
+                json_free(mat_arr);
+                json_free(obj);
+                json_free(arr_cm);
+                json_free(root);
+                return NULL;
+            }
+            for (int c = 0; c < 5; c++) {
+                double v = (double)cm->matrix[r][c];
+                if (!isfinite(v)) v = (r == c) ? 1.0 : 0.0;
+                if (!json_append_owned(row_arr, json_new_number(v))) {
+                    json_free(row_arr);
+                    json_free(mat_arr);
+                    json_free(obj);
+                    json_free(arr_cm);
+                    json_free(root);
+                    return NULL;
+                }
+            }
+            if (!json_append_owned(mat_arr, row_arr)) {
+                json_free(mat_arr);
+                json_free(obj);
+                json_free(arr_cm);
+                json_free(root);
+                return NULL;
+            }
+        }
+        if (!json_set_owned(obj, "Matrix", mat_arr) ||
+            !json_set_owned(obj, "Name", json_new_string(cm->name))) {
+            json_free(obj);
+            json_free(arr_cm);
+            json_free(root);
+            return NULL;
+        }
+        if (!json_append_owned(arr_cm, obj)) {
+            json_free(arr_cm);
+            json_free(root);
+            return NULL;
+        }
     }
+    if (!json_set_owned(root, "CustomColorMatrices", arr_cm)) { json_free(root); return NULL; }
 
     /* BrightnessShortcuts */
     JsonValue *arr_sc = json_new_array();
-    if (arr_sc) {
-        for (int i = 0; i < settings->shortcut_count && i < MAX_SHORTCUT_RULES; i++) {
-            const BrightnessShortcutRule *r = &settings->shortcuts[i];
-            JsonValue *obj = json_new_object();
-            if (!obj) continue;
-            json_set_owned(obj, "Id", json_new_string(r->id));
-            json_set_owned(obj, "Accelerator", json_new_string(r->accelerator));
-            json_set_owned(obj, "TargetMonitorId", json_new_string(r->target_monitor_id));
+    if (!arr_sc) { json_free(root); return NULL; }
+    for (int i = 0; i < settings->shortcut_count && i < MAX_SHORTCUT_RULES; i++) {
+        const BrightnessShortcutRule *r = &settings->shortcuts[i];
+        JsonValue *obj = json_new_object();
+        if (!obj) { json_free(arr_sc); json_free(root); return NULL; }
 
-            const char *feat_s = "Brightness";
-            switch (r->feature) {
-                case DDC_FEATURE_CONTRAST:   feat_s = "Contrast"; break;
-                case DDC_FEATURE_VOLUME:     feat_s = "Volume"; break;
-                case DDC_FEATURE_POWER_MODE: feat_s = "PowerMode"; break;
-                default:                     feat_s = "Brightness"; break;
-            }
-            json_set_owned(obj, "Feature", json_new_string(feat_s));
-
-            const char *act_s = "Increase";
-            if (r->action == SHORTCUT_DECREASE) act_s = "Decrease";
-            else if (r->action == SHORTCUT_SET_TO) act_s = "SetTo";
-            else if (r->action == SHORTCUT_TOGGLE) act_s = "Toggle";
-            json_set_owned(obj, "Action", json_new_string(act_s));
-            json_set_owned(obj, "Value", json_new_number((double)r->value));
-            json_set_owned(obj, "Unit", json_new_string(r->unit[0] ? r->unit : "%"));
-            json_set_owned(obj, "Modifiers", json_new_string(r->modifiers[0] ? r->modifiers : "Control"));
-            json_set_owned(obj, "Key", json_new_string(r->key[0] ? r->key : "None"));
-            json_set_owned(obj, "Enabled", json_new_bool(r->enabled));
-            json_append_owned(arr_sc, obj);
+        const char *feat_s = "Brightness";
+        switch (r->feature) {
+            case DDC_FEATURE_CONTRAST:   feat_s = "Contrast"; break;
+            case DDC_FEATURE_VOLUME:     feat_s = "Volume"; break;
+            case DDC_FEATURE_POWER_MODE: feat_s = "PowerMode"; break;
+            default:                     feat_s = "Brightness"; break;
         }
-        json_set_owned(root, "BrightnessShortcuts", arr_sc);
+        const char *act_s = "Increase";
+        if (r->action == SHORTCUT_DECREASE) act_s = "Decrease";
+        else if (r->action == SHORTCUT_SET_TO) act_s = "SetTo";
+        else if (r->action == SHORTCUT_TOGGLE) act_s = "Toggle";
+
+        bool rok = json_set_owned(obj, "Id", json_new_string(r->id)) &&
+                   json_set_owned(obj, "Accelerator", json_new_string(r->accelerator)) &&
+                   json_set_owned(obj, "TargetMonitorId", json_new_string(r->target_monitor_id)) &&
+                   json_set_owned(obj, "Feature", json_new_string(feat_s)) &&
+                   json_set_owned(obj, "Action", json_new_string(act_s)) &&
+                   json_set_owned(obj, "Value", json_new_number((double)r->value)) &&
+                   json_set_owned(obj, "Unit", json_new_string(r->unit[0] ? r->unit : "%")) &&
+                   json_set_owned(obj, "Modifiers", json_new_string(r->modifiers[0] ? r->modifiers : "Control")) &&
+                   json_set_owned(obj, "Key", json_new_string(r->key[0] ? r->key : "None")) &&
+                   json_set_owned(obj, "Enabled", json_new_bool(r->enabled));
+        if (!rok) { json_free(obj); json_free(arr_sc); json_free(root); return NULL; }
+        if (!json_append_owned(arr_sc, obj)) { json_free(arr_sc); json_free(root); return NULL; }
     }
+    if (!json_set_owned(root, "BrightnessShortcuts", arr_sc)) { json_free(root); return NULL; }
 
     /* MonitorNicknames & KnownMonitors */
     JsonValue *obj_nicks = json_new_object();
     JsonValue *arr_km = json_new_array();
+    if (!obj_nicks || !arr_km) {
+        json_free(obj_nicks);
+        json_free(arr_km);
+        json_free(root);
+        return NULL;
+    }
     for (int i = 0; i < settings->known_monitor_count && i < MAX_KNOWN_MONITORS; i++) {
         const KnownMonitorEntry *m = &settings->known_monitors[i];
         if (!m->hardware_id[0]) continue;
-        if (m->nickname[0] && obj_nicks) {
-            json_set_owned(obj_nicks, m->hardware_id, json_new_string(m->nickname));
+        if (m->nickname[0] && !json_set_owned(obj_nicks, m->hardware_id, json_new_string(m->nickname))) {
+            json_free(obj_nicks);
+            json_free(arr_km);
+            json_free(root);
+            return NULL;
         }
-        if (arr_km) {
-            JsonValue *mo = json_new_object();
-            if (!mo) continue;
-            json_set_owned(mo, "HardwareId", json_new_string(m->hardware_id));
-            json_set_owned(mo, "LegacyHardwareId", json_new_string(m->legacy_id));
-            json_set_owned(mo, "DeviceName", json_new_string(m->device_name));
-            json_set_owned(mo, "SystemModelName", json_new_string(m->system_model_name));
-            json_set_owned(mo, "Nickname", json_new_string(m->nickname));
-            json_set_owned(mo, "IsInternal", json_new_bool(m->is_internal));
-            json_set_owned(mo, "CustomDiagonalInches", json_new_number(m->custom_diagonal_inches));
-            json_set_owned(mo, "FirstSeen", json_new_string(m->first_seen));
-            json_set_owned(mo, "LastSeen", json_new_string(m->last_seen));
-            json_set_owned(mo, "DisplayName", json_new_string(m->nickname[0] ? m->nickname : m->system_model_name));
-            json_append_owned(arr_km, mo);
+        JsonValue *mo = json_new_object();
+        if (!mo) {
+            json_free(obj_nicks);
+            json_free(arr_km);
+            json_free(root);
+            return NULL;
+        }
+        bool mok = json_set_owned(mo, "HardwareId", json_new_string(m->hardware_id)) &&
+                   json_set_owned(mo, "LegacyHardwareId", json_new_string(m->legacy_id)) &&
+                   json_set_owned(mo, "DeviceName", json_new_string(m->device_name)) &&
+                   json_set_owned(mo, "SystemModelName", json_new_string(m->system_model_name)) &&
+                   json_set_owned(mo, "Nickname", json_new_string(m->nickname)) &&
+                   json_set_owned(mo, "IsInternal", json_new_bool(m->is_internal)) &&
+                   json_set_owned(mo, "CustomDiagonalInches", json_new_number(m->custom_diagonal_inches)) &&
+                   json_set_owned(mo, "FirstSeen", json_new_string(m->first_seen)) &&
+                   json_set_owned(mo, "LastSeen", json_new_string(m->last_seen)) &&
+                   json_set_owned(mo, "DisplayName", json_new_string(m->nickname[0] ? m->nickname : m->system_model_name));
+        if (!mok) {
+            json_free(mo);
+            json_free(obj_nicks);
+            json_free(arr_km);
+            json_free(root);
+            return NULL;
+        }
+        if (!json_append_owned(arr_km, mo)) {
+            json_free(obj_nicks);
+            json_free(arr_km);
+            json_free(root);
+            return NULL;
         }
     }
-    if (obj_nicks) json_set_owned(root, "MonitorNicknames", obj_nicks);
-    if (arr_km) json_set_owned(root, "KnownMonitors", arr_km);
+    if (!json_set_owned(root, "MonitorNicknames", obj_nicks)) {
+        json_free(arr_km);
+        json_free(root);
+        return NULL;
+    }
+    if (!json_set_owned(root, "KnownMonitors", arr_km)) { json_free(root); return NULL; }
 
-    json_set_owned(root, "UsePointsForBrightness", json_new_bool(settings->use_points_for_brightness));
+    if (!json_set_owned(root, "UsePointsForBrightness", json_new_bool(settings->use_points_for_brightness))) {
+        json_free(root);
+        return NULL;
+    }
     return root;
 }
 
 static bool write_json_atomic(const wchar_t *dest_path, const char *out_json) {
     if (!dest_path || !*dest_path || !out_json) return false;
     bool write_success = false;
-    wchar_t tmp_path[MAX_PATH + 32];
-    LONG seq = InterlockedIncrement(&g_tmpFileSeq);
-    swprintf(tmp_path, MAX_PATH + 32, L"%ls.%lu.%ld.tmp", dest_path, GetCurrentProcessId(), seq);
+    wchar_t tmp_path[MAX_PATH] = L"";
+    const wchar_t *slash = wcsrchr(dest_path, L'\\');
+    if (slash && (size_t)(slash - dest_path) < MAX_PATH - 15) {
+        wchar_t dir[MAX_PATH];
+        size_t dlen = (size_t)(slash - dest_path);
+        if (dlen == 0) {
+            dir[0] = L'\\';
+            dir[1] = L'\0';
+        } else if (dlen == 2 && dest_path[1] == L':') {
+            dir[0] = dest_path[0];
+            dir[1] = L':';
+            dir[2] = L'\\';
+            dir[3] = L'\0';
+        } else {
+            memcpy(dir, dest_path, dlen * sizeof(wchar_t));
+            dir[dlen] = L'\0';
+        }
+        if (GetTempFileNameW(dir, L"stb", 0, tmp_path) == 0) {
+            tmp_path[0] = L'\0';
+        }
+    }
+    if (!tmp_path[0]) {
+        LONG seq = InterlockedIncrement(&g_tmpFileSeq);
+        int n = _snwprintf(tmp_path, MAX_PATH, L"%ls.%lx.tmp",
+                           dest_path, (unsigned long)(GetCurrentProcessId() ^ (DWORD)seq));
+        if (n < 0 || n >= MAX_PATH) return false;
+    }
 
     HANDLE hOut = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hOut != INVALID_HANDLE_VALUE) {
@@ -915,15 +995,32 @@ static bool read_file_capped(HANDLE hFile, size_t max_bytes, char **out_buf, siz
     size_t sz = (size_t)liSize.QuadPart;
     char *buf = (char *)malloc(sz + 1);
     if (!buf) return false;
-    DWORD rd = 0;
-    if (!ReadFile(hFile, buf, (DWORD)sz, &rd, NULL) || rd == 0) {
+    size_t total = 0;
+    while (total < sz) {
+        DWORD rd = 0;
+        if (!ReadFile(hFile, buf + total, (DWORD)(sz - total), &rd, NULL)) {
+            free(buf);
+            return false;
+        }
+        if (rd == 0) break;
+        total += (size_t)rd;
+    }
+    if (total == 0) {
         free(buf);
         return false;
     }
-    buf[rd] = '\0';
+    buf[total] = '\0';
     *out_buf = buf;
-    if (out_len) *out_len = (size_t)rd;
+    if (out_len) *out_len = total;
     return true;
+}
+
+static HANDLE acquire_settings_file_mutex(void) {
+    HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
+    if (!hMutex && GetLastError() == ERROR_ACCESS_DENIED) {
+        hMutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, SETTINGS_FILE_MUTEX_NAME);
+    }
+    return hMutex;
 }
 
 bool settings_load(AppSettings *settings) {
@@ -933,7 +1030,7 @@ bool settings_load(AppSettings *settings) {
     wchar_t path[MAX_PATH];
     if (!settings_get_path(path, MAX_PATH)) return false;
 
-    HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
+    HANDLE hMutex = acquire_settings_file_mutex();
     if (!hMutex) return false;
     DWORD wr = WaitForSingleObject(hMutex, 2000);
     if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
@@ -977,7 +1074,7 @@ bool settings_save(const AppSettings *settings) {
     wchar_t path[MAX_PATH];
     if (!settings_get_path(path, MAX_PATH)) return false;
 
-    HANDLE hMutex = CreateMutexW(NULL, FALSE, SETTINGS_FILE_MUTEX_NAME);
+    HANDLE hMutex = acquire_settings_file_mutex();
     if (!hMutex) return false;
     DWORD wr = WaitForSingleObject(hMutex, 2000);
     if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
@@ -1123,8 +1220,8 @@ void settings_signal_reload(void) {
 static bool get_startup_lnk_path(wchar_t *out_path, size_t max_len) {
     wchar_t startup_dir[MAX_PATH];
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_STARTUP, NULL, 0, startup_dir))) {
-        swprintf(out_path, max_len, L"%ls\\SmartTaskbar++.lnk", startup_dir);
-        return true;
+        int n = swprintf(out_path, max_len, L"%ls\\SmartTaskbar++.lnk", startup_dir);
+        return (n > 0 && (size_t)n < max_len);
     }
     return false;
 }
@@ -1148,7 +1245,8 @@ bool startup_set(bool enable) {
     }
 
     wchar_t exe_path[MAX_PATH];
-    if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) == 0) return false;
+    DWORD exe_len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (exe_len == 0 || exe_len >= MAX_PATH) return false;
 
     wchar_t work_dir[MAX_PATH];
     wcsncpy(work_dir, exe_path, MAX_PATH - 1);

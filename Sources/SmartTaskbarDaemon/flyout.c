@@ -246,6 +246,9 @@ static void draw_popup_surface(HWND hwnd, HDC targetDC, const MenuRow *rows, int
     for (int i = 0; i < rowCount; i++) {
         const MenuRow *r = &rows[i];
         if (r->is_separator) {
+            if (r->rect.right <= r->rect.left || r->rect.bottom <= r->rect.top) {
+                continue;
+            }
             int midY = (r->rect.top + r->rect.bottom) / 2;
             HPEN oldP = (HPEN)SelectObject(hdc, g_hSepPen);
             MoveToEx(hdc, r->rect.left + ui_dip(5, dpi), midY, NULL);
@@ -318,6 +321,7 @@ static void submenu_hide(void) {
         ShowWindow(g_hSubmenu, SW_HIDE);
     }
     g_subHovered = -1;
+    g_subTrackingLeave = false;
 }
 
 static void build_submenu_rows(int width, UINT dpi) {
@@ -462,9 +466,7 @@ static void execute_menu_command(UINT cmd) {
     if (cmd == IDM_SCREEN_EFFECTS_SUBMENU) {
         for (int i = 0; i < g_mainRowCount; i++) {
             if (g_mainRows[i].id == IDM_SCREEN_EFFECTS_SUBMENU) {
-                if (g_hSubmenu && IsWindowVisible(g_hSubmenu)) {
-                    submenu_hide();
-                } else {
+                if (!g_hSubmenu || !IsWindowVisible(g_hSubmenu)) {
                     show_screen_effects_submenu(i);
                 }
                 break;
@@ -669,7 +671,10 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 if (is_popup_window_or_child(hOther) || is_popup_window_or_child(GetForegroundWindow())) {
                     return 0;
                 }
-                g_lastDeactivateTick = GetTickCount64();
+                int vkRBtn = GetSystemMetrics(SM_SWAPBUTTON) ? VK_LBUTTON : VK_RBUTTON;
+                if ((GetAsyncKeyState(vkRBtn) & 0x8000) != 0) {
+                    g_lastDeactivateTick = GetTickCount64();
+                }
                 flyout_hide();
                 return 0;
             }
@@ -871,6 +876,7 @@ void flyout_hide(void) {
         ShowWindow(g_hFlyout, SW_HIDE);
     }
     g_mainHovered = -1;
+    g_mainTrackingLeave = false;
 }
 
 void flyout_update_values(void) {

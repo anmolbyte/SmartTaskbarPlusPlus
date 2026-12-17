@@ -103,6 +103,7 @@ bool json_object_set(JsonValue *obj, const char *key, JsonValue *val) {
     if (!obj || obj->type != JSON_OBJECT || !key || !val) return false;
     for (size_t i = 0; i < obj->u.obj.count; i++) {
         if (strcmp(obj->u.obj.members[i].key, key) == 0) {
+            if (obj->u.obj.members[i].value == val) return true;
             json_free(obj->u.obj.members[i].value);
             obj->u.obj.members[i].value = val;
             return true;
@@ -110,6 +111,7 @@ bool json_object_set(JsonValue *obj, const char *key, JsonValue *val) {
     }
     if (obj->u.obj.count == obj->u.obj.cap) {
         size_t new_cap = obj->u.obj.cap ? obj->u.obj.cap * 2 : 8;
+        if (new_cap < obj->u.obj.cap || new_cap > SIZE_MAX / sizeof(JsonMember)) return false;
         JsonMember *nm = (JsonMember *)realloc(obj->u.obj.members, new_cap * sizeof(JsonMember));
         if (!nm) return false;
         obj->u.obj.members = nm;
@@ -127,6 +129,7 @@ bool json_array_append(JsonValue *arr, JsonValue *val) {
     if (!arr || arr->type != JSON_ARRAY || !val) return false;
     if (arr->u.arr.count == arr->u.arr.cap) {
         size_t new_cap = arr->u.arr.cap ? arr->u.arr.cap * 2 : 8;
+        if (new_cap < arr->u.arr.cap || new_cap > SIZE_MAX / sizeof(JsonValue *)) return false;
         JsonValue **ni = (JsonValue **)realloc(arr->u.arr.items, new_cap * sizeof(JsonValue *));
         if (!ni) return false;
         arr->u.arr.items = ni;
@@ -491,21 +494,25 @@ static JsonValue *parse_value(Parser *ps) {
         char dec_pt = (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point[0] : '.';
         double d = 0.0;
         char *endptr = NULL;
-        if (dec_pt == '.' || !dot_pos || num_len >= 128) {
+        if (dec_pt == '.' || !dot_pos) {
             d = strtod(start, &endptr);
             if (endptr == q && isfinite(d)) {
                 ps->p = q;
                 res = json_new_number(d);
             }
         } else {
-            char tmp_num[128];
-            memcpy(tmp_num, start, num_len);
-            tmp_num[num_len] = '\0';
-            tmp_num[(size_t)(dot_pos - start)] = dec_pt;
-            d = strtod(tmp_num, &endptr);
-            if (endptr == tmp_num + num_len && isfinite(d)) {
-                ps->p = q;
-                res = json_new_number(d);
+            char tmp_stack[128];
+            char *tmp_num = (num_len < sizeof(tmp_stack)) ? tmp_stack : (char *)malloc(num_len + 1);
+            if (tmp_num) {
+                memcpy(tmp_num, start, num_len);
+                tmp_num[num_len] = '\0';
+                tmp_num[(size_t)(dot_pos - start)] = dec_pt;
+                d = strtod(tmp_num, &endptr);
+                if (endptr == tmp_num + num_len && isfinite(d)) {
+                    ps->p = q;
+                    res = json_new_number(d);
+                }
+                if (tmp_num != tmp_stack) free(tmp_num);
             }
         }
     }

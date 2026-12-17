@@ -21,12 +21,14 @@ jobs:
     - name: Update Application Version
       run: |
         $version = "${{ github.ref_name }}".TrimStart('v')
-        $parts = $version.Split('.')
+        $numericVer = ($version -split '[-+]')[0]
+        $parts = @($numericVer.Split('.') | ForEach-Object { if ($_ -match '^\d+$') { $_ } else { '0' } })
         while ($parts.Count -lt 4) { $parts += '0' }
         $commaVer = ($parts[0..3]) -join ','
         $dotVer = ($parts[0..3]) -join '.'
         (Get-Content Sources/SmartTaskbarDaemon/settings.h) -replace '#define APP_VERSION_A ".*"', "#define APP_VERSION_A `"$version`"" -replace '#define APP_VERSION_W L".*"', "#define APP_VERSION_W L`"$version`"" | Set-Content Sources/SmartTaskbarDaemon/settings.h
-        (Get-Content Sources/SmartTaskbarDaemon/daemon.rc) -replace 'FILEVERSION\s+[0-9,]+', "FILEVERSION     $commaVer" -replace 'PRODUCTVERSION\s+[0-9,]+', "PRODUCTVERSION  $commaVer" -replace 'VALUE "FileVersion", ".*"', "VALUE `"FileVersion`", `"$dotVer`"" -replace 'VALUE "ProductVersion", ".*"', "VALUE `"ProductVersion`", `"$dotVer`"" | Set-Content Sources/SmartTaskbarDaemon/daemon.rc
+        (Get-Content Sources/SmartTaskbarDaemon/daemon.rc) -replace 'FILEVERSION\s+[0-9,]+', "FILEVERSION     $commaVer" -replace 'PRODUCTVERSION\s+[0-9,]+', "PRODUCTVERSION  $commaVer" -replace 'VALUE "FileVersion", ".*"', "VALUE `"FileVersion`", `"$dotVer\0`"" -replace 'VALUE "ProductVersion", ".*"', "VALUE `"ProductVersion`", `"$dotVer\0`"" | Set-Content Sources/SmartTaskbarDaemon/daemon.rc
+        (Get-Content Sources/SmartTaskbarDaemon/daemon.manifest) -replace 'assemblyIdentity version="[0-9.]+"', "assemblyIdentity version=`"$dotVer`"" | Set-Content Sources/SmartTaskbarDaemon/daemon.manifest
       shell: pwsh
 
     - name: Build SmartTaskbar++

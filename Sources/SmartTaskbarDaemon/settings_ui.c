@@ -25,7 +25,6 @@ void daemon_log(const char *fmt, ...);
 #define HOTKEYBOX_CLASS      L"SmartTaskbar_HotkeyBox_Class"
 
 #define WM_APP_UI_REBUILD_TAB    (WM_APP + 20)
-#define WM_APP_UI_BRIGHTNESS_MSG (WM_APP + 21)
 
 #define IDT_THRESHOLD_SAVE  101
 #define IDT_NICKNAME_SAVE   102
@@ -68,7 +67,7 @@ void daemon_log(const char *fmt, ...);
 #define IDC_MON_SLIDER_BASE      3150
 #define IDC_MON_VAL_BASE         3200
 #define IDC_MON_REMOVE_BASE      3250
-#define IDC_MON_SIZE_BASE        3280
+#define IDC_MON_SIZE_BASE        4300
 
 #define IDC_HK_BOX_BASE          3300
 #define IDC_HK_CLEAR_BASE        3400
@@ -146,10 +145,15 @@ static UINT g_dpi = 96;
 static int g_activeTab = 0;
 static int g_hoveredTab = -1;
 static bool g_tabTracking = false;
+static int g_tabPressed = -1;
 
 static int g_scrollY = 0;
 static int g_contentHeight = 0;
 static bool g_suppressEvents = false;
+static bool g_dirtyThreshold = false;
+static bool g_dirtyNickname = false;
+static bool g_dirtyHkVal = false;
+static bool g_dirtyMonSize = false;
 
 /* GDI resources created when settings open and freed on close */
 static HFONT g_fRegular = NULL;
@@ -224,7 +228,6 @@ static HWND g_hClrMatResetBtn = NULL;
 static HWND g_hClrCells[5][5];
 static int g_clrListCustomIdx = -1; /* -1 if built-in selected, else 0..custom_matrix_count-1 */
 static int g_clrCachedCustomCount = -1;
-static int g_briCachedMonCount = -1;
 static int g_briCachedRuleCount = -1;
 static HWND g_hUpdCheckBtn = NULL;
 static HWND g_hUpdLastLabel = NULL;
@@ -281,6 +284,7 @@ static void free_ui_resources(void) {
 
 typedef struct {
     char accel[128];
+    char prev_accel[128];
     char down_keys[HKBOX_MAX_DOWN][24];
     int down_count;
     bool is_recording;
@@ -431,6 +435,7 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
 
         case WM_SETFOCUS:
             if (d) {
+                settings_copy_str(d->prev_accel, sizeof(d->prev_accel), d->accel);
                 d->is_recording = true;
                 d->down_count = 0;
                 d->has_captured = false;
@@ -447,11 +452,12 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
                 d->down_count = 0;
                 d->has_captured = false;
                 if (was_rec) {
-                    if (captured && d->accel[0] && !accel_is_complete(d->accel)) {
-                        d->accel[0] = '\0';
+                    bool commit = (captured && accel_is_complete(d->accel));
+                    if (!commit) {
+                        settings_copy_str(d->accel, sizeof(d->accel), d->prev_accel);
                     }
                     hotkeys_suspend(false);
-                    if (captured) {
+                    if (commit) {
                         hkbox_notify_parent(hwnd, d);
                     }
                 }
@@ -469,12 +475,21 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             UINT vk = (UINT)wParam;
             if ((lParam & (1LL << 30)) != 0) return 0; /* Ignore auto-repeat */
 
-            if ((vk == VK_BACK || vk == VK_DELETE || vk == VK_ESCAPE) && d->down_count == 0) {
+            if ((vk == VK_BACK || vk == VK_DELETE) && d->down_count == 0) {
                 d->accel[0] = '\0';
                 d->is_recording = false;
                 d->has_captured = false;
                 hotkeys_suspend(false); /* Resume BEFORE notifying parent so hotkeys_reload() runs */
                 hkbox_notify_parent(hwnd, d);
+                InvalidateRect(hwnd, NULL, FALSE);
+                SetFocus(GetParent(hwnd));
+                return 0;
+            }
+            if (vk == VK_ESCAPE && d->down_count == 0) {
+                settings_copy_str(d->accel, sizeof(d->accel), d->prev_accel);
+                d->is_recording = false;
+                d->has_captured = false;
+                hotkeys_suspend(false);
                 InvalidateRect(hwnd, NULL, FALSE);
                 SetFocus(GetParent(hwnd));
                 return 0;
@@ -529,19 +544,32 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             if (!d) break;
             UINT vk = (UINT)wParam;
             char key_name[24];
+            bool is_mod_up = false;
             if (hotkeys_vk_to_name(vk, key_name, sizeof(key_name))) {
+                is_mod_up = is_modifier_token(key_name);
                 hkbox_remove_key(d, key_name);
+            }
+            /* Handle VK mismatch on keyup (e.g. Shift+Numpad changing VK_UP -> VK_NUMPAD8) */
+            if (!is_mod_up) {
+                for (int i = d->down_count - 1; i >= 0; i--) {
+                    if (!is_modifier_token(d->down_keys[i])) {
+                        hkbox_remove_key(d, d->down_keys[i]);
+                    }
+                }
             }
             hkbox_prune_released(d);
 
             if (d->down_count == 0 && d->is_recording && d->has_captured) {
-                if (!accel_is_complete(d->accel)) {
-                    d->accel[0] = '\0';
-                }
+                bool commit = accel_is_complete(d->accel);
                 d->is_recording = false;
                 d->has_captured = false;
+                if (!commit) {
+                    settings_copy_str(d->accel, sizeof(d->accel), d->prev_accel);
+                }
                 hotkeys_suspend(false);
-                hkbox_notify_parent(hwnd, d);
+                if (commit) {
+                    hkbox_notify_parent(hwnd, d);
+                }
                 InvalidateRect(hwnd, NULL, FALSE);
                 SetFocus(GetParent(hwnd));
             }
@@ -552,6 +580,7 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
             if (d && lParam) {
                 const wchar_t *wtxt = (const wchar_t *)lParam;
                 wide_to_utf8(wtxt, d->accel, sizeof(d->accel));
+                settings_copy_str(d->prev_accel, sizeof(d->prev_accel), d->accel);
                 d->has_captured = false;
                 InvalidateRect(hwnd, NULL, FALSE);
                 return TRUE;
@@ -608,7 +637,7 @@ static LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
                 SetTextColor(hdc, RGB(130, 135, 145));
             } else {
                 utf8_to_wide(d->accel, disp, 128);
-                SetTextColor(hdc, accel_has_primary(d->accel) ? RGB(20, 20, 20) : RGB(40, 80, 160));
+                SetTextColor(hdc, accel_is_complete(d->accel) ? RGB(20, 20, 20) : RGB(40, 80, 160));
             }
             DrawTextW(hdc, disp, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             if (oldF) SelectObject(hdc, oldF);
@@ -642,19 +671,85 @@ static HWND make_checkbox(HWND parent, const wchar_t *text, int x, int y, int w,
     return hw;
 }
 
+static void flush_pending_threshold(void);
+static void save_pending_monitor_sizes(bool normalize_ui);
+static void save_pending_nicknames_and_sync_combos(void);
+
+static void flush_dirty_page_edits(void) {
+    if (g_dirtyThreshold) {
+        g_dirtyThreshold = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_THRESHOLD_SAVE);
+        if (g_hThreshSlider && IsWindow(g_hThreshSlider)) {
+            flush_pending_threshold();
+        }
+    }
+    if (g_dirtyNickname) {
+        g_dirtyNickname = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_NICKNAME_SAVE);
+        bool has_ctrl = false;
+        for (int i = 0; i < g_monCtrlCount; i++) {
+            if (g_monCtrls[i].hNickEdit && IsWindow(g_monCtrls[i].hNickEdit)) {
+                has_ctrl = true;
+                break;
+            }
+        }
+        if (has_ctrl) {
+            save_pending_nicknames_and_sync_combos();
+        }
+    }
+    if (g_dirtyMonSize) {
+        g_dirtyMonSize = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
+        bool has_ctrl = false;
+        for (int i = 0; i < g_monCtrlCount; i++) {
+            if (g_monCtrls[i].hSizeEdit && IsWindow(g_monCtrls[i].hSizeEdit)) {
+                has_ctrl = true;
+                break;
+            }
+        }
+        if (has_ctrl) {
+            save_pending_monitor_sizes(true);
+        }
+    }
+    if (g_dirtyHkVal) {
+        g_dirtyHkVal = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE);
+        bool has_ctrl = false;
+        for (int i = 0; i < g_cardCtrlCount; i++) {
+            if (g_cardCtrls[i].hValEdit && IsWindow(g_cardCtrls[i].hValEdit)) {
+                has_ctrl = true;
+                break;
+            }
+        }
+        if (has_ctrl && g_settings) {
+            settings_save_locked_snapshot();
+            hotkeys_reload();
+        }
+    }
+}
+
 static void destroy_all_page_children(void) {
+    g_dirtyThreshold = false;
+    g_dirtyNickname = false;
+    g_dirtyMonSize = false;
+    g_dirtyHkVal = false;
+
     if (g_hPageWnd) {
         KillTimer(g_hPageWnd, IDT_THRESHOLD_SAVE);
         KillTimer(g_hPageWnd, IDT_NICKNAME_SAVE);
         KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE);
         KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
     }
+
+    bool prevSuppress = g_suppressEvents;
+    g_suppressEvents = true;
     HWND child = NULL;
     HWND prev = NULL;
     while ((child = GetWindow(g_hPageWnd, GW_CHILD)) != NULL && child != prev) {
         prev = child;
         DestroyWindow(child);
     }
+    g_suppressEvents = prevSuppress;
 
     g_monCtrlCount = 0;
     g_cardCtrlCount = 0;
@@ -710,10 +805,10 @@ static void update_scrollbar(void) {
 
     if (g_scrollY != oldScroll) {
         int delta = oldScroll - g_scrollY;
-        ScrollWindowEx(g_hPageWnd, 0, delta, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
         for (int i = 0; i < g_cardRectCount; i++) {
             OffsetRect(&g_cardRects[i].card_rect, 0, delta);
         }
+        ScrollWindowEx(g_hPageWnd, 0, delta, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
     }
 
     SCROLLINFO si;
@@ -740,6 +835,9 @@ static void scroll_page_to(int newY) {
     if (delta == 0) return;
 
     g_scrollY = newY;
+    for (int i = 0; i < g_cardRectCount; i++) {
+        OffsetRect(&g_cardRects[i].card_rect, 0, delta);
+    }
     ScrollWindowEx(g_hPageWnd, 0, delta, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
 
     SCROLLINFO si;
@@ -841,6 +939,12 @@ static void build_general_page(int pageW) {
     y += ui_dip(28, g_dpi);
 
     bool startup = startup_is_enabled();
+    if (startup != ps->start_on_login) {
+        settings_lock();
+        g_settings->start_on_login = startup;
+        settings_unlock();
+        ps->start_on_login = startup;
+    }
     g_hStartupCheck = make_checkbox(g_hPageWnd, L"Launch SmartTaskbar++ on Windows Startup",
                                     padX, y, colW, ui_dip(24, g_dpi), IDC_GEN_STARTUP,
                                     startup);
@@ -1134,7 +1238,6 @@ static void build_brightness_page(int pageW) {
     y += ui_dip(26, g_dpi);
 
     int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
-    g_briCachedMonCount = knownCount;
     g_briCachedRuleCount = ps->shortcut_count;
     populate_shared_targets(known, knownCount);
 
@@ -1420,6 +1523,7 @@ static void build_brightness_page(int pageW) {
                                                curX, row3Y, ui_dip(56, g_dpi), ui_dip(23, g_dpi),
                                                g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_VAL_BASE + i), g_hInstance, NULL);
                 SendMessageW(cc->hValEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(cc->hValEdit, EM_LIMITTEXT, 4, 0);
 
                 cc->hUpDown = CreateWindowExW(0, UPDOWN_CLASSW, L"",
                                               WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
@@ -1654,6 +1758,8 @@ static void rebuild_current_page(bool reset_scroll) {
 }
 
 static void flush_pending_threshold(void) {
+    if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_THRESHOLD_SAVE);
+    g_dirtyThreshold = false;
     if (g_settings && g_hThreshSlider && IsWindow(g_hThreshSlider)) {
         int pos = (int)SendMessageW(g_hThreshSlider, TBM_GETPOS, 0, 0);
         settings_lock();
@@ -1712,7 +1818,9 @@ static bool parse_size_override_input(const wchar_t *txt, bool finalize, double 
 }
 
 static void save_pending_monitor_sizes(bool normalize_ui) {
+    g_dirtyMonSize = false;
     if (!g_settings) return;
+    bool prevSuppress = g_suppressEvents;
     bool any_changed = false;
     for (int i = 0; i < g_monCtrlCount; i++) {
         if (!g_monCtrls[i].hSizeEdit || !IsWindow(g_monCtrls[i].hSizeEdit)) continue;
@@ -1729,7 +1837,7 @@ static void save_pending_monitor_sizes(bool normalize_ui) {
                 if (wcscmp(buf, norm) != 0) {
                     g_suppressEvents = true;
                     SetWindowTextW(g_monCtrls[i].hSizeEdit, norm);
-                    g_suppressEvents = false;
+                    g_suppressEvents = prevSuppress;
                 }
             }
         } else if (normalize_ui) {
@@ -1746,9 +1854,10 @@ static void save_pending_monitor_sizes(bool normalize_ui) {
             format_size_input_w(saved, norm, 32);
             g_suppressEvents = true;
             SetWindowTextW(g_monCtrls[i].hSizeEdit, norm);
-            g_suppressEvents = false;
+            g_suppressEvents = prevSuppress;
         }
     }
+    g_suppressEvents = prevSuppress;
     if (any_changed) {
         settings_save_locked_snapshot();
         taskbar_engine_invalidate_cache();
@@ -1756,7 +1865,9 @@ static void save_pending_monitor_sizes(bool normalize_ui) {
 }
 
 static void save_pending_nicknames_and_sync_combos(void) {
+    g_dirtyNickname = false;
     if (!g_settings) return;
+    bool prevSuppress = g_suppressEvents;
     bool any_changed = false;
     for (int i = 0; i < g_monCtrlCount; i++) {
         if (g_monCtrls[i].hNickEdit && IsWindow(g_monCtrls[i].hNickEdit)) {
@@ -1825,7 +1936,7 @@ static void save_pending_nicknames_and_sync_combos(void) {
                 if (newSel == -1) newSel = 0;
                 SendMessageW(cc->hTargetCombo, CB_SETCURSEL, (WPARAM)newSel, 0);
             }
-            g_suppressEvents = false;
+            g_suppressEvents = prevSuppress;
         }
         free(known);
         free(selIds);
@@ -1842,9 +1953,21 @@ static bool custom_matrix_name_exists(const AppSettings *s, const char *name, in
     return false;
 }
 
+static void copy_utf8_prefix(char *dst, size_t max_bytes, const char *src, size_t limit_bytes) {
+    if (!dst || max_bytes == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t cap = (limit_bytes < max_bytes - 1) ? limit_bytes : (max_bytes - 1);
+    size_t len = strnlen(src, cap);
+    if (len == cap && src[len] != '\0') {
+        while (len > 0 && ((unsigned char)src[len] & 0xC0) == 0x80) len--;
+    }
+    if (len > 0) memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 static void generate_unique_custom_name(const AppSettings *s, const char *base, char *out, size_t max_len) {
     char clean[64];
-    settings_copy_str(clean, sizeof(clean), (base && *base) ? base : "Custom Matrix");
+    copy_utf8_prefix(clean, sizeof(clean), (base && *base) ? base : "Custom Matrix", sizeof(clean) - 1);
     if (!custom_matrix_name_exists(s, clean, -1)) {
         settings_copy_str(out, max_len, clean);
         return;
@@ -1855,7 +1978,12 @@ static void generate_unique_custom_name(const AppSettings *s, const char *base, 
         snprintf(suffix, sizeof(suffix), " %d", n);
         size_t slen = strlen(suffix);
         size_t keep = (sizeof(candidate) - 1 > slen) ? (sizeof(candidate) - 1 - slen) : 0;
-        snprintf(candidate, sizeof(candidate), "%.*s%s", (int)keep, clean, suffix);
+        char prefix[64];
+        copy_utf8_prefix(prefix, sizeof(prefix), clean, keep);
+        size_t plen = strlen(prefix);
+        if (plen + slen >= sizeof(candidate)) plen = sizeof(candidate) - 1 - slen;
+        memcpy(candidate, prefix, plen);
+        memcpy(candidate + plen, suffix, slen + 1);
         if (!custom_matrix_name_exists(s, candidate, -1)) {
             settings_copy_str(out, max_len, candidate);
             return;
@@ -1888,10 +2016,10 @@ static void apply_full_settings_snapshot(const AppSettings *snap) {
     if (snap->auto_mode == AUTO_MODE_NONE) {
         taskbar_engine_restore(true);
     }
+    flyout_hide();
     taskbar_engine_invalidate_cache();
     brightness_refresh_monitors();
     hotkeys_reload();
-    flyout_update_values();
     if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
 }
 
@@ -1944,13 +2072,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 case SB_TOP:         pos = si.nMin; break;
                 case SB_BOTTOM:      pos = si.nMax; break;
             }
-            /* Note: g_cardRects track viewport coords directly since ScrollWindowEx shifts painted surface -> keep card_rect synced */
-            int prev = g_scrollY;
             scroll_page_to(pos);
-            int d = prev - g_scrollY;
-            for (int i = 0; i < g_cardRectCount; i++) {
-                OffsetRect(&g_cardRects[i].card_rect, 0, d);
-            }
             return 0;
         }
 
@@ -1958,18 +2080,14 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             int step = ui_dip(48, g_dpi);
             int lines = (delta > 0) ? -step : step;
-            int prev = g_scrollY;
             scroll_page_to(g_scrollY + lines);
-            int d = prev - g_scrollY;
-            for (int i = 0; i < g_cardRectCount; i++) {
-                OffsetRect(&g_cardRects[i].card_rect, 0, d);
-            }
             return 0;
         }
 
         case WM_TIMER:
             if (wParam == IDT_THRESHOLD_SAVE) {
                 KillTimer(hwnd, IDT_THRESHOLD_SAVE);
+                g_dirtyThreshold = false;
                 if (g_settings && g_hThreshSlider) {
                     int pos = (int)SendMessageW(g_hThreshSlider, TBM_GETPOS, 0, 0);
                     settings_lock();
@@ -1982,16 +2100,19 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             }
             if (wParam == IDT_NICKNAME_SAVE) {
                 KillTimer(hwnd, IDT_NICKNAME_SAVE);
+                g_dirtyNickname = false;
                 save_pending_nicknames_and_sync_combos();
                 return 0;
             }
             if (wParam == IDT_MON_SIZE_SAVE) {
                 KillTimer(hwnd, IDT_MON_SIZE_SAVE);
+                g_dirtyMonSize = false;
                 save_pending_monitor_sizes(false);
                 return 0;
             }
             if (wParam == IDT_HK_VAL_SAVE) {
                 KillTimer(hwnd, IDT_HK_VAL_SAVE);
+                g_dirtyHkVal = false;
                 settings_save_locked_snapshot();
                 hotkeys_reload();
                 return 0;
@@ -2090,6 +2211,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     settings_unlock();
                     sync_large_screen_ui_controls(dis, pos, dm);
                 }
+                g_dirtyThreshold = true;
                 SetTimer(hwnd, IDT_THRESHOLD_SAVE, 200, NULL);
                 return 0;
             }
@@ -2152,9 +2274,15 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             }
             if (id == IDC_GEN_STARTUP && code == BN_CLICKED) {
                 bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                startup_set(chk);
+                bool applied = startup_set(chk);
+                bool actual = applied ? chk : startup_is_enabled();
+                if (actual != chk) {
+                    g_suppressEvents = true;
+                    SendMessageW(hCtrl, BM_SETCHECK, actual ? BST_CHECKED : BST_UNCHECKED, 0);
+                    g_suppressEvents = false;
+                }
                 settings_lock();
-                g_settings->start_on_login = chk;
+                g_settings->start_on_login = actual;
                 settings_unlock();
                 settings_save_locked_snapshot();
                 return 0;
@@ -2264,8 +2392,10 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 CustomColorMatrix *cm = &g_settings->custom_matrices[g_settings->custom_matrix_count];
                 memset(cm, 0, sizeof(*cm));
                 if (is_clone) {
+                    char pref[58];
+                    copy_utf8_prefix(pref, sizeof(pref), g_settings->active_color_effect, 56);
                     char base[64];
-                    snprintf(base, sizeof(base), "%.56s Copy", g_settings->active_color_effect);
+                    snprintf(base, sizeof(base), "%s Copy", pref);
                     generate_unique_custom_name(g_settings, base, cm->name, sizeof(cm->name));
                     MAGCOLOREFFECT srcEff;
                     mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &srcEff);
@@ -2290,6 +2420,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             if (id == IDC_CLR_DEL_CUSTOM && code == BN_CLICKED) {
                 MAGCOLOREFFECT fx;
                 bool negEnabled = false;
+                bool deleted = false;
                 settings_lock();
                 int idx = g_clrListCustomIdx;
                 if (idx >= 0 && idx < g_settings->custom_matrix_count) {
@@ -2301,16 +2432,20 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     if (was_active) {
                         settings_copy_str(g_settings->active_color_effect, sizeof(g_settings->active_color_effect), "Negative");
                     }
+                    deleted = true;
                 }
                 negEnabled = g_settings->is_negative_enabled;
-                if (negEnabled) mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &fx);
+                if (deleted && negEnabled) mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &fx);
                 settings_unlock();
 
-                if (negEnabled) {
-                    mag_apply_matrix(&fx);
+                if (deleted) {
+                    g_clrListCustomIdx = -1;
+                    if (negEnabled) {
+                        mag_apply_matrix(&fx);
+                    }
+                    settings_save_locked_snapshot();
+                    PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
                 }
-                settings_save_locked_snapshot();
-                PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
                 return 0;
             }
             if (id == IDC_CLR_MAT_RESET && code == BN_CLICKED) {
@@ -2349,7 +2484,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                         trim_wide_inplace(cbuf);
                         wchar_t *endptr = NULL;
                         double dv = wcstod(cbuf, &endptr);
-                        if (!cbuf[0] || endptr == cbuf || *endptr != L'\0' || !isfinite(dv)) {
+                        if (!cbuf[0] || endptr == cbuf || *endptr != L'\0' || !isfinite(dv) || !isfinite((float)dv)) {
                             wchar_t msg[128];
                             swprintf(msg, 128, L"Invalid number at Row %d, Column %d.", r + 1, c + 1);
                             MessageBoxW(g_hSettingsWnd, msg, L"Invalid Matrix Value", MB_OK | MB_ICONWARNING);
@@ -2443,6 +2578,8 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             }
 
             if (id == IDC_BRI_ADD_HOTKEY && code == BN_CLICKED) {
+                flush_dirty_page_edits();
+                bool added = false;
                 settings_lock();
                 if (g_settings->shortcut_count < MAX_SHORTCUT_RULES) {
                     BrightnessShortcutRule *r = &g_settings->shortcuts[g_settings->shortcut_count++];
@@ -2455,32 +2592,39 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     strncpy(r->modifiers, "Control", sizeof(r->modifiers) - 1);
                     strncpy(r->key, "None", sizeof(r->key) - 1);
                     r->enabled = true;
+                    added = true;
                 }
                 settings_unlock();
-                settings_save_locked_snapshot();
-                hotkeys_reload();
-                PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                if (added) {
+                    settings_save_locked_snapshot();
+                    hotkeys_reload();
+                    PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                }
                 return 0;
             }
 
             /* Monitor Nickname Edit */
             if (id >= IDC_MON_NICK_BASE && id < IDC_MON_NICK_BASE + MAX_KNOWN_MONITORS && code == EN_CHANGE) {
+                g_dirtyNickname = true;
                 SetTimer(hwnd, IDT_NICKNAME_SAVE, 350, NULL);
                 return 0;
             }
             if (id >= IDC_MON_NICK_BASE && id < IDC_MON_NICK_BASE + MAX_KNOWN_MONITORS && code == EN_KILLFOCUS) {
                 KillTimer(hwnd, IDT_NICKNAME_SAVE);
+                g_dirtyNickname = false;
                 save_pending_nicknames_and_sync_combos();
                 return 0;
             }
 
             /* Monitor Size Override Edit */
             if (id >= IDC_MON_SIZE_BASE && id < IDC_MON_SIZE_BASE + MAX_KNOWN_MONITORS && code == EN_CHANGE) {
+                g_dirtyMonSize = true;
                 SetTimer(hwnd, IDT_MON_SIZE_SAVE, 400, NULL);
                 return 0;
             }
             if (id >= IDC_MON_SIZE_BASE && id < IDC_MON_SIZE_BASE + MAX_KNOWN_MONITORS && code == EN_KILLFOCUS) {
                 KillTimer(hwnd, IDT_MON_SIZE_SAVE);
+                g_dirtyMonSize = false;
                 save_pending_monitor_sizes(true);
                 return 0;
             }
@@ -2489,6 +2633,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             if (id >= IDC_MON_REMOVE_BASE && id < IDC_MON_REMOVE_BASE + MAX_KNOWN_MONITORS && code == BN_CLICKED) {
                 int idx = (int)(id - IDC_MON_REMOVE_BASE);
                 if (idx >= 0 && idx < g_monCtrlCount) {
+                    flush_dirty_page_edits();
                     brightness_forget_monitor(g_monCtrls[idx].hardware_id);
                     PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
                 }
@@ -2545,6 +2690,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             if (id >= IDC_HK_DELETE_BASE && id < IDC_HK_DELETE_BASE + MAX_SHORTCUT_RULES && code == BN_CLICKED) {
                 int idx = (int)(id - IDC_HK_DELETE_BASE);
                 if (idx >= 0 && idx < g_cardCtrlCount) {
+                    flush_dirty_page_edits();
                     const char *rid = g_cardCtrls[idx].rule_id;
                     settings_lock();
                     for (int k = 0; k < g_settings->shortcut_count; k++) {
@@ -2587,6 +2733,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             if (id >= IDC_HK_FEATURE_BASE && id < IDC_HK_FEATURE_BASE + MAX_SHORTCUT_RULES && code == CBN_SELCHANGE) {
                 int idx = (int)(id - IDC_HK_FEATURE_BASE);
                 if (idx >= 0 && idx < g_cardCtrlCount) {
+                    flush_dirty_page_edits();
                     int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
                     if (sel >= 0 && sel <= 3) {
                         settings_lock();
@@ -2621,29 +2768,40 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     settings_lock();
                     int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
                     bool rebuild = false;
+                    bool isPower = false;
+                    bool enablePowerCombo = false;
+                    bool updateRange = false;
+                    int newMinRange = 1;
                     if (rIdx >= 0) {
                         BrightnessShortcutRule *r = &g_settings->shortcuts[rIdx];
                         if (r->feature == DDC_FEATURE_POWER_MODE) {
+                            isPower = true;
                             r->action = (sel == 1) ? SHORTCUT_TOGGLE : SHORTCUT_SET_TO;
-                            if (g_cardCtrls[idx].hPowerCombo) {
-                                EnableWindow(g_cardCtrls[idx].hPowerCombo, (r->action == SHORTCUT_SET_TO) ? TRUE : FALSE);
-                            }
+                            enablePowerCombo = (r->action == SHORTCUT_SET_TO);
                         } else if (sel >= 0 && sel <= 2) {
                             r->action = (ShortcutAction)sel;
                             if (r->action != SHORTCUT_SET_TO && r->value < 1) {
                                 r->value = 1;
                                 rebuild = true;
                             }
-                            if (g_cardCtrls[idx].hUpDown) {
-                                SendMessageW(g_cardCtrls[idx].hUpDown, UDM_SETRANGE32,
-                                             (r->action == SHORTCUT_SET_TO) ? 0 : 1, 100);
-                            }
+                            updateRange = true;
+                            newMinRange = (r->action == SHORTCUT_SET_TO) ? 0 : 1;
                         }
                     }
                     settings_unlock();
+                    if (isPower && g_cardCtrls[idx].hPowerCombo) {
+                        EnableWindow(g_cardCtrls[idx].hPowerCombo, enablePowerCombo ? TRUE : FALSE);
+                    } else if (updateRange && g_cardCtrls[idx].hUpDown) {
+                        g_suppressEvents = true;
+                        SendMessageW(g_cardCtrls[idx].hUpDown, UDM_SETRANGE32, newMinRange, 100);
+                        g_suppressEvents = false;
+                    }
                     settings_save_locked_snapshot();
                     hotkeys_reload();
-                    if (rebuild) PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                    if (rebuild) {
+                        flush_dirty_page_edits();
+                        PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                    }
                 }
                 return 0;
             }
@@ -2663,14 +2821,36 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                         g_settings->shortcuts[rIdx].value = v;
                     }
                     settings_unlock();
+                    g_dirtyHkVal = true;
                     SetTimer(hwnd, IDT_HK_VAL_SAVE, 300, NULL);
                 }
                 return 0;
             }
             if (id >= IDC_HK_VAL_BASE && id < IDC_HK_VAL_BASE + MAX_SHORTCUT_RULES && code == EN_KILLFOCUS) {
+                int idx = (int)(id - IDC_HK_VAL_BASE);
+                if (g_cardCtrls && idx >= 0 && idx < g_cardCtrlCount && hCtrl) {
+                    int savedVal = -1;
+                    settings_lock();
+                    int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
+                    if (rIdx >= 0) savedVal = g_settings->shortcuts[rIdx].value;
+                    settings_unlock();
+                    if (savedVal >= 0) {
+                        wchar_t curTxt[16] = L"", normTxt[16] = L"";
+                        GetWindowTextW(hCtrl, curTxt, 16);
+                        swprintf(normTxt, 16, L"%d", savedVal);
+                        if (wcscmp(curTxt, normTxt) != 0) {
+                            g_suppressEvents = true;
+                            SetWindowTextW(hCtrl, normTxt);
+                            g_suppressEvents = false;
+                        }
+                    }
+                }
                 KillTimer(hwnd, IDT_HK_VAL_SAVE);
-                settings_save_locked_snapshot();
-                hotkeys_reload();
+                if (g_dirtyHkVal) {
+                    g_dirtyHkVal = false;
+                    settings_save_locked_snapshot();
+                    hotkeys_reload();
+                }
                 return 0;
             }
 
@@ -2718,6 +2898,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                          st.wYear, st.wMonth, st.wDay);
 
                 if (run_file_dialog(g_hSettingsWnd, true, filePath, MAX_PATH)) {
+                    if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd) || !g_hDaemonWnd || !IsWindow(g_hDaemonWnd)) return 0;
                     settings_lock();
                     AppSettings *snap = settings_alloc_copy(g_settings);
                     settings_unlock();
@@ -2726,15 +2907,19 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     if (exported) {
                         g_impStatusIsError = false;
                         swprintf(g_impStatusText, 512, L"Exported preferences to:\n%ls", filePath);
+                        if (g_hImpStatusLabel && IsWindow(g_hImpStatusLabel)) {
+                            SetWindowTextW(g_hImpStatusLabel, g_impStatusText);
+                            InvalidateRect(g_hImpStatusLabel, NULL, TRUE);
+                        }
                     } else {
                         g_impStatusIsError = true;
                         wcsncpy(g_impStatusText, L"Failed to export preferences file.", 511);
                         g_impStatusText[511] = L'\0';
+                        if (g_hImpStatusLabel && IsWindow(g_hImpStatusLabel)) {
+                            SetWindowTextW(g_hImpStatusLabel, g_impStatusText);
+                            InvalidateRect(g_hImpStatusLabel, NULL, TRUE);
+                        }
                         MessageBoxW(g_hSettingsWnd, L"Could not write the exported preferences file.", L"Export Error", MB_OK | MB_ICONERROR);
-                    }
-                    if (g_hImpStatusLabel) {
-                        SetWindowTextW(g_hImpStatusLabel, g_impStatusText);
-                        InvalidateRect(g_hImpStatusLabel, NULL, TRUE);
                     }
                 }
                 return 0;
@@ -2743,6 +2928,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             if (id == IDC_IMP_IMPORT_BTN && code == BN_CLICKED) {
                 wchar_t filePath[MAX_PATH] = L"";
                 if (run_file_dialog(g_hSettingsWnd, false, filePath, MAX_PATH)) {
+                    if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd) || !g_hDaemonWnd || !IsWindow(g_hDaemonWnd)) return 0;
                     AppSettings *imported = (AppSettings *)malloc(sizeof(AppSettings));
                     if (!imported) return 0;
                     char errA[256] = "";
@@ -2798,6 +2984,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 int ans = MessageBoxW(g_hSettingsWnd,
                                       L"Reset all SmartTaskbar++ settings, custom color matrices, and hotkeys back to defaults?",
                                       L"Reset Preferences", MB_YESNO | MB_ICONWARNING);
+                if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd) || !g_hDaemonWnd || !IsWindow(g_hDaemonWnd)) return 0;
                 if (ans == IDYES) {
                     AppSettings *snap = (AppSettings *)malloc(sizeof(AppSettings));
                     if (!snap) return 0;
@@ -2852,7 +3039,12 @@ static void draw_tab_bar(HWND hwnd, HDC targetDC) {
 
     HDC hdc = CreateCompatibleDC(targetDC);
     HBITMAP hbm = CreateCompatibleBitmap(targetDC, w, barH);
-    HBITMAP oldBm = (HBITMAP)SelectObject(hdc, hbm);
+    if (!hdc || !hbm) {
+        if (hdc) DeleteDC(hdc);
+        if (hbm) DeleteObject(hbm);
+        hdc = targetDC;
+    }
+    HBITMAP oldBm = (hdc != targetDC) ? (HBITMAP)SelectObject(hdc, hbm) : NULL;
 
     RECT barRect = { 0, 0, w, barH };
     FillRect(hdc, &barRect, g_brTabBar);
@@ -2893,10 +3085,12 @@ static void draw_tab_bar(HWND hwnd, HDC targetDC) {
     SelectObject(hdc, oldP);
     DeleteObject(hLinePen);
 
-    BitBlt(targetDC, 0, 0, w, barH, hdc, 0, 0, SRCCOPY);
-    SelectObject(hdc, oldBm);
-    DeleteObject(hbm);
-    DeleteDC(hdc);
+    if (hdc != targetDC) {
+        BitBlt(targetDC, 0, 0, w, barH, hdc, 0, 0, SRCCOPY);
+        SelectObject(hdc, oldBm);
+        DeleteObject(hbm);
+        DeleteDC(hdc);
+    }
 }
 
 static void resize_page_child(HWND hwnd) {
@@ -2918,6 +3112,13 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
             g_cardCtrls = (HotkeyCardCtrls *)calloc(MAX_SHORTCUT_RULES, sizeof(HotkeyCardCtrls));
             g_cardRects = (PaintedCardRect *)calloc(MAX_SHORTCUT_RULES, sizeof(PaintedCardRect));
             g_sharedTargetIds = (char (*)[128])calloc(MAX_KNOWN_MONITORS + 1, sizeof(*g_sharedTargetIds));
+            if (!g_monCtrls || !g_cardCtrls || !g_cardRects || !g_sharedTargetIds) {
+                free(g_monCtrls);        g_monCtrls = NULL;
+                free(g_cardCtrls);       g_cardCtrls = NULL;
+                free(g_cardRects);       g_cardRects = NULL;
+                free(g_sharedTargetIds); g_sharedTargetIds = NULL;
+                return -1;
+            }
 
             g_dpi = ui_get_window_dpi(hwnd);
             create_ui_fonts(g_dpi);
@@ -2936,6 +3137,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
                 0, barH, rc.right - rc.left, (rc.bottom - rc.top) - barH,
                 hwnd, NULL, g_hInstance, NULL
             );
+            if (!g_hPageWnd) {
+                free(g_monCtrls);        g_monCtrls = NULL;
+                free(g_cardCtrls);       g_cardCtrls = NULL;
+                free(g_cardRects);       g_cardRects = NULL;
+                free(g_sharedTargetIds); g_sharedTargetIds = NULL;
+                free_ui_resources();
+                return -1;
+            }
 
             rebuild_current_page(true);
             return 0;
@@ -2954,8 +3163,13 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
             return 0;
 
         case WM_DPICHANGED: {
+            flush_dirty_page_edits();
+            destroy_all_page_children();
+            g_scrollY = 0;
+            g_contentHeight = 0;
             UINT newDpi = HIWORD(wParam);
             if (newDpi > 0) g_dpi = newDpi;
+            /* Destroy child controls BEFORE deleting/recreating GDI fonts */
             create_ui_fonts(g_dpi);
             RECT *prc = (RECT *)lParam;
             SetWindowPos(hwnd, NULL, prc->left, prc->top,
@@ -2979,7 +3193,9 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
             int idx = hit_test_tab_bar(hwnd, pt);
             if (idx != g_hoveredTab) {
                 g_hoveredTab = idx;
-                RECT barRc = { 0, 0, 4096, ui_dip(44, g_dpi) };
+                RECT barRc;
+                GetClientRect(hwnd, &barRc);
+                barRc.bottom = ui_dip(44, g_dpi);
                 InvalidateRect(hwnd, &barRc, FALSE);
             }
             return 0;
@@ -2987,29 +3203,33 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
 
         case WM_MOUSELEAVE:
             g_tabTracking = false;
+            g_tabPressed = -1;
             if (g_hoveredTab != -1) {
                 g_hoveredTab = -1;
-                RECT barRc = { 0, 0, 4096, ui_dip(44, g_dpi) };
+                RECT barRc;
+                GetClientRect(hwnd, &barRc);
+                barRc.bottom = ui_dip(44, g_dpi);
                 InvalidateRect(hwnd, &barRc, FALSE);
             }
             return 0;
 
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            g_tabPressed = hit_test_tab_bar(hwnd, pt);
+            return 0;
+        }
+
         case WM_LBUTTONUP: {
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
             int idx = hit_test_tab_bar(hwnd, pt);
-            if (idx >= 0 && idx != g_activeTab) {
-                if (g_activeTab == 0) flush_pending_threshold();
-                if (g_activeTab == 2) {
-                    save_pending_nicknames_and_sync_combos();
-                    if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
-                    save_pending_monitor_sizes(true);
-                    if (g_hPageWnd && KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE)) {
-                        settings_save_locked_snapshot();
-                        hotkeys_reload();
-                    }
-                }
+            int pressed = g_tabPressed;
+            g_tabPressed = -1;
+            if (idx >= 0 && idx == pressed && idx != g_activeTab) {
+                flush_dirty_page_edits();
                 g_activeTab = idx;
-                RECT barRc = { 0, 0, 4096, ui_dip(44, g_dpi) };
+                RECT barRc;
+                GetClientRect(hwnd, &barRc);
+                barRc.bottom = ui_dip(44, g_dpi);
                 InvalidateRect(hwnd, &barRc, FALSE);
                 rebuild_current_page(true);
             }
@@ -3040,31 +3260,20 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         }
 
         case WM_CLOSE:
-            if (g_activeTab == 0) {
-                flush_pending_threshold();
-            }
-            if (g_activeTab == 2) {
-                save_pending_nicknames_and_sync_combos();
-                if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
-                save_pending_monitor_sizes(true);
-                if (g_hPageWnd && KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE)) {
-                    settings_save_locked_snapshot();
-                    hotkeys_reload();
-                }
-            }
+            flush_dirty_page_edits();
             hotkeys_suspend(false);
             DestroyWindow(hwnd);
             return 0;
 
         case WM_DESTROY:
             if (g_hPageWnd) {
-                KillTimer(g_hPageWnd, IDT_THRESHOLD_SAVE);
-                KillTimer(g_hPageWnd, IDT_NICKNAME_SAVE);
-                KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE);
-                KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
                 destroy_all_page_children();
+                DestroyWindow(g_hPageWnd);
                 g_hPageWnd = NULL;
             }
+            g_tabTracking = false;
+            g_hoveredTab = -1;
+            g_tabPressed = -1;
             free(g_monCtrls);        g_monCtrls = NULL;
             free(g_cardCtrls);       g_cardCtrls = NULL;
             free(g_cardRects);       g_cardRects = NULL;
@@ -3130,7 +3339,7 @@ void settings_ui_show(HWND hDaemonWnd) {
     if (hDaemonWnd) g_hDaemonWnd = hDaemonWnd;
 
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
-        ShowWindow(g_hSettingsWnd, SW_RESTORE);
+        ShowWindow(g_hSettingsWnd, IsIconic(g_hSettingsWnd) ? SW_RESTORE : SW_SHOW);
         AllowSetForegroundWindow(ASFW_ANY);
         SetForegroundWindow(g_hSettingsWnd);
         return;
@@ -3142,13 +3351,21 @@ void settings_ui_show(HWND hDaemonWnd) {
     MONITORINFO mi;
     memset(&mi, 0, sizeof(mi));
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(hMon, &mi);
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
+    }
 
     UINT dpi = ui_get_monitor_dpi(hMon);
     int w = ui_dip(760, dpi);
     int h = ui_dip(600, dpi);
-    int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
-    int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+    int workW = mi.rcWork.right - mi.rcWork.left;
+    int workH = mi.rcWork.bottom - mi.rcWork.top;
+    if (workW > 0 && w > workW) w = workW;
+    if (workH > 0 && h > workH) h = workH;
+    int x = mi.rcWork.left + (workW - w) / 2;
+    int y = mi.rcWork.top + (workH - h) / 2;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
 
     g_hSettingsWnd = CreateWindowExW(
         0,
@@ -3190,13 +3407,16 @@ void settings_ui_refresh(void) {
         if (g_hDisableLargeCheck) SendMessageW(g_hDisableLargeCheck, BM_SETCHECK, s->disable_large_screen_override ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hClickCombo) SendMessageW(g_hClickCombo, CB_SETCURSEL, (WPARAM)s->click_action, 0);
         if (g_hDetectCombo) SendMessageW(g_hDetectCombo, CB_SETCURSEL, (WPARAM)(s->detection_mode == SCREEN_DETECTION_ANY ? 1 : 0), 0);
-        if (g_hThreshSlider) SendMessageW(g_hThreshSlider, TBM_SETPOS, TRUE, (LPARAM)s->large_screen_threshold);
+        int tVal = (int)s->large_screen_threshold;
+        if (tVal < 10) tVal = 10;
+        if (tVal > 85) tVal = 85;
+        if (g_hThreshSlider) SendMessageW(g_hThreshSlider, TBM_SETPOS, TRUE, (LPARAM)tVal);
         if (g_hThreshLabel) {
             wchar_t tbuf[64];
-            swprintf(tbuf, 64, L"Threshold: %d\"", (int)s->large_screen_threshold);
+            swprintf(tbuf, 64, L"Threshold: %d\"", tVal);
             SetWindowTextW(g_hThreshLabel, tbuf);
         }
-        sync_large_screen_ui_controls(s->disable_large_screen_override, (int)s->large_screen_threshold, s->detection_mode);
+        sync_large_screen_ui_controls(s->disable_large_screen_override, tVal, s->detection_mode);
     } else if (g_activeTab == 1) {
         if (g_hClrEnableCheck) SendMessageW(g_hClrEnableCheck, BM_SETCHECK, s->is_negative_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
         if (s->custom_matrix_count != g_clrCachedCustomCount) {
@@ -3241,18 +3461,43 @@ void settings_ui_refresh(void) {
         }
 
         KnownMonitorView *known = (KnownMonitorView *)calloc(MAX_KNOWN_MONITORS, sizeof(KnownMonitorView));
-        int knownCount = known ? brightness_get_known_monitors(known, MAX_KNOWN_MONITORS) : g_briCachedMonCount;
-        free(known);
-        if (!editing && (knownCount != g_briCachedMonCount || s->shortcut_count != g_briCachedRuleCount)) {
+        int knownCount = known ? brightness_get_known_monitors(known, MAX_KNOWN_MONITORS) : g_monCtrlCount;
+        bool monsChanged = (knownCount != g_monCtrlCount);
+        for (int i = 0; !monsChanged && known && i < knownCount; i++) {
+            if (!g_monCtrls ||
+                _stricmp(g_monCtrls[i].hardware_id, known[i].hardware_id) != 0 ||
+                g_monCtrls[i].is_connected != known[i].is_connected ||
+                g_monCtrls[i].supports_brightness != known[i].supports_brightness) {
+                monsChanged = true;
+            }
+        }
+        if (!editing && (monsChanged || s->shortcut_count != g_briCachedRuleCount)) {
             PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
         } else {
             HWND hUnit = GetDlgItem(g_hPageWnd, IDC_BRI_UNIT_COMBO);
             if (hUnit) SendMessageW(hUnit, CB_SETCURSEL, s->use_points_for_brightness ? 1 : 0, 0);
+            for (int i = 0; known && i < knownCount && i < g_monCtrlCount && g_monCtrls; i++) {
+                if (g_monCtrls[i].is_connected && g_monCtrls[i].supports_brightness &&
+                    _stricmp(g_monCtrls[i].hardware_id, known[i].hardware_id) == 0) {
+                    if (g_monCtrls[i].hSlider && IsWindow(g_monCtrls[i].hSlider)) {
+                        int cur = (int)SendMessageW(g_monCtrls[i].hSlider, TBM_GETPOS, 0, 0);
+                        if (cur != known[i].current_brightness) {
+                            SendMessageW(g_monCtrls[i].hSlider, TBM_SETPOS, TRUE, known[i].current_brightness);
+                        }
+                    }
+                    if (g_monCtrls[i].hValLabel && IsWindow(g_monCtrls[i].hValLabel)) {
+                        wchar_t vbuf[32];
+                        ui_format_brightness_text(known[i].current_brightness, s->use_points_for_brightness, vbuf, 32);
+                        SetWindowTextW(g_monCtrls[i].hValLabel, vbuf);
+                    }
+                }
+            }
             for (int i = 0; i < g_cardCtrlCount && g_cardCtrls; i++) {
                 update_card_status_label(&g_cardCtrls[i]);
                 if (g_cardCtrls[i].hStatusLabel) InvalidateRect(g_cardCtrls[i].hStatusLabel, NULL, TRUE);
             }
         }
+        free(known);
     } else if (g_activeTab == 3) {
         if (g_hUpdAutoCheck) SendMessageW(g_hUpdAutoCheck, BM_SETCHECK, s->check_for_updates ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hUpdFreqCombo) {
@@ -3271,7 +3516,7 @@ void settings_ui_refresh(void) {
 }
 
 void settings_ui_on_brightness_changed(const char *hardware_id, int brightness) {
-    if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd) || g_activeTab != 2 || !hardware_id) return;
+    if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd) || g_activeTab != 2 || !hardware_id || !g_monCtrls) return;
     bool pts = false;
     if (g_settings) {
         settings_lock();

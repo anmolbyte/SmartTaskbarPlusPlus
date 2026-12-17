@@ -46,7 +46,7 @@ int main(void) {
 
     wchar_t path[MAX_PATH], bak[MAX_PATH];
     settings_get_path(path, MAX_PATH);
-    swprintf(bak, MAX_PATH, L"%ls.racetest.bak", path);
+    if (swprintf(bak, MAX_PATH, L"%ls.racetest.bak", path) < 0) return 1;
     BOOL had_orig = CopyFileW(path, bak, FALSE);
 
     /* Ensure initial file exists so initial concurrent reads never hit missing file */
@@ -55,16 +55,23 @@ int main(void) {
     settings_save(&init_s);
 
     HANDLE hThreads[NUM_THREADS];
+    int created = 0;
     for (int i = 0; i < NUM_THREADS; i++) {
         hThreads[i] = CreateThread(NULL, 0, WorkerThread, (LPVOID)(intptr_t)i, 0, NULL);
         if (!hThreads[i]) {
             printf("[FAIL] Failed to create thread %d\n", i);
+            if (created > 0) {
+                WaitForMultipleObjects((DWORD)created, hThreads, TRUE, 30000);
+                for (int j = 0; j < created; j++) CloseHandle(hThreads[j]);
+            }
             if (had_orig) MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);
+            else DeleteFileW(path);
             return 1;
         }
+        created++;
     }
 
-    WaitForMultipleObjects(NUM_THREADS, hThreads, TRUE, 30000);
+    DWORD waitRes = WaitForMultipleObjects(NUM_THREADS, hThreads, TRUE, 30000);
 
     for (int i = 0; i < NUM_THREADS; i++) {
         CloseHandle(hThreads[i]);
@@ -72,6 +79,13 @@ int main(void) {
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);
+    } else {
+        DeleteFileW(path);
+    }
+
+    if (waitRes != WAIT_OBJECT_0) {
+        printf("\n[FAILURE] Worker threads timed out (waitRes=%lu)!\n", waitRes);
+        return 1;
     }
 
     printf("\nTest Results:\n");

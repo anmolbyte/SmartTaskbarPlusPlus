@@ -91,6 +91,25 @@ static bool ends_with_ci(const char *s, const char *suffix) {
     return _stricmp(s + (slen - flen), suffix) == 0;
 }
 
+static void copy_utf8_trunc(char *dst, size_t max_len, const char *src) {
+    if (!dst || max_len == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t slen = strlen(src);
+    if (slen < max_len) {
+        memcpy(dst, src, slen + 1);
+        return;
+    }
+    size_t cut = max_len - 1;
+    while (cut > 0 && ((unsigned char)src[cut] & 0xC0) == 0x80) {
+        cut--;
+    }
+    if (cut > 0) memcpy(dst, src, cut);
+    dst[cut] = '\0';
+}
+
 typedef HINTERNET (WINAPI *pfnWinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef BOOL      (WINAPI *pfnWinHttpSetTimeouts)(HINTERNET, int, int, int, int);
 typedef HINTERNET (WINAPI *pfnWinHttpConnect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
@@ -104,41 +123,6 @@ typedef BOOL      (WINAPI *pfnWinHttpCloseHandle)(HINTERNET);
 
 static volatile LONG g_abortUpdate = 0;
 static HANDLE g_hUpdateThread = NULL;
-static CRITICAL_SECTION g_httpCs;
-static INIT_ONCE g_httpCsOnce = INIT_ONCE_STATIC_INIT;
-static HINTERNET g_activeSession = NULL;
-static HINTERNET g_activeConnect = NULL;
-static HINTERNET g_activeRequest = NULL;
-static pfnWinHttpCloseHandle g_activeCloseFn = NULL;
-
-static BOOL CALLBACK init_http_cs(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *lpContext) {
-    (void)InitOnce; (void)Parameter; (void)lpContext;
-    InitializeCriticalSection(&g_httpCs);
-    return TRUE;
-}
-
-static void ensure_http_cs(void) {
-    InitOnceExecuteOnce(&g_httpCsOnce, init_http_cs, NULL, NULL);
-}
-
-static void close_tracked_http_handles(void) {
-    ensure_http_cs();
-    EnterCriticalSection(&g_httpCs);
-    pfnWinHttpCloseHandle fnClose = g_activeCloseFn;
-    HINTERNET hReq = g_activeRequest;
-    HINTERNET hConn = g_activeConnect;
-    HINTERNET hSess = g_activeSession;
-    g_activeRequest = NULL;
-    g_activeConnect = NULL;
-    g_activeSession = NULL;
-    g_activeCloseFn = NULL;
-    if (fnClose) {
-        if (hReq)  fnClose(hReq);
-        if (hConn) fnClose(hConn);
-        if (hSess) fnClose(hSess);
-    }
-    LeaveCriticalSection(&g_httpCs);
-}
 
 static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)lpParam;
@@ -152,6 +136,11 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         return 0;
     }
     res->manual_check = manual;
+
+    pfnWinHttpCloseHandle fnClose = NULL;
+    HINTERNET hSession = NULL;
+    HINTERNET hConnect = NULL;
+    HINTERNET hRequest = NULL;
 
     HMODULE hWinHttp = LoadLibraryW(L"winhttp.dll");
     if (!hWinHttp) {
@@ -168,7 +157,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     pfnWinHttpQueryHeaders       fnQueryHdr   = (pfnWinHttpQueryHeaders)(void *)GetProcAddress(hWinHttp, "WinHttpQueryHeaders");
     pfnWinHttpQueryDataAvailable fnQueryAvail = (pfnWinHttpQueryDataAvailable)(void *)GetProcAddress(hWinHttp, "WinHttpQueryDataAvailable");
     pfnWinHttpReadData           fnReadData   = (pfnWinHttpReadData)(void *)GetProcAddress(hWinHttp, "WinHttpReadData");
-    pfnWinHttpCloseHandle        fnClose      = (pfnWinHttpCloseHandle)(void *)GetProcAddress(hWinHttp, "WinHttpCloseHandle");
+    fnClose                                   = (pfnWinHttpCloseHandle)(void *)GetProcAddress(hWinHttp, "WinHttpCloseHandle");
 
     if (!fnOpen || !fnTimeouts || !fnConnect || !fnOpenReq || !fnSendReq ||
         !fnRecvResp || !fnQueryHdr || !fnQueryAvail || !fnReadData || !fnClose) {
@@ -178,71 +167,45 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
 
     if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) goto done;
 
-    HINTERNET hSession = fnOpen(L"SmartTaskbar-App",
-                                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                WINHTTP_NO_PROXY_NAME,
-                                WINHTTP_NO_PROXY_BYPASS, 0);
+    hSession = fnOpen(L"SmartTaskbar-App",
+                      WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                      WINHTTP_NO_PROXY_NAME,
+                      WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
         swprintf(res->error_msg, 256, L"WinHttpOpen failed (error %lu).", GetLastError());
         goto done;
     }
 
-    ensure_http_cs();
-    EnterCriticalSection(&g_httpCs);
-    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) {
-        LeaveCriticalSection(&g_httpCs);
-        fnClose(hSession);
-        goto done;
-    }
-    g_activeCloseFn = fnClose;
-    g_activeSession = hSession;
-    LeaveCriticalSection(&g_httpCs);
+    fnTimeouts(hSession, 3000, 3000, 3000, 5000);
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) goto done;
 
-    fnTimeouts(hSession, 5000, 5000, 5000, 10000);
-
-    HINTERNET hConnect = fnConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    hConnect = fnConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect) {
         swprintf(res->error_msg, 256, L"Could not connect to GitHub (error %lu).", GetLastError());
-        close_tracked_http_handles();
         goto done;
     }
 
-    EnterCriticalSection(&g_httpCs);
-    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0 || g_activeSession == NULL) {
-        LeaveCriticalSection(&g_httpCs);
-        fnClose(hConnect);
-        close_tracked_http_handles();
-        goto done;
-    }
-    g_activeConnect = hConnect;
-    LeaveCriticalSection(&g_httpCs);
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) goto done;
 
-    HINTERNET hRequest = fnOpenReq(hConnect, L"GET",
-                                   L"/repos/anmolbyte/SmartTaskbarPlusPlus/releases/latest",
-                                   NULL, WINHTTP_NO_REFERER,
-                                   WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                   WINHTTP_FLAG_SECURE);
+    hRequest = fnOpenReq(hConnect, L"GET",
+                         L"/repos/anmolbyte/SmartTaskbarPlusPlus/releases/latest",
+                         NULL, WINHTTP_NO_REFERER,
+                         WINHTTP_DEFAULT_ACCEPT_TYPES,
+                         WINHTTP_FLAG_SECURE);
     if (!hRequest) {
         swprintf(res->error_msg, 256, L"WinHttpOpenRequest failed (error %lu).", GetLastError());
-        close_tracked_http_handles();
         goto done;
     }
 
-    EnterCriticalSection(&g_httpCs);
-    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0 || g_activeConnect == NULL) {
-        LeaveCriticalSection(&g_httpCs);
-        fnClose(hRequest);
-        close_tracked_http_handles();
-        goto done;
-    }
-    g_activeRequest = hRequest;
-    LeaveCriticalSection(&g_httpCs);
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) goto done;
 
     BOOL ok = fnSendReq(hRequest,
                         L"Accept: application/vnd.github+json\r\n",
                         (DWORD)-1L,
                         WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    if (ok) ok = fnRecvResp(hRequest, NULL);
+    if (ok && InterlockedCompareExchange(&g_abortUpdate, 0, 0) == 0) {
+        ok = fnRecvResp(hRequest, NULL);
+    }
 
     DWORD statusCode = 0;
     DWORD statusSize = sizeof(statusCode);
@@ -259,7 +222,6 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         } else {
             swprintf(res->error_msg, 256, L"GitHub API returned HTTP %lu.", statusCode);
         }
-        close_tracked_http_handles();
         goto done;
     }
 
@@ -290,7 +252,12 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         json_buf[total] = '\0';
     }
 
-    close_tracked_http_handles();
+    if (fnClose) {
+        if (hRequest) { fnClose(hRequest); hRequest = NULL; }
+        if (hConnect) { fnClose(hConnect); hConnect = NULL; }
+        if (hSession) { fnClose(hSession); hSession = NULL; }
+    }
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) { free(json_buf); goto done; }
 
     if (!json_buf || total == 0) {
         free(json_buf);
@@ -323,9 +290,9 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     }
 
     const char *trimmed = skip_v_prefix(tag);
-    strncpy(res->latest_version, trimmed, sizeof(res->latest_version) - 1);
+    copy_utf8_trunc(res->latest_version, sizeof(res->latest_version), trimmed);
     const char *body = json_get_string_member(root, "body", "");
-    strncpy(res->body, body, sizeof(res->body) - 1);
+    copy_utf8_trunc(res->body, sizeof(res->body), body);
 
     if (updater_is_newer_version(trimmed, APP_VERSION_A)) {
         res->update_available = true;
@@ -336,8 +303,9 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
                 const char *aname = json_get_string_member(a, "name", "");
                 if (ends_with_ci(aname, "Setup.exe") || _stricmp(aname, "SmartTaskbarDaemon.exe") == 0) {
                     const char *dl = json_get_string_member(a, "browser_download_url", "");
-                    if (*dl && _strnicmp(dl, "https://", 8) == 0) {
-                        strncpy(res->download_url, dl, sizeof(res->download_url) - 1);
+                    if (*dl && _strnicmp(dl, "https://", 8) == 0 &&
+                        strlen(dl) < sizeof(res->download_url)) {
+                        settings_copy_str(res->download_url, sizeof(res->download_url), dl);
                         if (ends_with_ci(aname, "Setup.exe")) break;
                     }
                 }
@@ -348,7 +316,11 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     json_free(root);
 
 done:
-    close_tracked_http_handles();
+    if (fnClose) {
+        if (hRequest) fnClose(hRequest);
+        if (hConnect) fnClose(hConnect);
+        if (hSession) fnClose(hSession);
+    }
     if (hWinHttp) FreeLibrary(hWinHttp);
     if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0 ||
         !hNotify || !IsWindow(hNotify) ||
@@ -394,19 +366,20 @@ bool updater_should_check_now(const AppSettings *settings) {
 }
 
 void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settings) {
-    if (!hDaemonWnd || !settings || g_promptOpen) return;
+    if (!hDaemonWnd || !settings) return;
+    if (g_promptOpen) {
+        if (manual_check) settings_ui_on_update_done();
+        return;
+    }
     if (InterlockedCompareExchange(&g_isChecking, 1, 0) != 0) {
         return;
     }
 
-    ensure_http_cs();
-    EnterCriticalSection(&g_httpCs);
     if (g_hUpdateThread) {
         CloseHandle(g_hUpdateThread);
         g_hUpdateThread = NULL;
     }
     InterlockedExchange(&g_abortUpdate, 0);
-    LeaveCriticalSection(&g_httpCs);
 
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)malloc(sizeof(UpdateThreadCtx));
     if (!ctx) {
@@ -419,9 +392,7 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
 
     HANDLE hThread = CreateThread(NULL, 0, UpdateWorkerThread, ctx, 0, NULL);
     if (hThread) {
-        EnterCriticalSection(&g_httpCs);
         g_hUpdateThread = hThread;
-        LeaveCriticalSection(&g_httpCs);
     } else {
         free(ctx);
         InterlockedExchange(&g_isChecking, 0);
@@ -475,7 +446,7 @@ static void show_update_prompt_dialog(HWND hDaemonWnd, HWND hOwner, AppSettings 
 
     int ans = MessageBoxW(hOwner, prompt, L"SmartTaskbar++ Update Available",
                           MB_YESNOCANCEL | MB_ICONINFORMATION | flags);
-    if (hDaemonWnd && !IsWindow(hDaemonWnd)) {
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0 || (hDaemonWnd && !IsWindow(hDaemonWnd))) {
         g_promptOpen = false;
         return;
     }
@@ -558,6 +529,7 @@ void updater_flush_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
 }
 
 void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings) {
+    if (g_promptOpen) return;
     if (!g_pendingUpdate) {
         if (hDaemonWnd) PostMessageW(hDaemonWnd, WM_APP_SHOW_SETTINGS, 0, 0);
         return;
@@ -571,17 +543,16 @@ void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *s
 
 void updater_cleanup(void) {
     InterlockedExchange(&g_abortUpdate, 1);
-    close_tracked_http_handles();
-    ensure_http_cs();
-    EnterCriticalSection(&g_httpCs);
     HANDLE hThread = g_hUpdateThread;
     g_hUpdateThread = NULL;
-    LeaveCriticalSection(&g_httpCs);
+    bool joined = true;
     if (hThread) {
-        WaitForSingleObject(hThread, 2500);
+        if (WaitForSingleObject(hThread, 2500) != WAIT_OBJECT_0) {
+            joined = false;
+        }
         CloseHandle(hThread);
     }
-    InterlockedExchange(&g_isChecking, 0);
+    if (joined) InterlockedExchange(&g_isChecking, 0);
     if (g_pendingUpdate) {
         free(g_pendingUpdate);
         g_pendingUpdate = NULL;
@@ -606,11 +577,13 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
     UINT flags = hOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
 
     if (!res->success) {
-        if (res->manual_check) {
+        if (res->manual_check && !g_promptOpen) {
+            g_promptOpen = true;
             wchar_t msg[512];
             swprintf(msg, 512, L"Failed to check for updates.\n\n%ls",
                      res->error_msg[0] ? res->error_msg : L"Unknown error.");
             MessageBoxW(hOwner, msg, L"Update Error", MB_OK | MB_ICONWARNING | flags);
+            g_promptOpen = false;
         }
         free(res);
         return;
@@ -618,13 +591,31 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
 
     if (res->update_available) {
         if (!res->download_url[0]) {
-            if (res->manual_check) {
+            if (res->manual_check && !g_promptOpen) {
+                g_promptOpen = true;
                 wchar_t verW[32], msg[256];
                 utf8_to_wide(res->latest_version, verW, 32);
                 swprintf(msg, 256, L"Version v%ls is available, but no downloadable release asset was found.", verW);
                 MessageBoxW(hOwner, msg, L"Update Available", MB_OK | MB_ICONINFORMATION | flags);
+                g_promptOpen = false;
             }
             free(res);
+            return;
+        }
+
+        if (!res->manual_check && settings) {
+            settings_lock();
+            bool skipped = (settings->skipped_version[0] &&
+                            _stricmp(skip_v_prefix(settings->skipped_version), res->latest_version) == 0);
+            settings_unlock();
+            if (skipped) {
+                free(res);
+                return;
+            }
+        }
+
+        if (g_promptOpen) {
+            set_pending_update(res);
             return;
         }
 
@@ -638,25 +629,15 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
             return;
         }
 
-        if (settings) {
-            settings_lock();
-            bool skipped = (settings->skipped_version[0] &&
-                            _stricmp(skip_v_prefix(settings->skipped_version), res->latest_version) == 0);
-            settings_unlock();
-            if (skipped) {
-                free(res);
-                return;
-            }
-        }
-
         set_pending_update(res);
         try_notify_pending(hDaemonWnd, hSettingsWnd, settings);
         return;
-    } else if (res->manual_check) {
+    } else if (res->manual_check && !g_promptOpen) {
         if (g_pendingUpdate) {
             free(g_pendingUpdate);
             g_pendingUpdate = NULL;
         }
+        g_promptOpen = true;
         wchar_t msg[128];
 #ifdef APP_VER_MAJ
         swprintf(msg, 128, L"You are running the latest version (v%d.%d.%d).", APP_VER_MAJ, APP_VER_MIN, APP_VER_PAT);
@@ -664,6 +645,7 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
         swprintf(msg, 128, L"You are running the latest version (v%ls).", APP_VERSION_W);
 #endif
         MessageBoxW(hOwner, msg, L"No Updates Found", MB_OK | MB_ICONINFORMATION | flags);
+        g_promptOpen = false;
     }
 
     free(res);

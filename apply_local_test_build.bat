@@ -6,9 +6,10 @@ timeout /t 1 /nobreak >nul
 
 echo Copying newly built binary to C:\Program Files (x86)\SmartTaskbar++...
 copy /y "publish_lite\SmartTaskbarDaemon.exe" "C:\Program Files (x86)\SmartTaskbar++\SmartTaskbarDaemon.exe"
+set COPY_ERR=%ERRORLEVEL%
 if exist "C:\Program Files (x86)\SmartTaskbar++\SmartTaskbarSettings.exe" del /f /q "C:\Program Files (x86)\SmartTaskbar++\SmartTaskbarSettings.exe" >nul 2>&1
 
-if %ERRORLEVEL% EQU 0 (
+if %COPY_ERR% EQU 0 (
     echo [SUCCESS] Replaced installed binary successfully!
     echo Starting updated SmartTaskbar++...
     start "" "C:\Program Files (x86)\SmartTaskbar++\SmartTaskbarDaemon.exe"

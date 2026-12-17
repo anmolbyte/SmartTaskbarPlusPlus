@@ -49,7 +49,9 @@ static BOOL CALLBACK init_log_cs(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *lp
         wchar_t *slash = wcsrchr(path, L'\\');
         if (slash) {
             *slash = L'\0';
-            swprintf(g_logPath, MAX_PATH, L"%ls\\daemon.log", path);
+            if (swprintf(g_logPath, MAX_PATH, L"%ls\\daemon.log", path) < 0) {
+                g_logPath[0] = L'\0';
+            }
         }
     }
     return TRUE;
@@ -110,10 +112,12 @@ static HMODULE g_hWtsApi = NULL;
 static bool g_wtsRegistered = false;
 static bool g_sessionLocked = false;
 static bool g_systemSuspended = false;
+static bool g_pendingMonitorRefresh = false;
 static UINT g_engineTimerMs = 0;
+static bool g_cleanedUp = false;
 
 static void sync_engine_timer(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
+    if (g_cleanedUp || !hwnd || !IsWindow(hwnd)) return;
 
     settings_lock();
     bool auto_enabled = (g_settings.auto_mode == AUTO_MODE_AUTO);
@@ -189,8 +193,6 @@ static VOID CALLBACK settings_reload_callback(PVOID lpParam, BOOLEAN TimerOrWait
     }
 }
 
-static bool g_cleanedUp = false;
-
 static void cleanup_all(HWND hwnd) {
     if (g_cleanedUp) return;
     g_cleanedUp = true;
@@ -260,13 +262,17 @@ static void reapply_color_effect_if_enabled(void) {
     settings_unlock();
 
     if (enabled) {
-        mag_apply_matrix(&eff);
+        if (!mag_apply_matrix(&eff)) {
+            mag_uninit();
+            mag_apply_matrix(&eff);
+        }
     }
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     UINT restartMsg = tray_get_taskbar_restart_msg();
     if (restartMsg != 0 && uMsg == restartMsg) {
+        if (g_cleanedUp) return 0;
         tray_on_message(hwnd, uMsg, wParam, lParam, &g_settings);
         taskbar_engine_invalidate_cache();
         sync_engine_timer(hwnd);
@@ -280,6 +286,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_TIMER:
+            if (g_cleanedUp) return 0;
             if (wParam == IDT_ENGINE_TIMER) {
                 run_engine_tick_locked();
                 sync_engine_timer(hwnd);
@@ -306,11 +313,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_APP_SYNC_TIMER:
+            if (g_cleanedUp) return 0;
             taskbar_engine_on_shell_event();
             sync_engine_timer(hwnd);
             return 0;
 
         case WM_WTSSESSION_CHANGE:
+            if (g_cleanedUp) return 0;
             if (wParam == WTS_SESSION_LOCK) {
                 g_sessionLocked = true;
                 sync_engine_timer(hwnd);
@@ -318,6 +327,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 g_sessionLocked = false;
                 taskbar_engine_invalidate_cache();
                 reapply_color_effect_if_enabled();
+                if (g_pendingMonitorRefresh) {
+                    g_pendingMonitorRefresh = false;
+                    brightness_refresh_monitors();
+                    hotkeys_reload();
+                    settings_ui_refresh();
+                }
                 sync_engine_timer(hwnd);
                 if (updater_has_unnotified_pending()) {
                     updater_flush_pending(hwnd, settings_ui_get_hwnd(), &g_settings);
@@ -327,37 +342,58 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_POWERBROADCAST:
+            if (g_cleanedUp) return TRUE;
             if (wParam == PBT_APMSUSPEND) {
                 g_systemSuspended = true;
+                g_pendingMonitorRefresh = true;
                 sync_engine_timer(hwnd);
             } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                bool needRefresh = (g_systemSuspended || g_pendingMonitorRefresh);
                 g_systemSuspended = false;
                 taskbar_engine_invalidate_cache();
-                reapply_color_effect_if_enabled();
+                if (g_sessionLocked) {
+                    g_pendingMonitorRefresh = true;
+                } else {
+                    if (needRefresh) {
+                        g_pendingMonitorRefresh = false;
+                        brightness_refresh_monitors();
+                        hotkeys_reload();
+                        settings_ui_refresh();
+                    }
+                    reapply_color_effect_if_enabled();
+                }
                 sync_engine_timer(hwnd);
             }
             return TRUE;
 
         case WM_APP_TRAYMSG:
+            if (g_cleanedUp) return 0;
             tray_on_message(hwnd, uMsg, wParam, lParam, &g_settings);
             return 0;
 
         case WM_HOTKEY:
+            if (g_cleanedUp) return 0;
             daemon_log("WndProc: WM_HOTKEY id=0x%Ix lParam=0x%Ix", (size_t)wParam, (size_t)lParam);
             hotkeys_handle_message(wParam, lParam);
             return 0;
 
         case WM_APP_SHOW_SETTINGS:
+            if (g_cleanedUp) return 0;
             daemon_log("WndProc: WM_APP_SHOW_SETTINGS");
             settings_ui_show(hwnd);
             return 0;
 
         case WM_APP_SHOW_FLYOUT:
+            if (g_cleanedUp) return 0;
             daemon_log("WndProc: WM_APP_SHOW_FLYOUT");
             flyout_toggle(hwnd);
             return 0;
 
         case WM_APP_UPDATE_RESULT:
+            if (g_cleanedUp) {
+                free((void *)lParam);
+                return 0;
+            }
             updater_handle_result(hwnd, settings_ui_get_hwnd(), &g_settings, (UpdateCheckResult *)lParam);
             if (updater_has_unnotified_pending()) {
                 SetTimer(hwnd, IDT_UPDATE_PENDING_TIMER, 60000, NULL);
@@ -367,6 +403,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_APP_UPDATE_BALLOON_CLICK:
+            if (g_cleanedUp) return 0;
             updater_on_balloon_click(hwnd, settings_ui_get_hwnd(), &g_settings);
             if (!updater_has_unnotified_pending()) {
                 KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
@@ -374,6 +411,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_APP_RELOAD_SETTINGS: {
+            if (g_cleanedUp) return 0;
             AppSettings *loaded = (AppSettings *)malloc(sizeof(AppSettings));
             if (!loaded) return 0;
 
@@ -386,15 +424,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             MAGCOLOREFFECT eff;
             settings_lock();
             AutoModeType prevMode = g_settings.auto_mode;
+            bool prevStartup = g_settings.start_on_login;
             g_settings = *loaded;
             bool negEnabled = g_settings.is_negative_enabled;
             AutoModeType mode = g_settings.auto_mode;
+            bool newStartup = g_settings.start_on_login;
             if (negEnabled) {
                 mag_get_matrix_for_settings(g_settings.active_color_effect, &g_settings, &eff);
             }
             settings_unlock();
             free(loaded);
 
+            if (newStartup != prevStartup) {
+                startup_set(newStartup);
+            }
             if (negEnabled) mag_apply_matrix(&eff);
             else mag_restore_default();
 
@@ -411,7 +454,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_SETTINGCHANGE:
-            tray_update_icon();
+            if (g_cleanedUp) return 0;
+            if (wParam == 0 && (!lParam || _wcsicmp((const wchar_t *)lParam, L"ImmersiveColorSet") == 0)) {
+                tray_update_icon();
+            }
             if (wParam == SPI_SETWORKAREA ||
                 (wParam == 0 && lParam && _wcsicmp((const wchar_t *)lParam, L"TraySettings") == 0)) {
                 taskbar_engine_invalidate_cache();
@@ -420,12 +466,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             return 0;
 
         case WM_DISPLAYCHANGE:
+            if (g_cleanedUp) return 0;
             flyout_hide();
             taskbar_engine_invalidate_cache();
-            brightness_refresh_monitors();
-            hotkeys_reload();
-            settings_ui_refresh();
-            reapply_color_effect_if_enabled();
+            if (g_sessionLocked || g_systemSuspended) {
+                g_pendingMonitorRefresh = true;
+            } else {
+                brightness_refresh_monitors();
+                hotkeys_reload();
+                settings_ui_refresh();
+                reapply_color_effect_if_enabled();
+            }
             sync_engine_timer(hwnd);
             return 0;
 
@@ -518,6 +569,7 @@ static bool cmdline_has_flag(LPCWSTR cmdLine, LPCWSTR flag) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nShowCmd) {
     (void)hPrevInstance; (void)nShowCmd;
 
+    InitOnceExecuteOnce(&g_logCsOnce, init_log_cs, NULL, NULL);
     SetUnhandledExceptionFilter(unhandled_exception_handler);
     HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     bool need_co_uninit = (hrCom == S_OK || hrCom == S_FALSE);
@@ -574,6 +626,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         return 1;
     }
     daemon_log("wWinMain: window created successfully: %p", (void *)hwnd);
+
+    /* Allow a non-elevated second launch to signal an elevated daemon to show Settings */
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        typedef BOOL (WINAPI *pfnChangeWindowMessageFilterEx)(HWND, UINT, DWORD, PVOID);
+        FARPROC p = GetProcAddress(hUser32, "ChangeWindowMessageFilterEx");
+        pfnChangeWindowMessageFilterEx fnFilter = NULL;
+        memcpy(&fnFilter, &p, sizeof(fnFilter));
+        if (fnFilter) fnFilter(hwnd, WM_APP_SHOW_SETTINGS, 1 /* MSGFLT_ALLOW */, NULL);
+    }
 
     /* 4. Load Settings & Apply Color Effect */
     MAGCOLOREFFECT initEff;
