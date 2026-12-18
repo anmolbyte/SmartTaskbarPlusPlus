@@ -36,7 +36,8 @@ typedef enum {
     CLICK_ACTION_TOGGLE_AUTO_MODE = 1,
     CLICK_ACTION_SET_SHOW_MODE = 2,
     CLICK_ACTION_SET_HIDE_MODE = 3,
-    CLICK_ACTION_NONE = 4
+    CLICK_ACTION_NONE = 4,
+    CLICK_ACTION_OPEN_MENU = 5
 } TrayClickAction;
 
 typedef enum {
@@ -108,6 +109,7 @@ typedef struct {
     bool is_negative_enabled;
     char active_color_effect[64];
     TrayClickAction click_action;
+    TrayClickAction right_click_action;
     LargeScreenDetectionMode detection_mode;
     bool check_for_updates;
     UpdateFrequency update_frequency;

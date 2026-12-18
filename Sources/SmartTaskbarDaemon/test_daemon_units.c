@@ -45,6 +45,7 @@ int test_settings_defaults(void) {
     ASSERT_TRUE(s.is_negative_enabled == false);
     ASSERT_STR_EQ(s.active_color_effect, "Negative");
     ASSERT_TRUE(s.click_action == CLICK_ACTION_TOGGLE_INVERSION);
+    ASSERT_TRUE(s.right_click_action == CLICK_ACTION_OPEN_MENU);
     ASSERT_TRUE(s.check_for_updates == true);
     ASSERT_TRUE(s.update_frequency == UPDATE_FREQ_DAY);
     printf("  -> PASS\n");
@@ -134,6 +135,7 @@ int test_settings_save_and_load(void) {
     write_s.is_negative_enabled = true;
     snprintf(write_s.active_color_effect, sizeof(write_s.active_color_effect), "NegativeRed");
     write_s.click_action = CLICK_ACTION_TOGGLE_AUTO_MODE;
+    write_s.right_click_action = CLICK_ACTION_TOGGLE_INVERSION;
     write_s.large_screen_threshold = 27.5;
     write_s.use_points_for_brightness = true;
     write_s.update_frequency = UPDATE_FREQ_WEEK;
@@ -165,6 +167,7 @@ int test_settings_save_and_load(void) {
     ASSERT_TRUE(read_s.is_negative_enabled == true);
     ASSERT_STR_EQ(read_s.active_color_effect, "NegativeRed");
     ASSERT_TRUE(read_s.click_action == CLICK_ACTION_TOGGLE_AUTO_MODE);
+    ASSERT_TRUE(read_s.right_click_action == CLICK_ACTION_TOGGLE_INVERSION);
     ASSERT_TRUE(fabs(read_s.large_screen_threshold - 27.5) < 0.1);
     ASSERT_TRUE(read_s.use_points_for_brightness == true);
     ASSERT_TRUE(read_s.update_frequency == UPDATE_FREQ_WEEK);
@@ -397,9 +400,54 @@ int test_multimonitor_taskbar_engine(void) {
     act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon2);
     ASSERT_TRUE(act.send_show && !act.send_hide && act.show_monitor == hMon2);
 
+    /* Mid-slide T=0 does not falsely latch saw_settled before message processes */
+    memset(&latch, 0, sizeof(latch));
+    tbs[0].is_show = false;
+    tbs[1].is_show = true;
+    want_show[0] = false;
+    want_show[1] = true;
+    act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon2);
+    ASSERT_TRUE(!act.send_show && !act.send_hide);
+    tbs[1].is_show = false;
+    act = taskbar_decide_multi_action(tbs, want_show, hover, 2, hMon2);
+    tbs[1].is_show = true; /* Explorer is momentarily still >=16px mid-slide down at T=0 */
+    ASSERT_TRUE(taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 1000ULL));
+    ASSERT_TRUE(!latch.saw_settled);
+    tbs[1].is_show = false; /* Finished sliding down at T=120ms */
+    ASSERT_TRUE(!taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 1120ULL));
+    ASSERT_TRUE(taskbar_should_dispatch_action(&latch, tbs, want_show, hover, 2, &act, 1800ULL));
+
+    /* Windows 11 AppBar coordination: both clear -> SHOW_ALL, any obscured -> AUTOHIDE */
+    bool w11_clear[2] = { true, true };
+    bool w11_mixed[2] = { false, true };
+    bool w11_obsc[2]  = { false, false };
+    bool w11_hover[2] = { false, false };
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_clear, w11_hover, 2, false, true, false) == WIN11_APPBAR_SHOW_ALL);
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_clear, w11_hover, 2, false, false, false) == WIN11_APPBAR_NONE);
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_mixed, w11_hover, 2, false, false, false) == WIN11_APPBAR_AUTOHIDE);
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_mixed, w11_hover, 2, false, true, false) == WIN11_APPBAR_NONE);
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_obsc, w11_hover, 2, false, false, false) == WIN11_APPBAR_AUTOHIDE);
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_obsc, w11_hover, 2, false, false, true) == WIN11_APPBAR_NONE);
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_clear, w11_hover, 2, true, false, false) == WIN11_APPBAR_AUTOHIDE);
+    w11_hover[1] = true;
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_mixed, w11_hover, 2, false, false, false) == WIN11_APPBAR_NONE);
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(w11_clear, w11_hover, 2, false, true, false) == WIN11_APPBAR_NONE);
+
+    /* Zoomed window flush with taskbar top in ABS_ALWAYSONTOP counts as obscuring on its own monitor only */
+    TaskbarInfo tb1 = { 0 };
+    tb1.monitor = hMon1;
+    tb1.rect.left = 0; tb1.rect.top = 1032; tb1.rect.right = 1920; tb1.rect.bottom = 1080;
+    RECT flush_work = { 0, 0, 1920, 1032 };
+    RECT touching_bar = { 100, 100, 800, 1035 };
+    ASSERT_TRUE(!taskbar_rect_or_zoom_obscures_taskbar(&tb1, &flush_work, hMon1, false));
+    ASSERT_TRUE(taskbar_rect_or_zoom_obscures_taskbar(&tb1, &flush_work, hMon1, true));
+    ASSERT_TRUE(!taskbar_rect_or_zoom_obscures_taskbar(&tb1, &flush_work, hMon2, true));
+    ASSERT_TRUE(taskbar_rect_or_zoom_obscures_taskbar(&tb1, &touching_bar, hMon1, false));
+
     /* Edge case: empty input */
     act = taskbar_decide_multi_action(NULL, want_show, hover, 0, NULL);
     ASSERT_TRUE(!act.send_show && !act.send_hide);
+    ASSERT_TRUE(taskbar_decide_win11_appbar_action(NULL, w11_hover, 0, false, false, false) == WIN11_APPBAR_NONE);
 
     printf("  -> PASS\n");
     return 0;
@@ -582,7 +630,8 @@ int test_preferences_export_import(void) {
     src.auto_mode = AUTO_MODE_NONE;
     src.large_screen_threshold = 34.5;
     src.is_negative_enabled = true;
-    src.click_action = CLICK_ACTION_TOGGLE_AUTO_MODE;
+    src.click_action = CLICK_ACTION_OPEN_MENU;
+    src.right_click_action = CLICK_ACTION_SET_HIDE_MODE;
     src.use_points_for_brightness = true;
     src.custom_matrix_count = 1;
     settings_copy_str(src.custom_matrices[0].name, 64, "ExportedFX");
@@ -609,7 +658,8 @@ int test_preferences_export_import(void) {
     ASSERT_TRUE(settings_import_from_file(export_path, &imported, err, sizeof(err)));
     ASSERT_TRUE(imported.auto_mode == AUTO_MODE_NONE);
     ASSERT_TRUE(imported.is_negative_enabled == true);
-    ASSERT_TRUE(imported.click_action == CLICK_ACTION_TOGGLE_AUTO_MODE);
+    ASSERT_TRUE(imported.click_action == CLICK_ACTION_OPEN_MENU);
+    ASSERT_TRUE(imported.right_click_action == CLICK_ACTION_SET_HIDE_MODE);
     ASSERT_TRUE(imported.use_points_for_brightness == true);
     ASSERT_TRUE(imported.custom_matrix_count == 1);
     ASSERT_STR_EQ(imported.custom_matrices[0].name, "ExportedFX");
@@ -715,6 +765,7 @@ int test_audit_regression_fixes(void) {
     ASSERT_TRUE(settings_import_from_file(imp_path, &imp_s, imp_err, sizeof(imp_err)));
     ASSERT_TRUE(imp_s.auto_mode == AUTO_MODE_AUTO);
     ASSERT_TRUE(imp_s.click_action == CLICK_ACTION_TOGGLE_INVERSION);
+    ASSERT_TRUE(imp_s.right_click_action == CLICK_ACTION_OPEN_MENU);
     FILETIME ft_imp;
     ASSERT_TRUE(settings_parse_iso_to_filetime_utc(imp_s.last_update_check, &ft_imp));
     ASSERT_TRUE(memcmp(&ft_z, &ft_imp, sizeof(FILETIME)) == 0);

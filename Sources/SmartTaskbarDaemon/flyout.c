@@ -671,8 +671,7 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 if (is_popup_window_or_child(hOther) || is_popup_window_or_child(GetForegroundWindow())) {
                     return 0;
                 }
-                int vkRBtn = GetSystemMetrics(SM_SWAPBUTTON) ? VK_LBUTTON : VK_RBUTTON;
-                if ((GetAsyncKeyState(vkRBtn) & 0x8000) != 0) {
+                if (((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0) {
                     g_lastDeactivateTick = GetTickCount64();
                 }
                 flyout_hide();
@@ -1054,8 +1053,17 @@ void flyout_show(HWND hTrayWnd) {
         int valW = ui_dip(56, dpi);
         int labelW = width - padX * 2 - valW;
 
+        wchar_t labelBuf[192];
+        if (info.is_internal && !info.nickname[0] &&
+            _wcsicmp(info.display_name, L"Built-in Display") != 0) {
+            swprintf(labelBuf, 192, L"Built-in: %ls", info.display_name);
+        } else {
+            wcsncpy(labelBuf, info.display_name, 191);
+            labelBuf[191] = L'\0';
+        }
+
         HWND hName = CreateWindowExW(
-            0, L"STATIC", info.display_name,
+            0, L"STATIC", labelBuf,
             WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS,
             padX, sliderY, labelW, ui_dip(18, dpi),
             g_hFlyout, NULL, g_hInstance, NULL

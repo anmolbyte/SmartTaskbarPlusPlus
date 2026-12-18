@@ -232,6 +232,7 @@ void settings_get_default(AppSettings *settings) {
     settings->is_negative_enabled = false;
     strncpy(settings->active_color_effect, "Negative", sizeof(settings->active_color_effect) - 1);
     settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
+    settings->right_click_action = CLICK_ACTION_OPEN_MENU;
     settings->detection_mode = SCREEN_DETECTION_PRIMARY;
     settings->check_for_updates = true;
     settings->update_frequency = UPDATE_FREQ_DAY;
@@ -370,6 +371,7 @@ static bool has_any_known_settings_key(const JsonValue *root) {
         "IsNegativeModeEnabled",
         "ActiveColorEffect",
         "ClickAction",
+        "RightClickAction",
         "LargeScreenDetectionMode",
         "CheckForUpdates",
         "UpdateFrequency",
@@ -390,6 +392,37 @@ static bool has_any_known_settings_key(const JsonValue *root) {
 static void init_identity_matrix(float m[5][5]) {
     memset(m, 0, sizeof(float) * 25);
     for (int i = 0; i < 5; i++) m[i][i] = 1.0f;
+}
+
+static TrayClickAction parse_click_action(const JsonValue *v, TrayClickAction def_val) {
+    if (!v) return def_val;
+    if (v->type == JSON_STRING) {
+        const char *cs = v->u.str_val;
+        if (_stricmp(cs, "ToggleInversion") == 0 || strcmp(cs, "0") == 0) return CLICK_ACTION_TOGGLE_INVERSION;
+        if (_stricmp(cs, "ToggleAutoMode") == 0 || strcmp(cs, "1") == 0)  return CLICK_ACTION_TOGGLE_AUTO_MODE;
+        if (_stricmp(cs, "SetShowMode") == 0 || strcmp(cs, "2") == 0)     return CLICK_ACTION_SET_SHOW_MODE;
+        if (_stricmp(cs, "SetHideMode") == 0 || strcmp(cs, "3") == 0)     return CLICK_ACTION_SET_HIDE_MODE;
+        if (_stricmp(cs, "None") == 0 || strcmp(cs, "4") == 0)            return CLICK_ACTION_NONE;
+        if (_stricmp(cs, "OpenMenu") == 0 || strcmp(cs, "5") == 0)        return CLICK_ACTION_OPEN_MENU;
+        return def_val;
+    }
+    if (v->type == JSON_NUMBER) {
+        int iv = json_as_int(v, -1);
+        if (iv >= 0 && iv <= 5) return (TrayClickAction)iv;
+    }
+    return def_val;
+}
+
+static const char *click_action_to_str(TrayClickAction act) {
+    switch (act) {
+        case CLICK_ACTION_TOGGLE_AUTO_MODE: return "ToggleAutoMode";
+        case CLICK_ACTION_SET_SHOW_MODE:    return "SetShowMode";
+        case CLICK_ACTION_SET_HIDE_MODE:    return "SetHideMode";
+        case CLICK_ACTION_NONE:             return "None";
+        case CLICK_ACTION_OPEN_MENU:        return "OpenMenu";
+        case CLICK_ACTION_TOGGLE_INVERSION:
+        default:                            return "ToggleInversion";
+    }
 }
 
 static bool parse_matrix_json(const JsonValue *v_mat, float out_m[5][5]) {
@@ -452,19 +485,9 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
     safe_copy_str(settings->active_color_effect, sizeof(settings->active_color_effect),
                   (eff && *eff) ? eff : "Negative");
 
-    /* ClickAction */
-    JsonValue *v_click = json_object_get(root, "ClickAction");
-    if (v_click && v_click->type == JSON_STRING) {
-        const char *cs = v_click->u.str_val;
-        if (_stricmp(cs, "ToggleAutoMode") == 0 || strcmp(cs, "1") == 0) settings->click_action = CLICK_ACTION_TOGGLE_AUTO_MODE;
-        else if (_stricmp(cs, "SetShowMode") == 0 || strcmp(cs, "2") == 0) settings->click_action = CLICK_ACTION_SET_SHOW_MODE;
-        else if (_stricmp(cs, "SetHideMode") == 0 || strcmp(cs, "3") == 0) settings->click_action = CLICK_ACTION_SET_HIDE_MODE;
-        else if (_stricmp(cs, "None") == 0 || strcmp(cs, "4") == 0) settings->click_action = CLICK_ACTION_NONE;
-        else settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
-    } else if (v_click && v_click->type == JSON_NUMBER) {
-        int iv = json_as_int(v_click, -1);
-        if (iv >= 0 && iv <= 4) settings->click_action = (TrayClickAction)iv;
-    }
+    /* ClickAction (Left Click) & RightClickAction (Right Click) */
+    settings->click_action = parse_click_action(json_object_get(root, "ClickAction"), CLICK_ACTION_TOGGLE_INVERSION);
+    settings->right_click_action = parse_click_action(json_object_get(root, "RightClickAction"), CLICK_ACTION_OPEN_MENU);
 
     /* LargeScreenDetectionMode */
     JsonValue *v_det = json_object_get(root, "LargeScreenDetectionMode");
@@ -744,15 +767,8 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
     ok = ok && json_set_owned(root, "ActiveColorEffect", json_new_string(settings->active_color_effect));
     if (!ok) { json_free(root); return NULL; }
 
-    const char *action_str = "ToggleInversion";
-    switch (settings->click_action) {
-        case CLICK_ACTION_TOGGLE_AUTO_MODE: action_str = "ToggleAutoMode"; break;
-        case CLICK_ACTION_SET_SHOW_MODE:    action_str = "SetShowMode"; break;
-        case CLICK_ACTION_SET_HIDE_MODE:    action_str = "SetHideMode"; break;
-        case CLICK_ACTION_NONE:             action_str = "None"; break;
-        default:                            action_str = "ToggleInversion"; break;
-    }
-    ok = ok && json_set_owned(root, "ClickAction", json_new_string(action_str));
+    ok = ok && json_set_owned(root, "ClickAction", json_new_string(click_action_to_str(settings->click_action)));
+    ok = ok && json_set_owned(root, "RightClickAction", json_new_string(click_action_to_str(settings->right_click_action)));
     ok = ok && json_set_owned(root, "LargeScreenDetectionMode",
                               json_new_string(settings->detection_mode == SCREEN_DETECTION_ANY ? "AnyMonitor" : "PrimaryOnly"));
     ok = ok && json_set_owned(root, "CheckForUpdates", json_new_bool(settings->check_for_updates));

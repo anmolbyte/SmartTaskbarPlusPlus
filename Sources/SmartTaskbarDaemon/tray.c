@@ -28,6 +28,7 @@ static HICON get_tray_icon(void) {
                              LR_DEFAULTCOLOR);
 }
 
+static ULONGLONG g_lbuttonSuppressTick = 0;
 static ULONGLONG g_rbuttonSuppressTick = 0;
 
 void tray_update_icon(void) {
@@ -100,10 +101,41 @@ bool tray_show_update_balloon(const wchar_t *title, const wchar_t *message) {
     return Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
 }
 
-static void handle_tray_click(AppSettings *settings) {
+static void record_tray_button_down(bool is_right) {
+    ULONGLONG *pSuppress = is_right ? &g_rbuttonSuppressTick : &g_lbuttonSuppressTick;
+    *pSuppress = (flyout_is_visible() || flyout_consume_recent_dismiss(250))
+        ? GetTickCount64() : 0;
+}
+
+static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right) {
     if (!settings) return;
+    ULONGLONG *pSuppress = is_right ? &g_rbuttonSuppressTick : &g_lbuttonSuppressTick;
+
     settings_lock();
-    TrayClickAction act = settings->click_action;
+    TrayClickAction act = is_right ? settings->right_click_action : settings->click_action;
+    settings_unlock();
+
+    daemon_log("tray: %s (action=%d)", is_right ? "WM_RBUTTONUP" : "WM_LBUTTONUP", (int)act);
+
+    if (act == CLICK_ACTION_OPEN_MENU) {
+        ULONGLONG downTick = *pSuppress;
+        *pSuppress = 0;
+        if ((downTick != 0 && (GetTickCount64() - downTick) <= 1500ULL) ||
+            flyout_consume_recent_dismiss(250)) {
+            flyout_hide();
+            daemon_log("tray: %s suppressed reopen after dismiss", is_right ? "WM_RBUTTONUP" : "WM_LBUTTONUP");
+            return;
+        }
+        SetForegroundWindow(hwnd);
+        flyout_toggle(hwnd);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        return;
+    }
+
+    *pSuppress = 0;
+
+    settings_lock();
+    act = is_right ? settings->right_click_action : settings->click_action;
     bool changed = false;
     bool apply_color = false;
     bool restore_color = false;
@@ -178,31 +210,17 @@ void tray_on_message(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, AppSett
 
     if (uMsg == WM_APP_TRAYMSG) {
         switch (LOWORD(lParam)) {
-            case WM_LBUTTONUP: {
-                settings_lock();
-                int act = settings ? (int)settings->click_action : 0;
-                settings_unlock();
-                daemon_log("tray: WM_LBUTTONUP (click_action=%d)", act);
-                handle_tray_click(settings);
+            case WM_LBUTTONDOWN:
+                record_tray_button_down(false);
                 break;
-            }
+            case WM_LBUTTONUP:
+                handle_tray_click(hwnd, settings, false);
+                break;
             case WM_RBUTTONDOWN:
-                g_rbuttonSuppressTick = (flyout_is_visible() || flyout_consume_recent_dismiss(250))
-                    ? GetTickCount64() : 0;
+                record_tray_button_down(true);
                 break;
             case WM_RBUTTONUP:
-                if ((g_rbuttonSuppressTick != 0 && (GetTickCount64() - g_rbuttonSuppressTick) <= 1500ULL) ||
-                    flyout_consume_recent_dismiss(250)) {
-                    g_rbuttonSuppressTick = 0;
-                    flyout_hide();
-                    daemon_log("tray: WM_RBUTTONUP suppressed reopen after dismiss");
-                    break;
-                }
-                g_rbuttonSuppressTick = 0;
-                daemon_log("tray: WM_RBUTTONUP -> opening unified native menu");
-                SetForegroundWindow(hwnd);
-                flyout_toggle(hwnd);
-                PostMessageW(hwnd, WM_NULL, 0, 0);
+                handle_tray_click(hwnd, settings, true);
                 break;
             case NIN_BALLOONUSERCLICK:
                 daemon_log("tray: NIN_BALLOONUSERCLICK -> opening pending update");

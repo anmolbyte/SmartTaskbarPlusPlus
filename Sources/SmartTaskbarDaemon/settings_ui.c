@@ -49,6 +49,7 @@ void daemon_log(const char *fmt, ...);
 #define IDC_GEN_THRESH_SLIDER    1008
 #define IDC_GEN_DETECT_COMBO     1009
 #define IDC_GEN_THRESH_DETECTED  1010
+#define IDC_GEN_RIGHT_CLICK_COMBO 1011
 
 #define IDC_CLR_ENABLE           2001
 #define IDC_CLR_THEME_LIST       2002
@@ -205,6 +206,29 @@ static void populate_shared_targets(const KnownMonitorView *known, int knownCoun
     }
 }
 
+static void format_monitor_target_label(const KnownMonitorView *m, wchar_t *out, size_t max_len) {
+    if (!m || !out || max_len == 0) return;
+    if (m->is_internal) {
+        if (m->nickname[0]) {
+            swprintf(out, max_len,
+                     m->is_connected ? L"%ls (Built-in)" : L"%ls (Built-in, Offline)",
+                     m->display_name);
+        } else if (_wcsicmp(m->display_name, L"Built-in Display") == 0) {
+            swprintf(out, max_len,
+                     m->is_connected ? L"Built-in Display" : L"Built-in Display (Offline)");
+        } else {
+            swprintf(out, max_len,
+                     m->is_connected ? L"Built-in: %ls" : L"Built-in (Offline): %ls",
+                     m->display_name);
+        }
+    } else if (m->is_connected) {
+        wcsncpy(out, m->display_name, max_len - 1);
+        out[max_len - 1] = L'\0';
+    } else {
+        swprintf(out, max_len, L"%ls (Offline)", m->display_name);
+    }
+}
+
 /* Cached per-tab control HWNDs for live refresh */
 static HWND g_hAutoModeCheck = NULL;
 static HWND g_hFullscreenCheck = NULL;
@@ -212,6 +236,7 @@ static HWND g_hShowExitCheck = NULL;
 static HWND g_hStartupCheck = NULL;
 static HWND g_hDisableLargeCheck = NULL;
 static HWND g_hClickCombo = NULL;
+static HWND g_hRightClickCombo = NULL;
 static HWND g_hThreshLabel = NULL;
 static HWND g_hThreshDetectedLabel = NULL;
 static int  g_threshStatusKind = 0; /* 0=disabled/neutral, 1=active keep shown, 2=unknown/0" */
@@ -671,6 +696,17 @@ static HWND make_checkbox(HWND parent, const wchar_t *text, int x, int y, int w,
     return hw;
 }
 
+static HWND make_combo(HWND parent, int x, int y, int w, int h, UINT id, HFONT font, DWORD extra_style) {
+    HWND hw = CreateWindowExW(0, L"COMBOBOX", L"",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | extra_style,
+                              x, y, w, h, parent, (HMENU)(UINT_PTR)id, g_hInstance, NULL);
+    if (hw) {
+        if (font) SendMessageW(hw, WM_SETFONT, (WPARAM)font, FALSE);
+        ui_disable_wheel_scroll(hw, true);
+    }
+    return hw;
+}
+
 static void flush_pending_threshold(void);
 static void save_pending_monitor_sizes(bool normalize_ui);
 static void save_pending_nicknames_and_sync_combos(void);
@@ -761,6 +797,7 @@ static void destroy_all_page_children(void) {
     g_hStartupCheck = NULL;
     g_hDisableLargeCheck = NULL;
     g_hClickCombo = NULL;
+    g_hRightClickCombo = NULL;
     g_hThreshLabel = NULL;
     g_hThreshDetectedLabel = NULL;
     g_threshStatusKind = 0;
@@ -908,6 +945,48 @@ static void sync_large_screen_ui_controls(bool disable_override, int thresh_val,
     }
 }
 
+typedef struct {
+    TrayClickAction action;
+    const wchar_t *label;
+} ClickActionItem;
+
+static const ClickActionItem g_clickActionItems[] = {
+    { CLICK_ACTION_OPEN_MENU,        L"Open Menu" },
+    { CLICK_ACTION_TOGGLE_INVERSION, L"Toggle Screen Inversion" },
+    { CLICK_ACTION_TOGGLE_AUTO_MODE, L"Toggle Auto-Hide Mode" },
+    { CLICK_ACTION_SET_SHOW_MODE,    L"Show Taskbar (Always Visible)" },
+    { CLICK_ACTION_SET_HIDE_MODE,    L"Hide Taskbar (Always Hidden)" },
+    { CLICK_ACTION_NONE,             L"None" },
+};
+
+static void select_click_combo(HWND hCombo, TrayClickAction action) {
+    if (!hCombo) return;
+    int sel = 0;
+    for (int i = 0; i < (int)(sizeof(g_clickActionItems) / sizeof(g_clickActionItems[0])); i++) {
+        if (g_clickActionItems[i].action == action) {
+            sel = i;
+            break;
+        }
+    }
+    SendMessageW(hCombo, CB_SETCURSEL, (WPARAM)sel, 0);
+}
+
+static void populate_click_combo(HWND hCombo, TrayClickAction selected) {
+    if (!hCombo) return;
+    for (int i = 0; i < (int)(sizeof(g_clickActionItems) / sizeof(g_clickActionItems[0])); i++) {
+        SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)g_clickActionItems[i].label);
+    }
+    select_click_combo(hCombo, selected);
+}
+
+static TrayClickAction get_click_combo_action(HWND hCombo, TrayClickAction fallback) {
+    if (!hCombo) return fallback;
+    int sel = (int)SendMessageW(hCombo, CB_GETCURSEL, 0, 0);
+    int n = (int)(sizeof(g_clickActionItems) / sizeof(g_clickActionItems[0]));
+    if (sel >= 0 && sel < n) return g_clickActionItems[sel].action;
+    return fallback;
+}
+
 static void build_general_page(int pageW) {
     int padX = ui_dip(24, g_dpi);
     int y = ui_dip(18, g_dpi) - g_scrollY;
@@ -963,21 +1042,26 @@ static void build_general_page(int pageW) {
     make_label(g_hPageWnd, L"Icon Click Behavior", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(30, g_dpi);
 
-    make_label(g_hPageWnd, L"Single Click:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    make_label(g_hPageWnd, L"Left Click:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
     y += ui_dip(22, g_dpi);
 
-    g_hClickCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                    padX, y, ui_dip(360, g_dpi), ui_dip(200, g_dpi),
-                                    g_hPageWnd, (HMENU)IDC_GEN_CLICK_COMBO, g_hInstance, NULL);
-    SendMessageW(g_hClickCombo, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
-    SendMessageW(g_hClickCombo, CB_ADDSTRING, 0, (LPARAM)L"Toggle Screen Inversion");
-    SendMessageW(g_hClickCombo, CB_ADDSTRING, 0, (LPARAM)L"Toggle Auto-Hide Mode");
-    SendMessageW(g_hClickCombo, CB_ADDSTRING, 0, (LPARAM)L"Show Taskbar (Always Visible)");
-    SendMessageW(g_hClickCombo, CB_ADDSTRING, 0, (LPARAM)L"Hide Taskbar (Always Hidden)");
-    SendMessageW(g_hClickCombo, CB_ADDSTRING, 0, (LPARAM)L"None");
-    SendMessageW(g_hClickCombo, CB_SETCURSEL, (WPARAM)ps->click_action, 0);
-    y += ui_dip(42, g_dpi);
+    g_hClickCombo = make_combo(g_hPageWnd, padX, y, ui_dip(360, g_dpi), ui_dip(200, g_dpi),
+                               IDC_GEN_CLICK_COMBO, g_fRegular, WS_VSCROLL);
+    populate_click_combo(g_hClickCombo, ps->click_action);
+    y += ui_dip(36, g_dpi);
+
+    make_label(g_hPageWnd, L"Right Click:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    y += ui_dip(22, g_dpi);
+
+    g_hRightClickCombo = make_combo(g_hPageWnd, padX, y, ui_dip(360, g_dpi), ui_dip(200, g_dpi),
+                                    IDC_GEN_RIGHT_CLICK_COMBO, g_fRegular, WS_VSCROLL);
+    populate_click_combo(g_hRightClickCombo, ps->right_click_action);
+    y += ui_dip(32, g_dpi);
+
+    make_label(g_hPageWnd,
+               L"Tip: You can always open Settings by running SmartTaskbar++ from the Start Menu again.",
+               padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(28, g_dpi);
 
     make_label(g_hPageWnd, L"Large Screen Threshold", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(30, g_dpi);
@@ -1007,11 +1091,8 @@ static void build_general_page(int pageW) {
     make_label(g_hPageWnd, L"Detection Mode:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
     y += ui_dip(22, g_dpi);
 
-    g_hDetectCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                     padX, y, ui_dip(360, g_dpi), ui_dip(140, g_dpi),
-                                     g_hPageWnd, (HMENU)IDC_GEN_DETECT_COMBO, g_hInstance, NULL);
-    SendMessageW(g_hDetectCombo, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    g_hDetectCombo = make_combo(g_hPageWnd, padX, y, ui_dip(360, g_dpi), ui_dip(140, g_dpi),
+                                IDC_GEN_DETECT_COMBO, g_fRegular, WS_VSCROLL);
     SendMessageW(g_hDetectCombo, CB_ADDSTRING, 0, (LPARAM)L"Primary Monitor Only");
     SendMessageW(g_hDetectCombo, CB_ADDSTRING, 0, (LPARAM)L"Any Monitor (Highest)");
     SendMessageW(g_hDetectCombo, CB_SETCURSEL, (WPARAM)(ps->detection_mode == SCREEN_DETECTION_ANY ? 1 : 0), 0);
@@ -1146,6 +1227,7 @@ static void build_color_page(int pageW) {
                                     g_hPageWnd, (HMENU)IDC_CLR_MAT_NAME, g_hInstance, NULL);
     SendMessageW(g_hClrMatName, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
     SendMessageW(g_hClrMatName, EM_LIMITTEXT, 60, 0);
+    ui_disable_wheel_scroll(g_hClrMatName, false);
 
     g_hClrMatSaveBtn = CreateWindowExW(0, L"BUTTON", L"Save Matrix",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
@@ -1183,6 +1265,7 @@ static void build_color_page(int pageW) {
                                                 cx, y, cellW, cellH,
                                                 g_hPageWnd, (HMENU)(UINT_PTR)cid, g_hInstance, NULL);
             SendMessageW(g_hClrCells[r][c], WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+            ui_disable_wheel_scroll(g_hClrCells[r][c], false);
         }
         y += ui_dip(29, g_dpi);
     }
@@ -1223,11 +1306,8 @@ static void build_brightness_page(int pageW) {
     make_label(g_hPageWnd, L"Displays, Screen Sizes & Brightness", padX, y, ui_dip(320, g_dpi), ui_dip(26, g_dpi), g_fHeader, 0, 0);
     make_label(g_hPageWnd, L"Display unit:", padX + ui_dip(336, g_dpi), y + ui_dip(4, g_dpi), ui_dip(86, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
 
-    HWND hUnitCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                      padX + ui_dip(426, g_dpi), y, ui_dip(140, g_dpi), ui_dip(120, g_dpi),
-                                      g_hPageWnd, (HMENU)IDC_BRI_UNIT_COMBO, g_hInstance, NULL);
-    SendMessageW(hUnitCombo, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    HWND hUnitCombo = make_combo(g_hPageWnd, padX + ui_dip(426, g_dpi), y, ui_dip(140, g_dpi), ui_dip(120, g_dpi),
+                               IDC_BRI_UNIT_COMBO, g_fRegular, 0);
     SendMessageW(hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"Percentage (%)");
     SendMessageW(hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"Points (pts)");
     SendMessageW(hUnitCombo, CB_SETCURSEL, ps->use_points_for_brightness ? 1 : 0, 0);
@@ -1268,19 +1348,20 @@ static void build_brightness_page(int pageW) {
             mc->is_connected = m->is_connected;
             mc->supports_brightness = m->supports_brightness;
 
-            const wchar_t *typeStr = m->is_internal ? L"Internal" :
+            const wchar_t *typeStr = m->is_internal ? L"Built-in" :
                 (m->device_name[0] ? m->device_name : L"External");
-            wchar_t dispBuf[256];
+            wchar_t subBuf[256];
             if (m->is_connected) {
                 if (m->auto_diagonal_inches > 0.0) {
-                    swprintf(dispBuf, 256, L"%ls\n(%ls \x2022 Auto: %.1f\")", m->system_model_name, typeStr, m->auto_diagonal_inches);
+                    swprintf(subBuf, 256, L"(%ls \x2022 Auto: %.1f\")", typeStr, m->auto_diagonal_inches);
                 } else {
-                    swprintf(dispBuf, 256, L"%ls\n(%ls \x2022 Auto: Unknown)", m->system_model_name, typeStr);
+                    swprintf(subBuf, 256, L"(%ls \x2022 Auto: Unknown)", typeStr);
                 }
             } else {
-                swprintf(dispBuf, 256, L"%ls\n(%ls \x2022 Disconnected)", m->system_model_name, typeStr);
+                swprintf(subBuf, 256, L"(%ls \x2022 Disconnected)", typeStr);
             }
-            make_label(g_hPageWnd, dispBuf, padX, y, c0W, ui_dip(36, g_dpi), g_fSmall, 0, 0);
+            make_label(g_hPageWnd, m->system_model_name, padX, y, c0W, ui_dip(18, g_dpi), g_fSmall, 0, SS_ENDELLIPSIS);
+            make_label(g_hPageWnd, subBuf, padX, y + ui_dip(18, g_dpi), c0W, ui_dip(18, g_dpi), g_fSmall, 0, SS_ENDELLIPSIS);
 
             mc->hNickEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", m->nickname,
                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
@@ -1288,6 +1369,7 @@ static void build_brightness_page(int pageW) {
                                             g_hPageWnd, (HMENU)(UINT_PTR)(IDC_MON_NICK_BASE + i), g_hInstance, NULL);
             SendMessageW(mc->hNickEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
             SendMessageW(mc->hNickEdit, EM_LIMITTEXT, 63, 0);
+            ui_disable_wheel_scroll(mc->hNickEdit, false);
 
             wchar_t szBuf[32] = L"";
             if (m->custom_diagonal_inches > 0.0) {
@@ -1304,6 +1386,7 @@ static void build_brightness_page(int pageW) {
             SendMessageW(mc->hSizeEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
             SendMessageW(mc->hSizeEdit, EM_LIMITTEXT, 10, 0);
             SendMessageW(mc->hSizeEdit, EM_SETCUEBANNER, FALSE, (LPARAM)L"Auto");
+            ui_disable_wheel_scroll(mc->hSizeEdit, false);
 
             if (m->is_connected && m->supports_brightness) {
                 int sliderW = ui_dip(132, g_dpi);
@@ -1411,11 +1494,8 @@ static void build_brightness_page(int pageW) {
             make_label(g_hPageWnd, L"Control:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(48, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
             curX += ui_dip(50, g_dpi);
 
-            cc->hFeatureCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                                curX, row2Y, ui_dip(136, g_dpi), ui_dip(140, g_dpi),
-                                                g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_FEATURE_BASE + i), g_hInstance, NULL);
-            SendMessageW(cc->hFeatureCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+            cc->hFeatureCombo = make_combo(g_hPageWnd, curX, row2Y, ui_dip(136, g_dpi), ui_dip(140, g_dpi),
+                                           (UINT)(IDC_HK_FEATURE_BASE + i), g_fSmall, 0);
             SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Brightness");
             SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Contrast");
             SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Speaker Volume");
@@ -1431,24 +1511,16 @@ static void build_brightness_page(int pageW) {
             int targetW = rcCard.right - ui_dip(10, g_dpi) - curX;
             if (targetW < ui_dip(145, g_dpi)) targetW = ui_dip(145, g_dpi);
             if (targetW > ui_dip(260, g_dpi)) targetW = ui_dip(260, g_dpi);
-            cc->hTargetCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                               curX, row2Y, targetW, ui_dip(180, g_dpi),
-                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_TARGET_BASE + i), g_hInstance, NULL);
-            SendMessageW(cc->hTargetCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+            cc->hTargetCombo = make_combo(g_hPageWnd, curX, row2Y, targetW, ui_dip(180, g_dpi),
+                                          (UINT)(IDC_HK_TARGET_BASE + i), g_fSmall, WS_VSCROLL);
 
             SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)L"All Displays");
             int selTgt = (_stricmp(r->target_monitor_id, "ALL") == 0 || !r->target_monitor_id[0]) ? 0 : -1;
             cc->target_count = 1;
 
             for (int m = 0; m < knownCount && cc->target_count < g_sharedTargetCount; m++) {
-                wchar_t label[160];
-                if (known[m].is_connected) {
-                    wcsncpy(label, known[m].display_name, 159);
-                    label[159] = L'\0';
-                } else {
-                    swprintf(label, 160, L"%ls (Offline)", known[m].display_name);
-                }
+                wchar_t label[192];
+                format_monitor_target_label(&known[m], label, 192);
                 SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)label);
                 if (selTgt == -1 && _stricmp(r->target_monitor_id, known[m].hardware_id) == 0) {
                     selTgt = cc->target_count;
@@ -1474,11 +1546,8 @@ static void build_brightness_page(int pageW) {
             curX += ui_dip(50, g_dpi);
 
             if (r->feature == DDC_FEATURE_POWER_MODE) {
-                cc->hActionCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                                   curX, row3Y, ui_dip(136, g_dpi), ui_dip(120, g_dpi),
-                                                   g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_ACTION_BASE + i), g_hInstance, NULL);
-                SendMessageW(cc->hActionCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                cc->hActionCombo = make_combo(g_hPageWnd, curX, row3Y, ui_dip(136, g_dpi), ui_dip(120, g_dpi),
+                                              (UINT)(IDC_HK_ACTION_BASE + i), g_fSmall, 0);
                 SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Set to (=)");
                 SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Toggle (On/Off)");
                 int pActSel = (r->action == SHORTCUT_TOGGLE) ? 1 : 0;
@@ -1488,11 +1557,8 @@ static void build_brightness_page(int pageW) {
                 make_label(g_hPageWnd, L"Mode:", curX, row3Y + ui_dip(4, g_dpi), ui_dip(42, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
                 curX += ui_dip(46, g_dpi);
 
-                cc->hPowerCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                                  curX, row3Y, ui_dip(160, g_dpi), ui_dip(150, g_dpi),
-                                                  g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_POWER_BASE + i), g_hInstance, NULL);
-                SendMessageW(cc->hPowerCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                cc->hPowerCombo = make_combo(g_hPageWnd, curX, row3Y, ui_dip(160, g_dpi), ui_dip(150, g_dpi),
+                                             (UINT)(IDC_HK_POWER_BASE + i), g_fSmall, 0);
                 SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"On (0x01)");
                 SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"Standby (0x02)");
                 SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"Suspend (0x03)");
@@ -1502,11 +1568,8 @@ static void build_brightness_page(int pageW) {
                 SendMessageW(cc->hPowerCombo, CB_SETCURSEL, (WPARAM)pModeSel, 0);
                 EnableWindow(cc->hPowerCombo, (pActSel == 0) ? TRUE : FALSE);
             } else {
-                cc->hActionCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                                   curX, row3Y, ui_dip(112, g_dpi), ui_dip(120, g_dpi),
-                                                   g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_ACTION_BASE + i), g_hInstance, NULL);
-                SendMessageW(cc->hActionCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                cc->hActionCombo = make_combo(g_hPageWnd, curX, row3Y, ui_dip(112, g_dpi), ui_dip(120, g_dpi),
+                                              (UINT)(IDC_HK_ACTION_BASE + i), g_fSmall, 0);
                 SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Increase (+)");
                 SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Decrease (-)");
                 SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Set to (=)");
@@ -1532,13 +1595,12 @@ static void build_brightness_page(int pageW) {
                 SendMessageW(cc->hUpDown, UDM_SETBUDDY, (WPARAM)cc->hValEdit, 0);
                 SendMessageW(cc->hUpDown, UDM_SETRANGE32, (r->action == SHORTCUT_SET_TO) ? 0 : 1, 100);
                 SendMessageW(cc->hUpDown, UDM_SETPOS32, 0, r->value);
+                ui_disable_wheel_scroll(cc->hUpDown, false);
+                ui_disable_wheel_scroll(cc->hValEdit, false);
                 curX += ui_dip(64, g_dpi);
 
-                cc->hUnitCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                                 curX, row3Y, ui_dip(56, g_dpi), ui_dip(90, g_dpi),
-                                                 g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_UNIT_BASE + i), g_hInstance, NULL);
-                SendMessageW(cc->hUnitCombo, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                cc->hUnitCombo = make_combo(g_hPageWnd, curX, row3Y, ui_dip(56, g_dpi), ui_dip(90, g_dpi),
+                                            (UINT)(IDC_HK_UNIT_BASE + i), g_fSmall, 0);
                 SendMessageW(cc->hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"%");
                 SendMessageW(cc->hUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"pts");
                 SendMessageW(cc->hUnitCombo, CB_SETCURSEL, (strcmp(r->unit, "pts") == 0) ? 1 : 0, 0);
@@ -1603,11 +1665,8 @@ static void build_updates_page(int pageW) {
     make_label(g_hPageWnd, L"Check Frequency:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
     y += ui_dip(22, g_dpi);
 
-    g_hUpdFreqCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                      padX, y, ui_dip(340, g_dpi), ui_dip(160, g_dpi),
-                                      g_hPageWnd, (HMENU)IDC_UPD_FREQ_COMBO, g_hInstance, NULL);
-    SendMessageW(g_hUpdFreqCombo, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    g_hUpdFreqCombo = make_combo(g_hPageWnd, padX, y, ui_dip(340, g_dpi), ui_dip(160, g_dpi),
+                                 IDC_UPD_FREQ_COMBO, g_fRegular, WS_VSCROLL);
     SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Hour");
     SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Day");
     SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Week");
@@ -1710,6 +1769,7 @@ static void build_import_export_page(int pageW) {
                                      padX, y, colW, ui_dip(25, g_dpi),
                                      g_hPageWnd, (HMENU)IDC_IMP_PATH_EDIT, g_hInstance, NULL);
     SendMessageW(hPathEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+    ui_disable_wheel_scroll(hPathEdit, false);
     y += ui_dip(38, g_dpi);
 
     HWND hOpenDirBtn = CreateWindowExW(0, L"BUTTON", L"Open Settings Folder",
@@ -1913,13 +1973,8 @@ static void save_pending_nicknames_and_sync_combos(void) {
                 cc->target_count = 1;
 
                 for (int m = 0; m < knownCount && cc->target_count < g_sharedTargetCount; m++) {
-                    wchar_t label[160];
-                    if (known[m].is_connected) {
-                        wcsncpy(label, known[m].display_name, 159);
-                        label[159] = L'\0';
-                    } else {
-                        swprintf(label, 160, L"%ls (Offline)", known[m].display_name);
-                    }
+                    wchar_t label[192];
+                    format_monitor_target_label(&known[m], label, 192);
                     SendMessageW(cc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)label);
                     if (newSel == -1 && _stricmp(selId, known[m].hardware_id) == 0) newSel = cc->target_count;
                     cc->target_count++;
@@ -2299,14 +2354,18 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 sync_large_screen_ui_controls(chk, curThresh, dm);
                 return 0;
             }
-            if (id == IDC_GEN_CLICK_COMBO && code == CBN_SELCHANGE) {
-                int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
-                if (sel >= 0 && sel <= 4) {
-                    settings_lock();
-                    g_settings->click_action = (TrayClickAction)sel;
-                    settings_unlock();
-                    settings_save_locked_snapshot();
+            if ((id == IDC_GEN_CLICK_COMBO || id == IDC_GEN_RIGHT_CLICK_COMBO) && code == CBN_SELCHANGE) {
+                TrayClickAction fallback = (id == IDC_GEN_RIGHT_CLICK_COMBO)
+                    ? CLICK_ACTION_OPEN_MENU : CLICK_ACTION_TOGGLE_INVERSION;
+                TrayClickAction chosen = get_click_combo_action(hCtrl, fallback);
+                settings_lock();
+                if (id == IDC_GEN_RIGHT_CLICK_COMBO) {
+                    g_settings->right_click_action = chosen;
+                } else {
+                    g_settings->click_action = chosen;
                 }
+                settings_unlock();
+                settings_save_locked_snapshot();
                 return 0;
             }
             if (id == IDC_GEN_DETECT_COMBO && code == CBN_SELCHANGE) {
@@ -3405,7 +3464,8 @@ void settings_ui_refresh(void) {
         if (g_hShowExitCheck) SendMessageW(g_hShowExitCheck, BM_SETCHECK, s->show_taskbar_when_exit ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hStartupCheck) SendMessageW(g_hStartupCheck, BM_SETCHECK, s->start_on_login ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hDisableLargeCheck) SendMessageW(g_hDisableLargeCheck, BM_SETCHECK, s->disable_large_screen_override ? BST_CHECKED : BST_UNCHECKED, 0);
-        if (g_hClickCombo) SendMessageW(g_hClickCombo, CB_SETCURSEL, (WPARAM)s->click_action, 0);
+        select_click_combo(g_hClickCombo, s->click_action);
+        select_click_combo(g_hRightClickCombo, s->right_click_action);
         if (g_hDetectCombo) SendMessageW(g_hDetectCombo, CB_SETCURSEL, (WPARAM)(s->detection_mode == SCREEN_DETECTION_ANY ? 1 : 0), 0);
         int tVal = (int)s->large_screen_threshold;
         if (tVal < 10) tVal = 10;

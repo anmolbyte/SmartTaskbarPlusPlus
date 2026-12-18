@@ -35,6 +35,12 @@ typedef struct {
     bool send_hide;
 } TaskbarMultiAction;
 
+typedef enum {
+    WIN11_APPBAR_NONE = 0,
+    WIN11_APPBAR_SHOW_ALL = 1,
+    WIN11_APPBAR_AUTOHIDE = 2
+} Win11AppBarAction;
+
 typedef struct {
     bool valid;
     int last_kind;
@@ -65,3 +71,8 @@ TaskbarMultiAction taskbar_decide_multi_action(const TaskbarInfo *taskbars, cons
 bool taskbar_should_dispatch_action(TaskbarDispatchLatch *latch, const TaskbarInfo *taskbars,
                                     const bool *want_show, const bool *mouse_hover,
                                     int count, const TaskbarMultiAction *act, ULONGLONG now);
+Win11AppBarAction taskbar_decide_win11_appbar_action(const bool *want_show, const bool *mouse_hover,
+                                                   int count, bool any_tb_fullscreen,
+                                                   bool is_currently_autohide, bool grace_active);
+bool taskbar_rect_or_zoom_obscures_taskbar(const TaskbarInfo *tb, const RECT *win_rect,
+                                          HMONITOR win_mon, bool is_zoomed);

@@ -142,6 +142,16 @@ static int compute_slider_val_from_x(HWND hwnd, int client_x) {
     return val;
 }
 
+static bool forward_wheel_to_page(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, LRESULT *out_res) {
+    HWND hParent = GetParent(hwnd);
+    if (hParent && (GetWindowLongPtrW(hParent, GWL_STYLE) & WS_CHILD) != 0) {
+        LRESULT res = SendMessageW(hParent, uMsg, wParam, lParam);
+        if (out_res) *out_res = res;
+        return true;
+    }
+    return false;
+}
+
 static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
                                                  UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     (void)uIdSubclass;
@@ -243,9 +253,9 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
         }
 
         case WM_MOUSEWHEEL: {
-            HWND hParent = GetParent(hwnd);
-            if (hParent && (GetWindowLongPtrW(hParent, GWL_STYLE) & WS_CHILD) != 0) {
-                return SendMessageW(hParent, uMsg, wParam, lParam);
+            LRESULT res = 0;
+            if (forward_wheel_to_page(hwnd, uMsg, wParam, lParam, &res)) {
+                return res;
             }
             break;
         }
@@ -256,6 +266,24 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
             break;
     }
 
+    return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+}
+
+static LRESULT CALLBACK WheelForwardSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                                 UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    if (uMsg == WM_MOUSEWHEEL) {
+        if (dwRefData != 0 && SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0) {
+            return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+        }
+        LRESULT res = 0;
+        if (forward_wheel_to_page(hwnd, uMsg, wParam, lParam, &res)) {
+            return res;
+        }
+        return 0;
+    }
+    if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, WheelForwardSubclassProc, uIdSubclass);
+    }
     return DefSubclassProc(hwnd, uMsg, wParam, lParam);
 }
 
@@ -271,4 +299,9 @@ void ui_attach_jump_slider(HWND hTrack) {
     if (!SetWindowSubclass(hTrack, JumpSliderSubclassProc, 1, (DWORD_PTR)st)) {
         free(st);
     }
+}
+
+void ui_disable_wheel_scroll(HWND hwnd, bool allow_when_dropped) {
+    if (!hwnd) return;
+    SetWindowSubclass(hwnd, WheelForwardSubclassProc, 2, (DWORD_PTR)(allow_when_dropped ? 1 : 0));
 }

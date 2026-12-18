@@ -19,3 +19,7 @@ void ui_format_brightness_text(int val, bool use_points, wchar_t *buf, size_t ma
 /* Subclasses a TRACKBAR_CLASSW control so clicking anywhere on the bar jumps
    immediately to that value and supports smooth click-and-drag. Does NOT touch GWLP_USERDATA. */
 void ui_attach_jump_slider(HWND hTrack);
+
+/* Subclasses a child control so mouse wheel scrolls its parent page instead of
+   changing the control's value while hovered/focused. Set allow_when_dropped for COMBOBOX. */
+void ui_disable_wheel_scroll(HWND hwnd, bool allow_when_dropped);
