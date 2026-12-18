@@ -47,6 +47,7 @@ jobs:
       uses: softprops/action-gh-release@v1
       with:
         body_path: RELEASE_NOTES.md
+        prerelease: ${{ contains(github.ref_name, '-') }}
         files: |
           publish_lite/SmartTaskbarDaemon.exe
           SmartTaskbar_*_Setup.exe
