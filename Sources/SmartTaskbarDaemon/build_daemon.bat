@@ -23,11 +23,14 @@ if defined GIT_TAG (
     if /i "%GIT_TAG:~0,1%"=="v" set GIT_TAG=%GIT_TAG:~1%
 )
 if defined GIT_TAG (
-    echo %GIT_TAG%| findstr /R "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul 2>&1
-    if %ERRORLEVEL% EQU 0 (
-        for /f "tokens=1,2,3 delims=." %%a in ("%GIT_TAG%") do (
-            set VER_DEFINES=/DAPP_VER_MAJ=%%a /DAPP_VER_MIN=%%b /DAPP_VER_PAT=%%c
-            set VER_GCC_DEFINES=-DAPP_VER_MAJ=%%a -DAPP_VER_MIN=%%b -DAPP_VER_PAT=%%c
+    echo %GIT_TAG%| findstr /C:"-" >nul 2>&1
+    if %ERRORLEVEL% NEQ 0 (
+        echo %GIT_TAG%| findstr /R "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul 2>&1
+        if %ERRORLEVEL% EQU 0 (
+            for /f "tokens=1,2,3 delims=." %%a in ("%GIT_TAG%") do (
+                set VER_DEFINES=/DAPP_VER_MAJ=%%a /DAPP_VER_MIN=%%b /DAPP_VER_PAT=%%c
+                set VER_GCC_DEFINES=-DAPP_VER_MAJ=%%a -DAPP_VER_MIN=%%b -DAPP_VER_PAT=%%c
+            )
         )
     )
 )
