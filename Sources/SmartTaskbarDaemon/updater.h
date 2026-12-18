@@ -16,6 +16,7 @@ typedef struct {
 
 bool updater_is_checking(void);
 bool updater_is_newer_version(const char *latest, const char *current);
+bool updater_is_newer_version_ex(const char *latest, const char *current, bool allow_prerelease);
 bool updater_should_check_now(const AppSettings *settings);
 void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settings);
 void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings, UpdateCheckResult *res);

@@ -53,9 +53,17 @@ typedef struct {
     bool pending_power;
     int pending_power_action;
     int pending_power_val;
+
+    bool pending_input;
+    int pending_input_val;
 } DdcExtraState;
 
 static DdcExtraState g_extra[MAX_APP_MONITORS];
+
+static bool g_idleDimmed = false;
+static char g_idleSavedIds[MAX_APP_MONITORS][128];
+static int g_idleSavedBri[MAX_APP_MONITORS];
+static int g_idleSavedCount = 0;
 
 static PHYSICAL_MONITOR g_allocatedPhys[MAX_APP_MONITORS * 4];
 static DWORD g_allocatedPhysCount = 0;
@@ -401,6 +409,8 @@ static void detect_wmi_monitors(MonitorInfo *out_mons, int *io_count,
                     m->current_brightness = cur;
                     m->min_brightness = 0;
                     m->max_brightness = 100;
+                    m->clamp_min = 0;
+                    m->clamp_max = 100;
                     m->has_physical_handle = false;
                     m->physical_handle = NULL;
                     m->physical_index = 0;
@@ -515,6 +525,8 @@ static void init_external_monitor_entry(MonitorInfo *m, const DetectEnumCtx *ctx
     m->current_brightness = 50;
     m->min_brightness = 0;
     m->max_brightness = 100;
+    m->clamp_min = 0;
+    m->clamp_max = 100;
 }
 
 static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPARAM lParam) {
@@ -715,6 +727,15 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
             }
             settings_copy_str(km->display_name, sizeof(km->display_name),
                               km->nickname[0] ? km->nickname : km->system_model_name);
+            int cmin = km->clamp_min;
+            int cmax = km->clamp_max;
+            if (cmin < 0) cmin = 0;
+            if (cmin > 100) cmin = 100;
+            if (cmax < 0) cmax = 0;
+            if (cmax > 100) cmax = 100;
+            if (cmin > cmax) { int tmp = cmin; cmin = cmax; cmax = tmp; }
+            m->clamp_min = cmin;
+            m->clamp_max = cmax;
         } else if (g_settings->known_monitor_count < MAX_KNOWN_MONITORS) {
             KnownMonitorEntry *km = &g_settings->known_monitors[g_settings->known_monitor_count++];
             memset(km, 0, sizeof(KnownMonitorEntry));
@@ -723,6 +744,10 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
             wide_to_utf8(m->device_name, km->device_name, sizeof(km->device_name));
             wide_to_utf8(m->model_name, km->system_model_name, sizeof(km->system_model_name));
             km->is_internal = m->is_internal;
+            km->clamp_min = 0;
+            km->clamp_max = 100;
+            m->clamp_min = 0;
+            m->clamp_max = 100;
             settings_copy_str(km->first_seen, sizeof(km->first_seen), now_iso);
             settings_copy_str(km->last_seen, sizeof(km->last_seen), now_iso);
             settings_copy_str(km->display_name, sizeof(km->display_name), km->system_model_name);
@@ -1472,6 +1497,9 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
             bool pending_pwr = false, has_pwr_cache = false;
             int pwr_action = SHORTCUT_SET_TO, pwr_val = 4, pwr_cached = 1;
 
+            bool pending_inp = false;
+            int inp_val = 0x0F;
+
             EnterCriticalSection(&g_cs);
             if (i < g_monitorCount) {
                 is_internal = g_monitors[i].is_internal;
@@ -1518,10 +1546,15 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                     pwr_cached = g_extra[i].cached_power;
                     g_extra[i].pending_power = false;
                 }
+                if (g_extra[i].pending_input) {
+                    pending_inp = true;
+                    inp_val = g_extra[i].pending_input_val;
+                    g_extra[i].pending_input = false;
+                }
             }
             LeaveCriticalSection(&g_cs);
 
-            if (!pending_bri && !pending_con && !pending_vol && !pending_pwr) {
+            if (!pending_bri && !pending_con && !pending_vol && !pending_pwr && !pending_inp) {
                 continue;
             }
 
@@ -1666,6 +1699,23 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                     }
                     if (InterlockedCompareExchange(&g_workerStop, 0, 0) == 0) Sleep(30);
                 }
+
+                if (InterlockedCompareExchange(&g_workerStop, 0, 0) == 0 &&
+                    InterlockedCompareExchange(&g_monitorGeneration, 0, 0) == gen &&
+                    !is_internal && has_phys && pending_inp) {
+                    int target_inp = inp_val;
+                    if (target_inp < 1 || target_inp > 255) target_inp = 0x0F;
+                    BOOL ok = SetVCPFeature(phys, 0x60, (DWORD)target_inp);
+                    if (!ok) {
+                        HANDLE fresh = NULL;
+                        if (reacquire_physical_handle_locked(i, dev_name, phys_idx, has_phys, phys, gen, &fresh)) {
+                            phys = fresh;
+                            ok = SetVCPFeature(phys, 0x60, (DWORD)target_inp);
+                        }
+                    }
+                    daemon_log("BrightnessWorker: mon[%d] InputSource (0x60) val=0x%02X ok=%d", i, target_inp, ok);
+                    if (InterlockedCompareExchange(&g_workerStop, 0, 0) == 0) Sleep(30);
+                }
             }
             LeaveCriticalSection(&g_physLock);
         }
@@ -1714,6 +1764,8 @@ void brightness_cleanup(void) {
         EnterCriticalSection(&g_cs);
         memset(g_monitors, 0, sizeof(g_monitors));
         g_monitorCount = 0;
+        g_idleDimmed = false;
+        g_idleSavedCount = 0;
         LeaveCriticalSection(&g_cs);
 
         EnterCriticalSection(&g_physLock);
@@ -1746,6 +1798,52 @@ bool brightness_get_info(int index, MonitorInfo *out_info) {
     return ok;
 }
 
+static void normalize_clamp_pair(int *cmin, int *cmax) {
+    int lo = *cmin;
+    int hi = *cmax;
+    if (lo < 0) lo = 0;
+    if (lo > 100) lo = 100;
+    if (hi < 0) hi = 0;
+    if (hi > 100) hi = 100;
+    if (lo > hi) {
+        int tmp = lo;
+        lo = hi;
+        hi = tmp;
+    }
+    *cmin = lo;
+    *cmax = hi;
+}
+
+int brightness_clamp_hw(int val, int clamp_min, int clamp_max) {
+    normalize_clamp_pair(&clamp_min, &clamp_max);
+    if (val < clamp_min) return clamp_min;
+    if (val > clamp_max) return clamp_max;
+    return val;
+}
+
+int brightness_hw_to_ui(int hw_val, int clamp_min, int clamp_max, bool scale_mode) {
+    normalize_clamp_pair(&clamp_min, &clamp_max);
+    int clamped = brightness_clamp_hw(hw_val, clamp_min, clamp_max);
+    if (!scale_mode) return clamped;
+    int span = clamp_max - clamp_min;
+    if (span <= 0) return 0;
+    int ui = ((clamped - clamp_min) * 100 + (span / 2)) / span;
+    if (ui < 0) ui = 0;
+    if (ui > 100) ui = 100;
+    return ui;
+}
+
+int brightness_ui_to_hw(int ui_val, int clamp_min, int clamp_max, bool scale_mode) {
+    normalize_clamp_pair(&clamp_min, &clamp_max);
+    if (!scale_mode) return brightness_clamp_hw(ui_val, clamp_min, clamp_max);
+    if (ui_val < 0) ui_val = 0;
+    if (ui_val > 100) ui_val = 100;
+    int span = clamp_max - clamp_min;
+    if (span <= 0) return clamp_min;
+    int hw = clamp_min + (ui_val * span + 50) / 100;
+    return brightness_clamp_hw(hw, clamp_min, clamp_max);
+}
+
 static void notify_brightness_ui(const char *hardware_id, int brightness) {
     flyout_update_values();
     if (hardware_id && *hardware_id) {
@@ -1753,54 +1851,113 @@ static void notify_brightness_ui(const char *hardware_id, int brightness) {
     }
 }
 
-void brightness_set_direct(int index, int brightness) {
+static bool set_brightness_from_ui_internal(int direct_idx, const char *hardware_id, int ui_val) {
     ensure_bri_locks();
-    if (brightness < 0) brightness = 0;
-    if (brightness > 100) brightness = 100;
-
-    char hw_id[128] = "";
-    EnterCriticalSection(&g_cs);
-    if (index >= 0 && index < g_monitorCount && g_monitors[index].supports_brightness) {
-        g_monitors[index].current_brightness = brightness;
-        g_targetBrightness[index] = brightness;
-        g_pendingWrite[index] = true;
-        strncpy(hw_id, g_monitors[index].hardware_id, sizeof(hw_id) - 1);
-        if (g_hWriteEvent) SetEvent(g_hWriteEvent);
+    bool linked = false;
+    bool scale_mode = false;
+    if (g_settings) {
+        settings_lock();
+        linked = g_settings->link_brightness;
+        scale_mode = g_settings->scale_clamped_brightness;
+        settings_unlock();
     }
-    LeaveCriticalSection(&g_cs);
 
-    if (hw_id[0]) {
-        notify_brightness_ui(hw_id, brightness);
-    }
-}
+    typedef struct {
+        char hw_id[128];
+        int val;
+    } BriUpd;
+    BriUpd updated[MAX_APP_MONITORS];
+    int updated_count = 0;
+    bool found = false;
 
-bool brightness_set_by_hardware_id(const char *hardware_id, int brightness) {
-    if (!hardware_id || !*hardware_id) return false;
-    ensure_bri_locks();
-    if (brightness < 0) brightness = 0;
-    if (brightness > 100) brightness = 100;
-
-    char matched_id[128] = "";
     EnterCriticalSection(&g_cs);
-    for (int i = 0; i < g_monitorCount; i++) {
-        if (!g_monitors[i].supports_brightness) continue;
-        if (_stricmp(g_monitors[i].hardware_id, hardware_id) == 0 ||
-            (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, hardware_id) == 0)) {
-            g_monitors[i].current_brightness = brightness;
-            g_targetBrightness[i] = brightness;
-            g_pendingWrite[i] = true;
-            settings_copy_str(matched_id, sizeof(matched_id), g_monitors[i].hardware_id);
-            if (g_hWriteEvent) SetEvent(g_hWriteEvent);
-            break;
+    int target_idx = -1;
+    if (direct_idx >= 0) {
+        if (direct_idx < g_monitorCount && g_monitors[direct_idx].supports_brightness) {
+            target_idx = direct_idx;
+        }
+    } else if (hardware_id && *hardware_id) {
+        for (int i = 0; i < g_monitorCount; i++) {
+            if (!g_monitors[i].supports_brightness) continue;
+            if (_stricmp(g_monitors[i].hardware_id, hardware_id) == 0 ||
+                (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, hardware_id) == 0)) {
+                target_idx = i;
+                break;
+            }
+        }
+    }
+
+    if (target_idx >= 0) {
+        found = true;
+        g_idleDimmed = false;
+        g_idleSavedCount = 0;
+
+        int cmin = g_monitors[target_idx].clamp_min;
+        int cmax = g_monitors[target_idx].clamp_max;
+        int old_hw = g_monitors[target_idx].current_brightness;
+        int old_ui = brightness_hw_to_ui(old_hw, cmin, cmax, scale_mode);
+        int new_hw = brightness_ui_to_hw(ui_val, cmin, cmax, scale_mode);
+        int new_ui = brightness_hw_to_ui(new_hw, cmin, cmax, scale_mode);
+        int delta_ui = new_ui - old_ui;
+
+        if (new_hw != old_hw) {
+            g_monitors[target_idx].current_brightness = new_hw;
+            g_targetBrightness[target_idx] = new_hw;
+            g_pendingWrite[target_idx] = true;
+        }
+        settings_copy_str(updated[updated_count].hw_id, sizeof(updated[updated_count].hw_id),
+                          g_monitors[target_idx].hardware_id);
+        updated[updated_count].val = new_hw;
+        updated_count++;
+
+        if (linked && delta_ui != 0) {
+            for (int j = 0; j < g_monitorCount; j++) {
+                if (j == target_idx || !g_monitors[j].supports_brightness) continue;
+                int jmin = g_monitors[j].clamp_min;
+                int jmax = g_monitors[j].clamp_max;
+                normalize_clamp_pair(&jmin, &jmax);
+                int j_old_ui = brightness_hw_to_ui(g_monitors[j].current_brightness, jmin, jmax, scale_mode);
+                int j_min_ui = scale_mode ? 0 : jmin;
+                int j_max_ui = scale_mode ? 100 : jmax;
+                int j_next_ui = brightness_clamp_hw(j_old_ui + delta_ui, j_min_ui, j_max_ui);
+                int j_hw = brightness_ui_to_hw(j_next_ui, jmin, jmax, scale_mode);
+                if (j_hw != g_monitors[j].current_brightness) {
+                    g_monitors[j].current_brightness = j_hw;
+                    g_targetBrightness[j] = j_hw;
+                    g_pendingWrite[j] = true;
+                    settings_copy_str(updated[updated_count].hw_id, sizeof(updated[updated_count].hw_id),
+                                      g_monitors[j].hardware_id);
+                    updated[updated_count].val = j_hw;
+                    updated_count++;
+                }
+            }
+        }
+
+        for (int u = 0; u < g_monitorCount; u++) {
+            if (g_pendingWrite[u]) {
+                if (g_hWriteEvent) SetEvent(g_hWriteEvent);
+                break;
+            }
         }
     }
     LeaveCriticalSection(&g_cs);
 
-    if (matched_id[0]) {
-        notify_brightness_ui(matched_id, brightness);
-        return true;
+    if (found) {
+        flyout_update_values();
+        for (int u = 0; u < updated_count; u++) {
+            settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
+        }
     }
-    return false;
+    return found;
+}
+
+void brightness_set_direct(int index, int brightness) {
+    set_brightness_from_ui_internal(index, NULL, brightness);
+}
+
+bool brightness_set_by_hardware_id(const char *hardware_id, int brightness) {
+    if (!hardware_id || !*hardware_id) return false;
+    return set_brightness_from_ui_internal(-1, hardware_id, brightness);
 }
 
 static void queue_extra_continuous(bool *pending, bool *is_set, int *pending_val, int action, int value) {
@@ -1834,6 +1991,19 @@ static void queue_extra_continuous(bool *pending, bool *is_set, int *pending_val
 
 void brightness_adjust_feature(const char *target_id, int feature, int action, int value) {
     ensure_bri_locks();
+    if (feature == DDC_FEATURE_BRIGHTNESS && brightness_is_idle_dimmed()) {
+        brightness_idle_restore();
+    }
+
+    bool linked = false;
+    bool scale_mode = false;
+    if (g_settings) {
+        settings_lock();
+        linked = g_settings->link_brightness;
+        scale_mode = g_settings->scale_clamped_brightness;
+        settings_unlock();
+    }
+
     typedef struct {
         char hw_id[128];
         int val;
@@ -1841,6 +2011,8 @@ void brightness_adjust_feature(const char *target_id, int feature, int action, i
     AdjEvent updated[MAX_APP_MONITORS];
     int updated_count = 0;
     bool queued_any = false;
+    int single_idx = -1;
+    int single_delta_ui = 0;
 
     EnterCriticalSection(&g_cs);
     bool match_all = (!target_id || !*target_id || _stricmp(target_id, "ALL") == 0);
@@ -1852,8 +2024,19 @@ void brightness_adjust_feature(const char *target_id, int feature, int action, i
             (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_id) == 0)) {
 
             if (feature == DDC_FEATURE_BRIGHTNESS) {
+                int cmin = g_monitors[i].clamp_min;
+                int cmax = g_monitors[i].clamp_max;
+                normalize_clamp_pair(&cmin, &cmax);
                 int cur = g_monitors[i].current_brightness;
-                int next = ddc_compute_next_value(cur, action, value, 0, 100);
+                int old_ui = brightness_hw_to_ui(cur, cmin, cmax, scale_mode);
+                int next;
+                if (scale_mode) {
+                    int next_ui = ddc_compute_next_value(old_ui, action, value, 0, 100);
+                    next = brightness_ui_to_hw(next_ui, cmin, cmax, true);
+                } else {
+                    next = ddc_compute_next_value(cur, action, value, cmin, cmax);
+                }
+                int new_ui = brightness_hw_to_ui(next, cmin, cmax, scale_mode);
                 daemon_log("brightness_adjust: mon[%d] '%ls' %d -> %d", i, g_monitors[i].display_name, cur, next);
                 g_monitors[i].current_brightness = next;
                 g_targetBrightness[i] = next;
@@ -1863,6 +2046,8 @@ void brightness_adjust_feature(const char *target_id, int feature, int action, i
                 updated[updated_count].val = next;
                 updated_count++;
                 queued_any = true;
+                single_idx = i;
+                single_delta_ui = new_ui - old_ui;
             } else if (!g_monitors[i].is_internal && g_monitors[i].has_physical_handle) {
                 if (feature == DDC_FEATURE_CONTRAST) {
                     queue_extra_continuous(&g_extra[i].pending_contrast,
@@ -1884,7 +2069,34 @@ void brightness_adjust_feature(const char *target_id, int feature, int action, i
                     g_extra[i].pending_power_val = (value >= 1 && value <= 5) ? value : 4;
                     queued_any = true;
                     daemon_log("brightness_adjust_feature: mon[%d] PowerMode queued action=%d val=%d", i, action, value);
+                } else if (feature == DDC_FEATURE_INPUT_SOURCE) {
+                    g_extra[i].pending_input = true;
+                    g_extra[i].pending_input_val = (value >= 1 && value <= 255) ? value : 0x0F;
+                    queued_any = true;
+                    daemon_log("brightness_adjust_feature: mon[%d] InputSource queued val=0x%02X", i, g_extra[i].pending_input_val);
                 }
+            }
+        }
+    }
+
+    if (feature == DDC_FEATURE_BRIGHTNESS && !match_all && linked && single_idx >= 0 && single_delta_ui != 0) {
+        for (int j = 0; j < g_monitorCount; j++) {
+            if (j == single_idx || !g_monitors[j].supports_brightness) continue;
+            int jmin = g_monitors[j].clamp_min;
+            int jmax = g_monitors[j].clamp_max;
+            normalize_clamp_pair(&jmin, &jmax);
+            int j_old_ui = brightness_hw_to_ui(g_monitors[j].current_brightness, jmin, jmax, scale_mode);
+            int j_min_ui = scale_mode ? 0 : jmin;
+            int j_max_ui = scale_mode ? 100 : jmax;
+            int j_next_ui = brightness_clamp_hw(j_old_ui + single_delta_ui, j_min_ui, j_max_ui);
+            int j_hw = brightness_ui_to_hw(j_next_ui, jmin, jmax, scale_mode);
+            if (j_hw != g_monitors[j].current_brightness) {
+                g_monitors[j].current_brightness = j_hw;
+                g_targetBrightness[j] = j_hw;
+                g_pendingWrite[j] = true;
+                settings_copy_str(updated[updated_count].hw_id, sizeof(updated[updated_count].hw_id), g_monitors[j].hardware_id);
+                updated[updated_count].val = j_hw;
+                updated_count++;
             }
         }
     }
@@ -1953,6 +2165,11 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
             v->is_internal = km->is_internal;
             settings_copy_str(v->last_seen, sizeof(v->last_seen), km->last_seen);
             v->custom_diagonal_inches = km->custom_diagonal_inches;
+            int cmin = km->clamp_min;
+            int cmax = km->clamp_max;
+            normalize_clamp_pair(&cmin, &cmax);
+            v->clamp_min = cmin;
+            v->clamp_max = cmax;
 
             for (int m = 0; m < live_count; m++) {
                 if (_stricmp(live[m].hardware_id, km->hardware_id) == 0 ||
@@ -1997,6 +2214,9 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
             v->is_connected = true;
             v->supports_brightness = live[m].supports_brightness;
             v->current_brightness = live[m].current_brightness;
+            v->clamp_min = live[m].clamp_min;
+            v->clamp_max = live[m].clamp_max;
+            normalize_clamp_pair(&v->clamp_min, &v->clamp_max);
             v->auto_diagonal_inches = live[m].auto_diagonal_inches;
         }
     }
@@ -2197,4 +2417,231 @@ double brightness_get_custom_diagonal_for_device(const wchar_t *display_device) 
     double custom = brightness_find_custom_diagonal_for_ids(g_settings, hw_id, legacy_id, edid_model);
     settings_unlock();
     return custom;
+}
+
+bool brightness_set_clamp_bounds(const char *hardware_id, int clamp_min, int clamp_max) {
+    if (!hardware_id || !*hardware_id || !g_settings) return false;
+    ensure_bri_locks();
+    normalize_clamp_pair(&clamp_min, &clamp_max);
+
+    bool changed = false;
+    settings_lock();
+    for (int k = 0; k < g_settings->known_monitor_count; k++) {
+        KnownMonitorEntry *km = &g_settings->known_monitors[k];
+        if (_stricmp(km->hardware_id, hardware_id) == 0) {
+            if (km->clamp_min != clamp_min || km->clamp_max != clamp_max) {
+                km->clamp_min = clamp_min;
+                km->clamp_max = clamp_max;
+                changed = true;
+            }
+            break;
+        }
+    }
+    settings_unlock();
+
+    bool updated_live = false;
+    char matched_id[128] = "";
+    int clamped_bri = 0;
+    EnterCriticalSection(&g_cs);
+    for (int m = 0; m < g_monitorCount; m++) {
+        if (_stricmp(g_monitors[m].hardware_id, hardware_id) == 0) {
+            g_monitors[m].clamp_min = clamp_min;
+            g_monitors[m].clamp_max = clamp_max;
+            if (g_monitors[m].supports_brightness) {
+                int clamped = brightness_clamp_hw(g_monitors[m].current_brightness, clamp_min, clamp_max);
+                if (clamped != g_monitors[m].current_brightness) {
+                    g_monitors[m].current_brightness = clamped;
+                    g_targetBrightness[m] = clamped;
+                    g_pendingWrite[m] = true;
+                    if (g_hWriteEvent) SetEvent(g_hWriteEvent);
+                    settings_copy_str(matched_id, sizeof(matched_id), g_monitors[m].hardware_id);
+                    clamped_bri = clamped;
+                    updated_live = true;
+                }
+            }
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+
+    if (updated_live) {
+        notify_brightness_ui(matched_id, clamped_bri);
+    }
+    return changed;
+}
+
+bool brightness_is_idle_dimmed(void) {
+    ensure_bri_locks();
+    EnterCriticalSection(&g_cs);
+    bool dimmed = g_idleDimmed;
+    LeaveCriticalSection(&g_cs);
+    return dimmed;
+}
+
+void brightness_idle_dim(int dim_level) {
+    ensure_bri_locks();
+    typedef struct { char hw_id[128]; int val; } Upd;
+    Upd updated[MAX_APP_MONITORS];
+    int updated_count = 0;
+    bool queued = false;
+
+    EnterCriticalSection(&g_cs);
+    if (!g_idleDimmed) {
+        g_idleSavedCount = 0;
+        for (int i = 0; i < g_monitorCount; i++) {
+            if (!g_monitors[i].supports_brightness) continue;
+            if (g_idleSavedCount < MAX_APP_MONITORS) {
+                settings_copy_str(g_idleSavedIds[g_idleSavedCount],
+                                  sizeof(g_idleSavedIds[0]),
+                                  g_monitors[i].hardware_id);
+                g_idleSavedBri[g_idleSavedCount] = g_monitors[i].current_brightness;
+                g_idleSavedCount++;
+            }
+            int target = brightness_clamp_hw(dim_level, g_monitors[i].clamp_min, g_monitors[i].clamp_max);
+            if (target < g_monitors[i].current_brightness) {
+                g_monitors[i].current_brightness = target;
+                g_targetBrightness[i] = target;
+                g_pendingWrite[i] = true;
+                queued = true;
+                settings_copy_str(updated[updated_count].hw_id, sizeof(updated[0].hw_id), g_monitors[i].hardware_id);
+                updated[updated_count].val = target;
+                updated_count++;
+            }
+        }
+        g_idleDimmed = true;
+        if (queued && g_hWriteEvent) SetEvent(g_hWriteEvent);
+    }
+    LeaveCriticalSection(&g_cs);
+
+    if (updated_count > 0) {
+        flyout_update_values();
+        for (int u = 0; u < updated_count; u++) {
+            settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
+        }
+    }
+}
+
+void brightness_idle_restore(void) {
+    ensure_bri_locks();
+    typedef struct { char hw_id[128]; int val; } Upd;
+    Upd updated[MAX_APP_MONITORS];
+    int updated_count = 0;
+    bool queued = false;
+
+    EnterCriticalSection(&g_cs);
+    if (g_idleDimmed) {
+        for (int i = 0; i < g_monitorCount; i++) {
+            if (!g_monitors[i].supports_brightness) continue;
+            for (int k = 0; k < g_idleSavedCount; k++) {
+                if (_stricmp(g_monitors[i].hardware_id, g_idleSavedIds[k]) == 0) {
+                    int target = brightness_clamp_hw(g_idleSavedBri[k],
+                                                     g_monitors[i].clamp_min,
+                                                     g_monitors[i].clamp_max);
+                    if (target != g_monitors[i].current_brightness) {
+                        g_monitors[i].current_brightness = target;
+                        g_targetBrightness[i] = target;
+                        g_pendingWrite[i] = true;
+                        queued = true;
+                        settings_copy_str(updated[updated_count].hw_id, sizeof(updated[0].hw_id),
+                                          g_monitors[i].hardware_id);
+                        updated[updated_count].val = target;
+                        updated_count++;
+                    }
+                    break;
+                }
+            }
+        }
+        g_idleDimmed = false;
+        g_idleSavedCount = 0;
+        if (queued && g_hWriteEvent) SetEvent(g_hWriteEvent);
+    }
+    LeaveCriticalSection(&g_cs);
+
+    if (updated_count > 0) {
+        flyout_update_values();
+        for (int u = 0; u < updated_count; u++) {
+            settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
+        }
+    }
+}
+
+void brightness_apply_schedule_target(const char *target_id, int brightness_pct) {
+    ensure_bri_locks();
+    typedef struct { char hw_id[128]; int val; } Upd;
+    Upd updated[MAX_APP_MONITORS];
+    int updated_count = 0;
+    bool queued = false;
+
+    EnterCriticalSection(&g_cs);
+    bool match_all = (!target_id || !*target_id || _stricmp(target_id, "ALL") == 0);
+    for (int i = 0; i < g_monitorCount; i++) {
+        if (!g_monitors[i].supports_brightness) continue;
+        if (match_all ||
+            _stricmp(g_monitors[i].hardware_id, target_id) == 0 ||
+            (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_id) == 0)) {
+            int target = brightness_clamp_hw(brightness_pct, g_monitors[i].clamp_min, g_monitors[i].clamp_max);
+            if (g_idleDimmed) {
+                for (int k = 0; k < g_idleSavedCount; k++) {
+                    if (_stricmp(g_monitors[i].hardware_id, g_idleSavedIds[k]) == 0) {
+                        g_idleSavedBri[k] = target;
+                        break;
+                    }
+                }
+            } else if (target != g_monitors[i].current_brightness) {
+                g_monitors[i].current_brightness = target;
+                g_targetBrightness[i] = target;
+                g_pendingWrite[i] = true;
+                queued = true;
+                settings_copy_str(updated[updated_count].hw_id, sizeof(updated[0].hw_id), g_monitors[i].hardware_id);
+                updated[updated_count].val = target;
+                updated_count++;
+            }
+        }
+    }
+    if (queued && g_hWriteEvent) SetEvent(g_hWriteEvent);
+    LeaveCriticalSection(&g_cs);
+
+    if (updated_count > 0) {
+        flyout_update_values();
+        for (int u = 0; u < updated_count; u++) {
+            settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
+        }
+    }
+}
+
+static long sched_civil_to_days(int y, int m, int d) {
+    y -= (m <= 2);
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153U * (unsigned)(m + (m > 2 ? -3 : 9)) + 2U) / 5U + (unsigned)d - 1U;
+    unsigned doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    return (long)(era * 146097 + (int)doe - 719468);
+}
+
+int brightness_collect_matching_schedules(const AppSettings *settings,
+                                          int prev_year, int prev_month, int prev_day, int prev_min,
+                                          int cur_year, int cur_month, int cur_day, int cur_min,
+                                          int *out_indices, int max_out) {
+    if (!settings || !settings->schedules_enabled || !out_indices || max_out <= 0) return 0;
+    long delta_days = sched_civil_to_days(cur_year, cur_month, cur_day) -
+                      sched_civil_to_days(prev_year, prev_month, prev_day);
+    long delta_mins = delta_days * 1440L + (long)(cur_min - prev_min);
+    if (delta_mins <= 0) return 0;
+
+    int count = 0;
+    long win = (delta_mins > 2L) ? 0L : (delta_mins - 1L);
+    for (long back = win; back >= 0 && count < max_out; back--) {
+        int target_min = cur_min - (int)back;
+        while (target_min < 0) target_min += 1440;
+        target_min %= 1440;
+        for (int i = 0; i < settings->schedule_count && i < MAX_SCHEDULE_RULES && count < max_out; i++) {
+            const BrightnessScheduleRule *sr = &settings->schedules[i];
+            if (!sr->enabled) continue;
+            int rmin = sr->hour * 60 + sr->minute;
+            if (rmin == target_min) {
+                out_indices[count++] = i;
+            }
+        }
+    }
+    return count;
 }

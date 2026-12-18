@@ -23,6 +23,7 @@ static bool g_promptOpen = false;
 typedef struct {
     HWND hNotifyWnd;
     bool manual_check;
+    bool include_prereleases;
 } UpdateThreadCtx;
 
 static const char *skip_v_prefix(const char *ver) {
@@ -70,17 +71,27 @@ static bool parse_semver_ex(const char *ver, int parts[4], bool *out_prerelease)
     return (*p == '\0' || *p == '+');
 }
 
-bool updater_is_newer_version(const char *latest, const char *current) {
+bool updater_is_newer_version_ex(const char *latest, const char *current, bool allow_prerelease) {
     int lp[4], cp[4];
     bool l_pre = false, c_pre = false;
     if (!parse_semver_ex(latest, lp, &l_pre)) return false;
-    if (l_pre) return false;
+    if (l_pre && !allow_prerelease) return false;
     if (!parse_semver_ex(current, cp, &c_pre)) return false;
 
     for (int i = 0; i < 4; i++) {
         if (lp[i] != cp[i]) return lp[i] > cp[i];
     }
-    return c_pre;
+    if (c_pre && !l_pre) return true;
+    if (l_pre && c_pre) {
+        const char *ls = strchr(latest, '-');
+        const char *cs = strchr(current, '-');
+        if (ls && cs) return _stricmp(ls, cs) > 0;
+    }
+    return false;
+}
+
+bool updater_is_newer_version(const char *latest, const char *current) {
+    return updater_is_newer_version_ex(latest, current, false);
 }
 
 static bool ends_with_ci(const char *s, const char *suffix) {
@@ -128,6 +139,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)lpParam;
     HWND hNotify = ctx->hNotifyWnd;
     bool manual = ctx->manual_check;
+    bool include_pre = ctx->include_prereleases;
     free(ctx);
 
     UpdateCheckResult *res = (UpdateCheckResult *)calloc(1, sizeof(UpdateCheckResult));
@@ -187,8 +199,12 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
 
     if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) goto done;
 
+    const wchar_t *api_path = include_pre
+        ? L"/repos/anmolbyte/SmartTaskbarPlusPlus/releases?per_page=1"
+        : L"/repos/anmolbyte/SmartTaskbarPlusPlus/releases/latest";
+
     hRequest = fnOpenReq(hConnect, L"GET",
-                         L"/repos/anmolbyte/SmartTaskbarPlusPlus/releases/latest",
+                         api_path,
                          NULL, WINHTTP_NO_REFERER,
                          WINHTTP_DEFAULT_ACCEPT_TYPES,
                          WINHTTP_FLAG_SECURE);
@@ -265,19 +281,23 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         goto done;
     }
 
-    JsonValue *root = json_parse(json_buf);
+    JsonValue *parsed = json_parse(json_buf);
     free(json_buf);
+    JsonValue *root = parsed;
+    if (parsed && parsed->type == JSON_ARRAY) {
+        root = (parsed->u.arr.count > 0) ? parsed->u.arr.items[0] : NULL;
+    }
     if (!root || root->type != JSON_OBJECT) {
-        json_free(root);
+        json_free(parsed);
         swprintf(res->error_msg, 256, L"Invalid JSON returned by GitHub Releases.");
         goto done;
     }
 
     if (json_get_bool_member(root, "draft", false) ||
-        json_get_bool_member(root, "prerelease", false)) {
+        (!include_pre && json_get_bool_member(root, "prerelease", false))) {
         res->success = true;
         res->update_available = false;
-        json_free(root);
+        json_free(parsed);
         goto done;
     }
 
@@ -285,7 +305,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     if (!tag || !*tag) {
         res->success = true;
         res->update_available = false;
-        json_free(root);
+        json_free(parsed);
         goto done;
     }
 
@@ -294,7 +314,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     const char *body = json_get_string_member(root, "body", "");
     copy_utf8_trunc(res->body, sizeof(res->body), body);
 
-    if (updater_is_newer_version(trimmed, APP_VERSION_A)) {
+    if (updater_is_newer_version_ex(trimmed, APP_VERSION_A, include_pre)) {
         res->update_available = true;
         JsonValue *assets = json_object_get(root, "assets");
         if (assets && assets->type == JSON_ARRAY) {
@@ -313,7 +333,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         }
     }
     res->success = true;
-    json_free(root);
+    json_free(parsed);
 
 done:
     if (fnClose) {
@@ -389,6 +409,9 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
     }
     ctx->hNotifyWnd = hDaemonWnd;
     ctx->manual_check = manual_check;
+    settings_lock();
+    ctx->include_prereleases = settings->include_prereleases;
+    settings_unlock();
 
     HANDLE hThread = CreateThread(NULL, 0, UpdateWorkerThread, ctx, 0, NULL);
     if (hThread) {

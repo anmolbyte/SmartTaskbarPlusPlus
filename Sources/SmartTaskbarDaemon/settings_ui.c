@@ -30,6 +30,9 @@ void daemon_log(const char *fmt, ...);
 #define IDT_NICKNAME_SAVE   102
 #define IDT_HK_VAL_SAVE     103
 #define IDT_MON_SIZE_SAVE   104
+#define IDT_MON_CLAMP_SAVE  105
+#define IDT_IDLE_SAVE       106
+#define IDT_SCHED_SAVE      107
 
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER     0x1501
@@ -63,12 +66,16 @@ void daemon_log(const char *fmt, ...);
 
 #define IDC_BRI_UNIT_COMBO       3001
 #define IDC_BRI_ADD_HOTKEY       3002
+#define IDC_BRI_LINK_CHECK       3003
+#define IDC_BRI_CLAMP_MODE       3004
 
 #define IDC_MON_NICK_BASE        3100
 #define IDC_MON_SLIDER_BASE      3150
 #define IDC_MON_VAL_BASE         3200
 #define IDC_MON_REMOVE_BASE      3250
 #define IDC_MON_SIZE_BASE        4300
+#define IDC_MON_MIN_BASE         4400
+#define IDC_MON_MAX_BASE         4450
 
 #define IDC_HK_BOX_BASE          3300
 #define IDC_HK_CLEAR_BASE        3400
@@ -80,11 +87,32 @@ void daemon_log(const char *fmt, ...);
 #define IDC_HK_UNIT_BASE         3950
 #define IDC_HK_FEATURE_BASE      4100
 #define IDC_HK_POWER_BASE        4200
+#define IDC_HK_INPUT_CUSTOM_BASE 4500
+
+#define IDC_IDLE_ENABLE          7001
+#define IDC_IDLE_TIME_EDIT       7002
+#define IDC_IDLE_TIME_UD         7003
+#define IDC_IDLE_UNIT_COMBO      7004
+#define IDC_IDLE_LEVEL_SLIDER    7005
+#define IDC_IDLE_LEVEL_LABEL     7006
+#define IDC_SCHED_ENABLE         7010
+#define IDC_SCHED_ADD            7011
+#define IDC_SCHED_EN_BASE        7100
+#define IDC_SCHED_DEL_BASE       7120
+#define IDC_SCHED_HR_BASE        7140
+#define IDC_SCHED_HR_UD_BASE     7160
+#define IDC_SCHED_MIN_BASE       7180
+#define IDC_SCHED_MIN_UD_BASE    7200
+#define IDC_SCHED_BRI_BASE       7220
+#define IDC_SCHED_BRI_UD_BASE    7240
+#define IDC_SCHED_TGT_BASE       7260
+#define IDC_SCHED_FX_BASE        7280
 
 #define IDC_UPD_AUTO_CHECK       5001
 #define IDC_UPD_FREQ_COMBO       5002
 #define IDC_UPD_CHECK_NOW        5003
 #define IDC_UPD_LAST_LABEL       5004
+#define IDC_UPD_PRERELEASE       5005
 
 #define IDC_IMP_EXPORT_BTN       6001
 #define IDC_IMP_IMPORT_BTN       6002
@@ -99,8 +127,12 @@ typedef struct {
     char hardware_id[128];
     bool is_connected;
     bool supports_brightness;
+    int clamp_min;
+    int clamp_max;
     HWND hNickEdit;
     HWND hSizeEdit;
+    HWND hMinEdit;
+    HWND hMaxEdit;
     HWND hSlider;
     HWND hValLabel;
     HWND hRemoveBtn;
@@ -120,9 +152,31 @@ typedef struct {
     HWND hUpDown;
     HWND hUnitCombo;
     HWND hPowerCombo;
+    HWND hInputCustomEdit;
     char extra_target_id[128]; /* Only used if rule targets an unknown/deleted monitor */
     int target_count;
 } HotkeyCardCtrls;
+
+#define MAX_SCHED_FX_ITEMS (2 + 16 + MAX_CUSTOM_MATRICES)
+
+typedef struct {
+    char rule_id[64];
+    HWND hEnableCheck;
+    HWND hDeleteBtn;
+    HWND hHourEdit;
+    HWND hHourUd;
+    HWND hMinEdit;
+    HWND hMinUd;
+    HWND hBriEdit;
+    HWND hBriUd;
+    HWND hTargetCombo;
+    HWND hEffectCombo;
+    char extra_target_id[128];
+    int target_count;
+    int effect_actions[MAX_SCHED_FX_ITEMS];
+    char effect_names[MAX_SCHED_FX_ITEMS][64];
+    int effect_count;
+} SchedCardCtrls;
 
 typedef struct {
     RECT card_rect;
@@ -132,8 +186,8 @@ static const wchar_t * const g_tabTitles[NUM_SETTINGS_TABS] = {
     L"General",
     L"Color Effects",
     L"Displays",
-    L"Updates",
-    L"Import / Export"
+    L"Schedules & Idle",
+    L"Updates & Backup"
 };
 
 static HINSTANCE g_hInstance = NULL;
@@ -155,6 +209,9 @@ static bool g_dirtyThreshold = false;
 static bool g_dirtyNickname = false;
 static bool g_dirtyHkVal = false;
 static bool g_dirtyMonSize = false;
+static bool g_dirtyMonClamp = false;
+static bool g_dirtyIdle = false;
+static bool g_dirtySched = false;
 
 /* GDI resources created when settings open and freed on close */
 static HFONT g_fRegular = NULL;
@@ -170,6 +227,8 @@ static MonRowCtrls *g_monCtrls = NULL;
 static int g_monCtrlCount = 0;
 static HotkeyCardCtrls *g_cardCtrls = NULL;
 static int g_cardCtrlCount = 0;
+static SchedCardCtrls *g_schedCtrls = NULL;
+static int g_schedCtrlCount = 0;
 static PaintedCardRect *g_cardRects = NULL;
 static int g_cardRectCount = 0;
 static char (*g_sharedTargetIds)[128] = NULL;
@@ -257,8 +316,18 @@ static int g_briCachedRuleCount = -1;
 static HWND g_hUpdCheckBtn = NULL;
 static HWND g_hUpdLastLabel = NULL;
 static HWND g_hUpdAutoCheck = NULL;
+static HWND g_hUpdPreCheck = NULL;
 static HWND g_hUpdFreqCombo = NULL;
 static HWND g_hImpStatusLabel = NULL;
+static HWND g_hBriLinkCheck = NULL;
+static HWND g_hBriClampCombo = NULL;
+static HWND g_hIdleEnableCheck = NULL;
+static HWND g_hIdleTimeEdit = NULL;
+static HWND g_hIdleTimeUd = NULL;
+static HWND g_hIdleUnitCombo = NULL;
+static HWND g_hIdleLevelSlider = NULL;
+static HWND g_hIdleLevelLabel = NULL;
+static HWND g_hSchedEnableCheck = NULL;
 static wchar_t g_impStatusText[512] = L"Ready to export or import preferences.";
 static bool g_impStatusIsError = false;
 
@@ -709,7 +778,10 @@ static HWND make_combo(HWND parent, int x, int y, int w, int h, UINT id, HFONT f
 
 static void flush_pending_threshold(void);
 static void save_pending_monitor_sizes(bool normalize_ui);
+static void save_pending_monitor_clamps(bool normalize_ui);
 static void save_pending_nicknames_and_sync_combos(void);
+static void save_pending_idle_settings(bool normalize_ui);
+static void save_pending_schedule_edits(bool normalize_ui);
 
 static void flush_dirty_page_edits(void) {
     if (g_dirtyThreshold) {
@@ -747,12 +819,27 @@ static void flush_dirty_page_edits(void) {
             save_pending_monitor_sizes(true);
         }
     }
+    if (g_dirtyMonClamp) {
+        g_dirtyMonClamp = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_MON_CLAMP_SAVE);
+        bool has_ctrl = false;
+        for (int i = 0; i < g_monCtrlCount; i++) {
+            if (g_monCtrls[i].hMinEdit && IsWindow(g_monCtrls[i].hMinEdit)) {
+                has_ctrl = true;
+                break;
+            }
+        }
+        if (has_ctrl) {
+            save_pending_monitor_clamps(true);
+        }
+    }
     if (g_dirtyHkVal) {
         g_dirtyHkVal = false;
         if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE);
         bool has_ctrl = false;
         for (int i = 0; i < g_cardCtrlCount; i++) {
-            if (g_cardCtrls[i].hValEdit && IsWindow(g_cardCtrls[i].hValEdit)) {
+            if ((g_cardCtrls[i].hValEdit && IsWindow(g_cardCtrls[i].hValEdit)) ||
+                (g_cardCtrls[i].hInputCustomEdit && IsWindow(g_cardCtrls[i].hInputCustomEdit))) {
                 has_ctrl = true;
                 break;
             }
@@ -762,19 +849,39 @@ static void flush_dirty_page_edits(void) {
             hotkeys_reload();
         }
     }
+    if (g_dirtyIdle) {
+        g_dirtyIdle = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_IDLE_SAVE);
+        if (g_hIdleTimeEdit && IsWindow(g_hIdleTimeEdit)) {
+            save_pending_idle_settings(true);
+        }
+    }
+    if (g_dirtySched) {
+        g_dirtySched = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_SCHED_SAVE);
+        if (g_schedCtrls && g_schedCtrlCount > 0) {
+            save_pending_schedule_edits(true);
+        }
+    }
 }
 
 static void destroy_all_page_children(void) {
     g_dirtyThreshold = false;
     g_dirtyNickname = false;
     g_dirtyMonSize = false;
+    g_dirtyMonClamp = false;
     g_dirtyHkVal = false;
+    g_dirtyIdle = false;
+    g_dirtySched = false;
 
     if (g_hPageWnd) {
         KillTimer(g_hPageWnd, IDT_THRESHOLD_SAVE);
         KillTimer(g_hPageWnd, IDT_NICKNAME_SAVE);
         KillTimer(g_hPageWnd, IDT_HK_VAL_SAVE);
         KillTimer(g_hPageWnd, IDT_MON_SIZE_SAVE);
+        KillTimer(g_hPageWnd, IDT_MON_CLAMP_SAVE);
+        KillTimer(g_hPageWnd, IDT_IDLE_SAVE);
+        KillTimer(g_hPageWnd, IDT_SCHED_SAVE);
     }
 
     bool prevSuppress = g_suppressEvents;
@@ -790,6 +897,9 @@ static void destroy_all_page_children(void) {
     g_monCtrlCount = 0;
     g_cardCtrlCount = 0;
     g_cardRectCount = 0;
+    free(g_schedCtrls);
+    g_schedCtrls = NULL;
+    g_schedCtrlCount = 0;
 
     g_hAutoModeCheck = NULL;
     g_hFullscreenCheck = NULL;
@@ -815,8 +925,18 @@ static void destroy_all_page_children(void) {
     g_hUpdCheckBtn = NULL;
     g_hUpdLastLabel = NULL;
     g_hUpdAutoCheck = NULL;
+    g_hUpdPreCheck = NULL;
     g_hUpdFreqCombo = NULL;
     g_hImpStatusLabel = NULL;
+    g_hBriLinkCheck = NULL;
+    g_hBriClampCombo = NULL;
+    g_hIdleEnableCheck = NULL;
+    g_hIdleTimeEdit = NULL;
+    g_hIdleTimeUd = NULL;
+    g_hIdleUnitCombo = NULL;
+    g_hIdleLevelSlider = NULL;
+    g_hIdleLevelLabel = NULL;
+    g_hSchedEnableCheck = NULL;
 }
 
 static int find_rule_index_by_id(const char *rule_id) {
@@ -1284,6 +1404,32 @@ static void build_color_page(int pageW) {
     g_contentHeight = y + g_scrollY;
 }
 
+typedef struct {
+    int code;
+    const wchar_t *label;
+} HkInputPreset;
+
+static const HkInputPreset g_hkInputPresets[] = {
+    { 0x01, L"VGA 1 (0x01)" },
+    { 0x02, L"VGA 2 (0x02)" },
+    { 0x03, L"DVI 1 (0x03)" },
+    { 0x04, L"DVI 2 (0x04)" },
+    { 0x0F, L"DisplayPort 1 (0x0F)" },
+    { 0x10, L"DisplayPort 2 (0x10)" },
+    { 0x11, L"HDMI 1 (0x11)" },
+    { 0x12, L"HDMI 2 (0x12)" },
+    { 0x13, L"HDMI 3 (0x13)" },
+    { 0x1B, L"USB-C / Alt DP (0x1B)" },
+};
+
+static void sync_idle_ui_enabled(bool enabled) {
+    BOOL en = enabled ? TRUE : FALSE;
+    if (g_hIdleTimeEdit && IsWindow(g_hIdleTimeEdit)) EnableWindow(g_hIdleTimeEdit, en);
+    if (g_hIdleTimeUd && IsWindow(g_hIdleTimeUd)) EnableWindow(g_hIdleTimeUd, en);
+    if (g_hIdleUnitCombo && IsWindow(g_hIdleUnitCombo)) EnableWindow(g_hIdleUnitCombo, en);
+    if (g_hIdleLevelSlider && IsWindow(g_hIdleLevelSlider)) EnableWindow(g_hIdleLevelSlider, en);
+}
+
 static void build_brightness_page(int pageW) {
     if (!g_monCtrls || !g_cardCtrls || !g_cardRects || !g_sharedTargetIds) return;
     int padX = ui_dip(24, g_dpi);
@@ -1313,7 +1459,19 @@ static void build_brightness_page(int pageW) {
     SendMessageW(hUnitCombo, CB_SETCURSEL, ps->use_points_for_brightness ? 1 : 0, 0);
     y += ui_dip(32, g_dpi);
 
-    make_label(g_hPageWnd, L"Custom nicknames and sizes (in inches; blank or 0 = Auto) are saved per monitor and remembered when replugged.",
+    g_hBriLinkCheck = make_checkbox(g_hPageWnd, L"Link brightness across all displays",
+                                    padX, y, ui_dip(258, g_dpi), ui_dip(24, g_dpi),
+                                    IDC_BRI_LINK_CHECK, ps->link_brightness);
+
+    make_label(g_hPageWnd, L"Range behavior:", padX + ui_dip(318, g_dpi), y + ui_dip(4, g_dpi), ui_dip(104, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    g_hBriClampCombo = make_combo(g_hPageWnd, padX + ui_dip(426, g_dpi), y, ui_dip(140, g_dpi), ui_dip(120, g_dpi),
+                                  IDC_BRI_CLAMP_MODE, g_fRegular, 0);
+    SendMessageW(g_hBriClampCombo, CB_ADDSTRING, 0, (LPARAM)L"Clamp to Min/Max");
+    SendMessageW(g_hBriClampCombo, CB_ADDSTRING, 0, (LPARAM)L"Scale 0\x2013" L"100%");
+    SendMessageW(g_hBriClampCombo, CB_SETCURSEL, ps->scale_clamped_brightness ? 1 : 0, 0);
+    y += ui_dip(28, g_dpi);
+
+    make_label(g_hPageWnd, L"Nicknames, sizes (blank or 0 = Auto), and Min/Max % bounds are saved per monitor.",
                padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
     y += ui_dip(26, g_dpi);
 
@@ -1347,6 +1505,8 @@ static void build_brightness_page(int pageW) {
             settings_copy_str(mc->hardware_id, sizeof(mc->hardware_id), m->hardware_id);
             mc->is_connected = m->is_connected;
             mc->supports_brightness = m->supports_brightness;
+            mc->clamp_min = m->clamp_min;
+            mc->clamp_max = m->clamp_max;
 
             const wchar_t *typeStr = m->is_internal ? L"Built-in" :
                 (m->device_name[0] ? m->device_name : L"External");
@@ -1390,17 +1550,25 @@ static void build_brightness_page(int pageW) {
 
             if (m->is_connected && m->supports_brightness) {
                 int sliderW = ui_dip(132, g_dpi);
+                DWORD trackStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS;
+                bool showRange = (!ps->scale_clamped_brightness && (m->clamp_min > 0 || m->clamp_max < 100));
+                if (showRange) trackStyle |= TBS_ENABLESELRANGE;
+
                 mc->hSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
-                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                              trackStyle,
                                               c3X, y + ui_dip(2, g_dpi), sliderW, ui_dip(28, g_dpi),
                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_MON_SLIDER_BASE + i), g_hInstance, NULL);
+                int uiVal = brightness_hw_to_ui(m->current_brightness, m->clamp_min, m->clamp_max, ps->scale_clamped_brightness);
                 SendMessageW(mc->hSlider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-                SendMessageW(mc->hSlider, TBM_SETPOS, TRUE, m->current_brightness);
+                if (showRange) {
+                    SendMessageW(mc->hSlider, TBM_SETSEL, TRUE, MAKELONG(m->clamp_min, m->clamp_max));
+                }
+                SendMessageW(mc->hSlider, TBM_SETPOS, TRUE, uiVal);
                 SetWindowLongPtrW(mc->hSlider, GWLP_USERDATA, (LONG_PTR)i);
                 ui_attach_jump_slider(mc->hSlider);
 
                 wchar_t vbuf[32];
-                ui_format_brightness_text(m->current_brightness, ps->use_points_for_brightness, vbuf, 32);
+                ui_format_brightness_text(uiVal, ps->use_points_for_brightness, vbuf, 32);
                 mc->hValLabel = make_label(g_hPageWnd, vbuf, c3X + sliderW + ui_dip(4, g_dpi), y + ui_dip(6, g_dpi),
                                            ui_dip(52, g_dpi), ui_dip(20, g_dpi), g_fRegular,
                                            (UINT)(IDC_MON_VAL_BASE + i), 0);
@@ -1415,14 +1583,39 @@ static void build_brightness_page(int pageW) {
                 SendMessageW(mc->hRemoveBtn, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
             }
 
-            y += ui_dip(44, g_dpi);
+            if (m->supports_brightness || !m->is_connected) {
+                int r2Y = y + ui_dip(34, g_dpi);
+                make_label(g_hPageWnd, L"Min (%):", c1X, r2Y + ui_dip(2, g_dpi), ui_dip(52, g_dpi), ui_dip(18, g_dpi), g_fSmall, 0, 0);
+                wchar_t minBuf[16], maxBuf[16];
+                swprintf(minBuf, 16, L"%d", m->clamp_min);
+                swprintf(maxBuf, 16, L"%d", m->clamp_max);
+                mc->hMinEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", minBuf,
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER,
+                                               c1X + ui_dip(54, g_dpi), r2Y, ui_dip(42, g_dpi), ui_dip(21, g_dpi),
+                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_MON_MIN_BASE + i), g_hInstance, NULL);
+                SendMessageW(mc->hMinEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(mc->hMinEdit, EM_LIMITTEXT, 3, 0);
+                ui_disable_wheel_scroll(mc->hMinEdit, false);
+
+                make_label(g_hPageWnd, L"Max (%):", c1X + ui_dip(110, g_dpi), r2Y + ui_dip(2, g_dpi), ui_dip(56, g_dpi), ui_dip(18, g_dpi), g_fSmall, 0, 0);
+                mc->hMaxEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", maxBuf,
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER,
+                                               c1X + ui_dip(168, g_dpi), r2Y, ui_dip(42, g_dpi), ui_dip(21, g_dpi),
+                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_MON_MAX_BASE + i), g_hInstance, NULL);
+                SendMessageW(mc->hMaxEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(mc->hMaxEdit, EM_LIMITTEXT, 3, 0);
+                ui_disable_wheel_scroll(mc->hMaxEdit, false);
+                y += ui_dip(64, g_dpi);
+            } else {
+                y += ui_dip(44, g_dpi);
+            }
         }
     }
 
     y += ui_dip(12, g_dpi);
     make_label(g_hPageWnd, L"Hotkeys", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(28, g_dpi);
-    make_label(g_hPageWnd, L"Adjust brightness and other display settings using global keyboard shortcuts.",
+    make_label(g_hPageWnd, L"Adjust brightness, contrast, volume, power state, or input source using global shortcuts.",
                padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
     y += ui_dip(26, g_dpi);
 
@@ -1443,7 +1636,6 @@ static void build_brightness_page(int pageW) {
             cc->rule_index = i;
             strncpy(cc->rule_id, r->id, sizeof(cc->rule_id) - 1);
 
-            /* Record painted background card bounds in page content space (stored unscrolled) */
             RECT rcCard;
             rcCard.left = padX;
             rcCard.top = y;
@@ -1494,14 +1686,15 @@ static void build_brightness_page(int pageW) {
             make_label(g_hPageWnd, L"Control:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(48, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
             curX += ui_dip(50, g_dpi);
 
-            cc->hFeatureCombo = make_combo(g_hPageWnd, curX, row2Y, ui_dip(136, g_dpi), ui_dip(140, g_dpi),
+            cc->hFeatureCombo = make_combo(g_hPageWnd, curX, row2Y, ui_dip(136, g_dpi), ui_dip(160, g_dpi),
                                            (UINT)(IDC_HK_FEATURE_BASE + i), g_fSmall, 0);
             SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Brightness");
             SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Contrast");
             SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Speaker Volume");
             SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Power Mode");
+            SendMessageW(cc->hFeatureCombo, CB_ADDSTRING, 0, (LPARAM)L"Input Source");
             int featSel = (int)r->feature;
-            if (featSel < 0 || featSel > 3) featSel = 0;
+            if (featSel < 0 || featSel > 4) featSel = 0;
             SendMessageW(cc->hFeatureCombo, CB_SETCURSEL, (WPARAM)featSel, 0);
             curX += ui_dip(148, g_dpi);
 
@@ -1538,7 +1731,7 @@ static void build_brightness_page(int pageW) {
             }
             SendMessageW(cc->hTargetCombo, CB_SETCURSEL, (WPARAM)selTgt, 0);
 
-            /* Row 3: Action + Value/Unit OR Power Mode selector */
+            /* Row 3: Action + Value/Unit OR Power Mode OR Input Source selector */
             int row3Y = y + ui_dip(72, g_dpi);
             curX = inX;
 
@@ -1567,6 +1760,40 @@ static void build_brightness_page(int pageW) {
                 int pModeSel = (r->value >= 1 && r->value <= 5) ? (r->value - 1) : 3;
                 SendMessageW(cc->hPowerCombo, CB_SETCURSEL, (WPARAM)pModeSel, 0);
                 EnableWindow(cc->hPowerCombo, (pActSel == 0) ? TRUE : FALSE);
+            } else if (r->feature == DDC_FEATURE_INPUT_SOURCE) {
+                cc->hActionCombo = make_combo(g_hPageWnd, curX, row3Y, ui_dip(106, g_dpi), ui_dip(120, g_dpi),
+                                              (UINT)(IDC_HK_ACTION_BASE + i), g_fSmall, 0);
+                SendMessageW(cc->hActionCombo, CB_ADDSTRING, 0, (LPARAM)L"Switch to");
+                SendMessageW(cc->hActionCombo, CB_SETCURSEL, 0, 0);
+                EnableWindow(cc->hActionCombo, FALSE);
+                curX += ui_dip(116, g_dpi);
+
+                make_label(g_hPageWnd, L"Input:", curX, row3Y + ui_dip(4, g_dpi), ui_dip(42, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+                curX += ui_dip(44, g_dpi);
+
+                cc->hPowerCombo = make_combo(g_hPageWnd, curX, row3Y, ui_dip(156, g_dpi), ui_dip(200, g_dpi),
+                                             (UINT)(IDC_HK_POWER_BASE + i), g_fSmall, WS_VSCROLL);
+                int numPresets = (int)(sizeof(g_hkInputPresets) / sizeof(g_hkInputPresets[0]));
+                int inpSel = -1;
+                for (int p = 0; p < numPresets; p++) {
+                    SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)g_hkInputPresets[p].label);
+                    if (r->value == g_hkInputPresets[p].code) inpSel = p;
+                }
+                SendMessageW(cc->hPowerCombo, CB_ADDSTRING, 0, (LPARAM)L"Custom VCP...");
+                bool isCustom = (inpSel < 0);
+                if (isCustom) inpSel = numPresets;
+                SendMessageW(cc->hPowerCombo, CB_SETCURSEL, (WPARAM)inpSel, 0);
+                curX += ui_dip(164, g_dpi);
+
+                wchar_t cBuf[16];
+                swprintf(cBuf, 16, L"%d", (r->value >= 1 && r->value <= 255) ? r->value : 15);
+                cc->hInputCustomEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", cBuf,
+                                                       WS_CHILD | (isCustom ? WS_VISIBLE : 0) | WS_TABSTOP | ES_NUMBER | ES_CENTER,
+                                                       curX, row3Y, ui_dip(52, g_dpi), ui_dip(23, g_dpi),
+                                                       g_hPageWnd, (HMENU)(UINT_PTR)(IDC_HK_INPUT_CUSTOM_BASE + i), g_hInstance, NULL);
+                SendMessageW(cc->hInputCustomEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(cc->hInputCustomEdit, EM_LIMITTEXT, 3, 0);
+                ui_disable_wheel_scroll(cc->hInputCustomEdit, false);
             } else {
                 cc->hActionCombo = make_combo(g_hPageWnd, curX, row3Y, ui_dip(112, g_dpi), ui_dip(120, g_dpi),
                                               (UINT)(IDC_HK_ACTION_BASE + i), g_fSmall, 0);
@@ -1622,6 +1849,305 @@ static void build_brightness_page(int pageW) {
     g_contentHeight = y + g_scrollY;
 }
 
+static void build_schedule_idle_page(int pageW) {
+    int padX = ui_dip(24, g_dpi);
+    int y = ui_dip(18, g_dpi) - g_scrollY;
+    int colW = pageW - padX * 2;
+    if (colW < ui_dip(520, g_dpi)) colW = ui_dip(520, g_dpi);
+
+    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
+    KnownMonitorView *known = (KnownMonitorView *)calloc(MAX_KNOWN_MONITORS, sizeof(KnownMonitorView));
+    if (!ps || !known) {
+        free(ps);
+        free(known);
+        return;
+    }
+    settings_lock();
+    *ps = *g_settings;
+    settings_unlock();
+
+    /* Section 1: Idle Dimming */
+    make_label(g_hPageWnd, L"Idle Dimming", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(30, g_dpi);
+
+    g_hIdleEnableCheck = make_checkbox(g_hPageWnd, L"Dim displays automatically when idle",
+                                       padX, y, colW, ui_dip(24, g_dpi), IDC_IDLE_ENABLE, ps->idle_dim_enabled);
+    y += ui_dip(30, g_dpi);
+
+    bool useSec = (ps->idle_dim_timeout_sec < 60 || (ps->idle_dim_timeout_sec % 60) != 0);
+    int timeDisplay = useSec ? ps->idle_dim_timeout_sec : (ps->idle_dim_timeout_sec / 60);
+    if (timeDisplay < 1) timeDisplay = 1;
+
+    make_label(g_hPageWnd, L"Idle timeout:", padX, y + ui_dip(4, g_dpi), ui_dip(92, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hIdleTimeEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
+                                      padX + ui_dip(96, g_dpi), y, ui_dip(64, g_dpi), ui_dip(25, g_dpi),
+                                      g_hPageWnd, (HMENU)IDC_IDLE_TIME_EDIT, g_hInstance, NULL);
+    SendMessageW(g_hIdleTimeEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    SendMessageW(g_hIdleTimeEdit, EM_LIMITTEXT, 5, 0);
+
+    g_hIdleTimeUd = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                    WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                                    0, 0, 0, 0,
+                                    g_hPageWnd, (HMENU)IDC_IDLE_TIME_UD, g_hInstance, NULL);
+    SendMessageW(g_hIdleTimeUd, UDM_SETBUDDY, (WPARAM)g_hIdleTimeEdit, 0);
+    SendMessageW(g_hIdleTimeUd, UDM_SETRANGE32, useSec ? 10 : 1, useSec ? 86400 : 1440);
+    SendMessageW(g_hIdleTimeUd, UDM_SETPOS32, 0, timeDisplay);
+    ui_disable_wheel_scroll(g_hIdleTimeEdit, false);
+    ui_disable_wheel_scroll(g_hIdleTimeUd, false);
+
+    g_hIdleUnitCombo = make_combo(g_hPageWnd, padX + ui_dip(168, g_dpi), y, ui_dip(106, g_dpi), ui_dip(90, g_dpi),
+                                  IDC_IDLE_UNIT_COMBO, g_fRegular, 0);
+    SendMessageW(g_hIdleUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"Minutes");
+    SendMessageW(g_hIdleUnitCombo, CB_ADDSTRING, 0, (LPARAM)L"Seconds");
+    SendMessageW(g_hIdleUnitCombo, CB_SETCURSEL, useSec ? 1 : 0, 0);
+    y += ui_dip(36, g_dpi);
+
+    make_label(g_hPageWnd, L"Dim brightness to:", padX, y + ui_dip(4, g_dpi), ui_dip(124, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hIdleLevelSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                         padX + ui_dip(128, g_dpi), y, ui_dip(190, g_dpi), ui_dip(28, g_dpi),
+                                         g_hPageWnd, (HMENU)IDC_IDLE_LEVEL_SLIDER, g_hInstance, NULL);
+    SendMessageW(g_hIdleLevelSlider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_hIdleLevelSlider, TBM_SETPOS, TRUE, ps->idle_dim_level);
+    ui_attach_jump_slider(g_hIdleLevelSlider);
+
+    wchar_t idleLvlBuf[16];
+    swprintf(idleLvlBuf, 16, L"%d%%", ps->idle_dim_level);
+    g_hIdleLevelLabel = make_label(g_hPageWnd, idleLvlBuf, padX + ui_dip(326, g_dpi), y + ui_dip(4, g_dpi),
+                                   ui_dip(52, g_dpi), ui_dip(20, g_dpi), g_fBold, IDC_IDLE_LEVEL_LABEL, 0);
+    y += ui_dip(30, g_dpi);
+
+    make_label(g_hPageWnd,
+               L"Monitors dim after inactivity and restore immediately on mouse or keyboard input. Disabling stops the timer.",
+               padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(34, g_dpi);
+    sync_idle_ui_enabled(ps->idle_dim_enabled);
+
+    /* Section 2: Time-of-Day Schedules */
+    make_label(g_hPageWnd, L"Time-of-Day Schedules", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(30, g_dpi);
+
+    g_hSchedEnableCheck = make_checkbox(g_hPageWnd, L"Enable time-of-day brightness & color schedules",
+                                        padX, y, colW, ui_dip(24, g_dpi), IDC_SCHED_ENABLE, ps->schedules_enabled);
+    y += ui_dip(26, g_dpi);
+
+    make_label(g_hPageWnd,
+               L"Rules run once when your local clock reaches the configured time. Disabling stops the schedule timer.",
+               padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(28, g_dpi);
+
+    int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
+    populate_shared_targets(known, knownCount);
+
+    if (ps->schedule_count == 0) {
+        make_label(g_hPageWnd, L"No schedules configured yet. Click '+ Add Schedule' below to add one.",
+                   padX, y, colW, ui_dip(24, g_dpi), g_fSmall, 0, 0);
+        y += ui_dip(32, g_dpi);
+    } else {
+        g_schedCtrls = (SchedCardCtrls *)calloc(MAX_SCHEDULE_RULES, sizeof(SchedCardCtrls));
+        if (g_schedCtrls) {
+            int cardW = ui_dip(600, g_dpi);
+            if (colW > cardW) cardW = colW;
+            if (cardW > pageW - padX * 2) cardW = pageW - padX * 2;
+            int cardH = ui_dip(78, g_dpi);
+
+            for (int i = 0; i < ps->schedule_count && i < MAX_SCHEDULE_RULES; i++) {
+                const BrightnessScheduleRule *sr = &ps->schedules[i];
+                SchedCardCtrls *sc = &g_schedCtrls[g_schedCtrlCount++];
+                memset(sc, 0, sizeof(*sc));
+                settings_copy_str(sc->rule_id, sizeof(sc->rule_id), sr->id);
+
+                RECT rcCard;
+                rcCard.left = padX;
+                rcCard.top = y;
+                rcCard.right = padX + cardW;
+                rcCard.bottom = y + cardH;
+                g_cardRects[g_cardRectCount++].card_rect = rcCard;
+
+                int inX = padX + ui_dip(10, g_dpi);
+                int row1Y = y + ui_dip(9, g_dpi);
+                int curX = inX;
+
+                sc->hEnableCheck = make_checkbox(g_hPageWnd, L"Enabled", curX, row1Y + ui_dip(2, g_dpi),
+                                                 ui_dip(74, g_dpi), ui_dip(22, g_dpi),
+                                                 (UINT)(IDC_SCHED_EN_BASE + i), sr->enabled);
+                SendMessageW(sc->hEnableCheck, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                curX += ui_dip(80, g_dpi);
+
+                make_label(g_hPageWnd, L"Time:", curX, row1Y + ui_dip(4, g_dpi), ui_dip(36, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+                curX += ui_dip(38, g_dpi);
+
+                sc->hHourEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER,
+                                                curX, row1Y, ui_dip(44, g_dpi), ui_dip(23, g_dpi),
+                                                g_hPageWnd, (HMENU)(UINT_PTR)(IDC_SCHED_HR_BASE + i), g_hInstance, NULL);
+                SendMessageW(sc->hHourEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(sc->hHourEdit, EM_LIMITTEXT, 2, 0);
+                sc->hHourUd = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                              WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                                              0, 0, 0, 0,
+                                              g_hPageWnd, (HMENU)(UINT_PTR)(IDC_SCHED_HR_UD_BASE + i), g_hInstance, NULL);
+                SendMessageW(sc->hHourUd, UDM_SETBUDDY, (WPARAM)sc->hHourEdit, 0);
+                SendMessageW(sc->hHourUd, UDM_SETRANGE32, 0, 23);
+                SendMessageW(sc->hHourUd, UDM_SETPOS32, 0, sr->hour);
+                wchar_t hrBuf[8];
+                swprintf(hrBuf, 8, L"%02d", sr->hour);
+                SetWindowTextW(sc->hHourEdit, hrBuf);
+                ui_disable_wheel_scroll(sc->hHourEdit, false);
+                ui_disable_wheel_scroll(sc->hHourUd, false);
+                curX += ui_dip(47, g_dpi);
+
+                make_label(g_hPageWnd, L":", curX, row1Y + ui_dip(3, g_dpi), ui_dip(8, g_dpi), ui_dip(20, g_dpi), g_fBold, 0, SS_CENTER);
+                curX += ui_dip(10, g_dpi);
+
+                sc->hMinEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER,
+                                               curX, row1Y, ui_dip(44, g_dpi), ui_dip(23, g_dpi),
+                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_SCHED_MIN_BASE + i), g_hInstance, NULL);
+                SendMessageW(sc->hMinEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(sc->hMinEdit, EM_LIMITTEXT, 2, 0);
+                sc->hMinUd = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                             WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                                             0, 0, 0, 0,
+                                             g_hPageWnd, (HMENU)(UINT_PTR)(IDC_SCHED_MIN_UD_BASE + i), g_hInstance, NULL);
+                SendMessageW(sc->hMinUd, UDM_SETBUDDY, (WPARAM)sc->hMinEdit, 0);
+                SendMessageW(sc->hMinUd, UDM_SETRANGE32, 0, 59);
+                SendMessageW(sc->hMinUd, UDM_SETPOS32, 0, sr->minute);
+                wchar_t minBuf[8];
+                swprintf(minBuf, 8, L"%02d", sr->minute);
+                SetWindowTextW(sc->hMinEdit, minBuf);
+                ui_disable_wheel_scroll(sc->hMinEdit, false);
+                ui_disable_wheel_scroll(sc->hMinUd, false);
+                curX += ui_dip(56, g_dpi);
+
+                make_label(g_hPageWnd, L"Brightness:", curX, row1Y + ui_dip(4, g_dpi), ui_dip(66, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+                curX += ui_dip(68, g_dpi);
+
+                sc->hBriEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
+                                               curX, row1Y, ui_dip(50, g_dpi), ui_dip(23, g_dpi),
+                                               g_hPageWnd, (HMENU)(UINT_PTR)(IDC_SCHED_BRI_BASE + i), g_hInstance, NULL);
+                SendMessageW(sc->hBriEdit, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+                SendMessageW(sc->hBriEdit, EM_LIMITTEXT, 3, 0);
+                sc->hBriUd = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                             WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                                             0, 0, 0, 0,
+                                             g_hPageWnd, (HMENU)(UINT_PTR)(IDC_SCHED_BRI_UD_BASE + i), g_hInstance, NULL);
+                SendMessageW(sc->hBriUd, UDM_SETBUDDY, (WPARAM)sc->hBriEdit, 0);
+                SendMessageW(sc->hBriUd, UDM_SETRANGE32, 0, 100);
+                SendMessageW(sc->hBriUd, UDM_SETPOS32, 0, sr->brightness);
+                ui_disable_wheel_scroll(sc->hBriEdit, false);
+                ui_disable_wheel_scroll(sc->hBriUd, false);
+                curX += ui_dip(54, g_dpi);
+                make_label(g_hPageWnd, L"%", curX, row1Y + ui_dip(4, g_dpi), ui_dip(16, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+
+                int delW = ui_dip(68, g_dpi);
+                int delX = rcCard.right - ui_dip(10, g_dpi) - delW;
+                sc->hDeleteBtn = CreateWindowExW(0, L"BUTTON", L"Delete",
+                                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                                 delX, row1Y, delW, ui_dip(25, g_dpi),
+                                                 g_hPageWnd, (HMENU)(UINT_PTR)(IDC_SCHED_DEL_BASE + i), g_hInstance, NULL);
+                SendMessageW(sc->hDeleteBtn, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+
+                /* Row 2: Target Display & Color Effect */
+                int row2Y = y + ui_dip(42, g_dpi);
+                curX = inX;
+                make_label(g_hPageWnd, L"Target:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(46, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+                curX += ui_dip(48, g_dpi);
+
+                sc->hTargetCombo = make_combo(g_hPageWnd, curX, row2Y, ui_dip(195, g_dpi), ui_dip(180, g_dpi),
+                                              (UINT)(IDC_SCHED_TGT_BASE + i), g_fSmall, WS_VSCROLL);
+                SendMessageW(sc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)L"All Displays");
+                int selTgt = (_stricmp(sr->target_monitor_id, "ALL") == 0 || !sr->target_monitor_id[0]) ? 0 : -1;
+                sc->target_count = 1;
+                for (int m = 0; m < knownCount && sc->target_count < g_sharedTargetCount; m++) {
+                    wchar_t label[192];
+                    format_monitor_target_label(&known[m], label, 192);
+                    SendMessageW(sc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)label);
+                    if (selTgt == -1 && _stricmp(sr->target_monitor_id, known[m].hardware_id) == 0) {
+                        selTgt = sc->target_count;
+                    }
+                    sc->target_count++;
+                }
+                if (selTgt == -1) {
+                    wchar_t unk[160], hwW[128];
+                    utf8_to_wide(sr->target_monitor_id, hwW, 128);
+                    swprintf(unk, 160, L"Display (%ls)", hwW);
+                    settings_copy_str(sc->extra_target_id, sizeof(sc->extra_target_id), sr->target_monitor_id);
+                    SendMessageW(sc->hTargetCombo, CB_ADDSTRING, 0, (LPARAM)unk);
+                    selTgt = sc->target_count;
+                    sc->target_count++;
+                }
+                SendMessageW(sc->hTargetCombo, CB_SETCURSEL, (WPARAM)selTgt, 0);
+                curX += ui_dip(208, g_dpi);
+
+                make_label(g_hPageWnd, L"Effect:", curX, row2Y + ui_dip(4, g_dpi), ui_dip(44, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+                curX += ui_dip(46, g_dpi);
+
+                int fxW = rcCard.right - ui_dip(10, g_dpi) - curX;
+                if (fxW < ui_dip(140, g_dpi)) fxW = ui_dip(140, g_dpi);
+                sc->hEffectCombo = make_combo(g_hPageWnd, curX, row2Y, fxW, ui_dip(200, g_dpi),
+                                              (UINT)(IDC_SCHED_FX_BASE + i), g_fSmall, WS_VSCROLL);
+                sc->effect_count = 0;
+                int fxSel = 0;
+
+                sc->effect_actions[sc->effect_count] = SCHED_EFFECT_NONE;
+                sc->effect_names[sc->effect_count][0] = '\0';
+                sc->effect_count++;
+                SendMessageW(sc->hEffectCombo, CB_ADDSTRING, 0, (LPARAM)L"No Change");
+
+                sc->effect_actions[sc->effect_count] = SCHED_EFFECT_OFF;
+                sc->effect_names[sc->effect_count][0] = '\0';
+                sc->effect_count++;
+                SendMessageW(sc->hEffectCombo, CB_ADDSTRING, 0, (LPARAM)L"Turn Off Color Effect");
+                if (sr->effect_action == SCHED_EFFECT_OFF) fxSel = 1;
+
+                int bcount = mag_get_builtin_count();
+                for (int b = 0; b < bcount && sc->effect_count < MAX_SCHED_FX_ITEMS; b++) {
+                    const char *bn = mag_get_builtin_name(b);
+                    if (!bn || _stricmp(bn, "Identity") == 0) continue;
+                    wchar_t bw[64];
+                    utf8_to_wide(bn, bw, 64);
+                    SendMessageW(sc->hEffectCombo, CB_ADDSTRING, 0, (LPARAM)bw);
+                    sc->effect_actions[sc->effect_count] = SCHED_EFFECT_SET;
+                    settings_copy_str(sc->effect_names[sc->effect_count], 64, bn);
+                    if (sr->effect_action == SCHED_EFFECT_SET && _stricmp(sr->effect_name, bn) == 0) {
+                        fxSel = sc->effect_count;
+                    }
+                    sc->effect_count++;
+                }
+                for (int c = 0; c < ps->custom_matrix_count && c < MAX_CUSTOM_MATRICES && sc->effect_count < MAX_SCHED_FX_ITEMS; c++) {
+                    wchar_t cw[64], itemW[88];
+                    utf8_to_wide(ps->custom_matrices[c].name, cw, 64);
+                    swprintf(itemW, 88, L"[Custom] %ls", cw);
+                    SendMessageW(sc->hEffectCombo, CB_ADDSTRING, 0, (LPARAM)itemW);
+                    sc->effect_actions[sc->effect_count] = SCHED_EFFECT_SET;
+                    settings_copy_str(sc->effect_names[sc->effect_count], 64, ps->custom_matrices[c].name);
+                    if (sr->effect_action == SCHED_EFFECT_SET && _stricmp(sr->effect_name, ps->custom_matrices[c].name) == 0) {
+                        fxSel = sc->effect_count;
+                    }
+                    sc->effect_count++;
+                }
+                SendMessageW(sc->hEffectCombo, CB_SETCURSEL, (WPARAM)fxSel, 0);
+
+                y += cardH + ui_dip(10, g_dpi);
+            }
+        }
+    }
+
+    HWND hAddSched = CreateWindowExW(0, L"BUTTON", L"+ Add Schedule",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     padX, y + ui_dip(4, g_dpi), ui_dip(136, g_dpi), ui_dip(32, g_dpi),
+                                     g_hPageWnd, (HMENU)IDC_SCHED_ADD, g_hInstance, NULL);
+    SendMessageW(hAddSched, WM_SETFONT, (WPARAM)g_fBold, FALSE);
+    y += ui_dip(52, g_dpi);
+
+    free(known);
+    free(ps);
+    g_contentHeight = y + g_scrollY;
+}
+
 static void format_last_check_text(const char *iso, wchar_t *out, size_t max_chars) {
     SYSTEMTIME st_local;
     if (strncmp(iso, "0001-", 5) == 0 || !settings_parse_iso_to_systemtime_local(iso, &st_local)) {
@@ -1633,65 +2159,6 @@ static void format_last_check_text(const char *iso, wchar_t *out, size_t max_cha
     GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st_local, NULL, dBuf, 64);
     GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, &st_local, NULL, tBuf, 64);
     swprintf(out, max_chars, L"Last checked: %ls %ls", dBuf, tBuf);
-}
-
-static void build_updates_page(int pageW) {
-    int padX = ui_dip(24, g_dpi);
-    int y = ui_dip(18, g_dpi) - g_scrollY;
-    int colW = pageW - padX * 2;
-
-    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
-    if (!ps) return;
-    settings_lock();
-    *ps = *g_settings;
-    settings_unlock();
-
-    make_label(g_hPageWnd, L"Automatic Updates", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
-    y += ui_dip(32, g_dpi);
-
-    wchar_t verBuf[64];
-#ifdef APP_VER_MAJ
-    swprintf(verBuf, 64, L"Current Version: v%d.%d.%d", APP_VER_MAJ, APP_VER_MIN, APP_VER_PAT);
-#else
-    swprintf(verBuf, 64, L"Current Version: v%ls", APP_VERSION_W);
-#endif
-    make_label(g_hPageWnd, verBuf, padX, y, colW, ui_dip(24, g_dpi), g_fBold, 0, 0);
-    y += ui_dip(32, g_dpi);
-
-    g_hUpdAutoCheck = make_checkbox(g_hPageWnd, L"Check for updates automatically",
-                                    padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_AUTO_CHECK, ps->check_for_updates);
-    y += ui_dip(34, g_dpi);
-
-    make_label(g_hPageWnd, L"Check Frequency:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
-    y += ui_dip(22, g_dpi);
-
-    g_hUpdFreqCombo = make_combo(g_hPageWnd, padX, y, ui_dip(340, g_dpi), ui_dip(160, g_dpi),
-                                 IDC_UPD_FREQ_COMBO, g_fRegular, WS_VSCROLL);
-    SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Hour");
-    SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Day");
-    SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Week");
-    SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Month");
-    SendMessageW(g_hUpdFreqCombo, CB_SETCURSEL, (WPARAM)ps->update_frequency, 0);
-    EnableWindow(g_hUpdFreqCombo, ps->check_for_updates ? TRUE : FALSE);
-    y += ui_dip(48, g_dpi);
-
-    bool checking = updater_is_checking();
-    g_hUpdCheckBtn = CreateWindowExW(0, L"BUTTON",
-                                     checking ? L"Checking..." : L"Check for Updates Now",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     padX, y, ui_dip(260, g_dpi), ui_dip(38, g_dpi),
-                                     g_hPageWnd, (HMENU)IDC_UPD_CHECK_NOW, g_hInstance, NULL);
-    SendMessageW(g_hUpdCheckBtn, WM_SETFONT, (WPARAM)g_fBold, FALSE);
-    EnableWindow(g_hUpdCheckBtn, checking ? FALSE : TRUE);
-    y += ui_dip(48, g_dpi);
-
-    wchar_t lastBuf[128];
-    format_last_check_text(ps->last_update_check, lastBuf, 128);
-    free(ps);
-    g_hUpdLastLabel = make_label(g_hPageWnd, lastBuf, padX, y, colW, ui_dip(22, g_dpi), g_fSmall, IDC_UPD_LAST_LABEL, 0);
-    y += ui_dip(36, g_dpi);
-
-    g_contentHeight = y + g_scrollY;
 }
 
 typedef BOOL (WINAPI *pfnGetFileNameW)(LPOPENFILENAMEW);
@@ -1725,37 +2192,95 @@ static bool run_file_dialog(HWND owner, bool is_save, wchar_t *io_path, size_t m
     return ok;
 }
 
-static void build_import_export_page(int pageW) {
+static void build_updates_backup_page(int pageW) {
     int padX = ui_dip(24, g_dpi);
     int y = ui_dip(18, g_dpi) - g_scrollY;
     int colW = pageW - padX * 2;
     if (colW < ui_dip(480, g_dpi)) colW = ui_dip(480, g_dpi);
 
+    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!ps) return;
+    settings_lock();
+    *ps = *g_settings;
+    settings_unlock();
+
+    /* Automatic Updates */
+    make_label(g_hPageWnd, L"Automatic Updates", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(30, g_dpi);
+
+    wchar_t verBuf[64];
+#ifdef APP_VER_MAJ
+    swprintf(verBuf, 64, L"Current Version: v%d.%d.%d", APP_VER_MAJ, APP_VER_MIN, APP_VER_PAT);
+#else
+    swprintf(verBuf, 64, L"Current Version: v%ls", APP_VERSION_W);
+#endif
+    make_label(g_hPageWnd, verBuf, padX, y, colW, ui_dip(24, g_dpi), g_fBold, 0, 0);
+    y += ui_dip(30, g_dpi);
+
+    g_hUpdAutoCheck = make_checkbox(g_hPageWnd, L"Check for updates automatically",
+                                    padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_AUTO_CHECK, ps->check_for_updates);
+    y += ui_dip(28, g_dpi);
+
+    g_hUpdPreCheck = make_checkbox(g_hPageWnd, L"Include beta / pre-release updates",
+                                   padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_PRERELEASE, ps->include_prereleases);
+    y += ui_dip(32, g_dpi);
+
+    make_label(g_hPageWnd, L"Check Frequency:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    y += ui_dip(22, g_dpi);
+
+    g_hUpdFreqCombo = make_combo(g_hPageWnd, padX, y, ui_dip(340, g_dpi), ui_dip(160, g_dpi),
+                                 IDC_UPD_FREQ_COMBO, g_fRegular, WS_VSCROLL);
+    SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Hour");
+    SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Day");
+    SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Week");
+    SendMessageW(g_hUpdFreqCombo, CB_ADDSTRING, 0, (LPARAM)L"Every Month");
+    SendMessageW(g_hUpdFreqCombo, CB_SETCURSEL, (WPARAM)ps->update_frequency, 0);
+    EnableWindow(g_hUpdFreqCombo, ps->check_for_updates ? TRUE : FALSE);
+    y += ui_dip(42, g_dpi);
+
+    bool checking = updater_is_checking();
+    g_hUpdCheckBtn = CreateWindowExW(0, L"BUTTON",
+                                     checking ? L"Checking..." : L"Check for Updates Now",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     padX, y, ui_dip(240, g_dpi), ui_dip(34, g_dpi),
+                                     g_hPageWnd, (HMENU)IDC_UPD_CHECK_NOW, g_hInstance, NULL);
+    SendMessageW(g_hUpdCheckBtn, WM_SETFONT, (WPARAM)g_fBold, FALSE);
+    EnableWindow(g_hUpdCheckBtn, checking ? FALSE : TRUE);
+    y += ui_dip(42, g_dpi);
+
+    wchar_t lastBuf[128];
+    format_last_check_text(ps->last_update_check, lastBuf, 128);
+    free(ps);
+    g_hUpdLastLabel = make_label(g_hPageWnd, lastBuf, padX, y, colW, ui_dip(22, g_dpi), g_fSmall, IDC_UPD_LAST_LABEL, 0);
+    y += ui_dip(36, g_dpi);
+
+    /* Preferences Backup (Import & Export) */
     make_label(g_hPageWnd, L"Preferences Backup (Import & Export)", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(30, g_dpi);
 
     make_label(g_hPageWnd,
-               L"Export all preferences, custom color matrices, monitor nicknames, and hotkeys to a portable JSON file, or import an existing backup.",
-               padX, y, colW, ui_dip(38, g_dpi), g_fSmall, 0, 0);
-    y += ui_dip(44, g_dpi);
+               L"Export all preferences, custom color matrices, monitor settings, schedules, and hotkeys to JSON, or import a backup.",
+               padX, y, colW, ui_dip(36, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(42, g_dpi);
 
     HWND hExportBtn = CreateWindowExW(0, L"BUTTON", L"Export Preferences...",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                      padX, y, ui_dip(190, g_dpi), ui_dip(36, g_dpi),
+                                      padX, y, ui_dip(190, g_dpi), ui_dip(34, g_dpi),
                                       g_hPageWnd, (HMENU)IDC_IMP_EXPORT_BTN, g_hInstance, NULL);
     SendMessageW(hExportBtn, WM_SETFONT, (WPARAM)g_fBold, FALSE);
 
     HWND hImportBtn = CreateWindowExW(0, L"BUTTON", L"Import Preferences...",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                      padX + ui_dip(206, g_dpi), y, ui_dip(190, g_dpi), ui_dip(36, g_dpi),
+                                      padX + ui_dip(206, g_dpi), y, ui_dip(190, g_dpi), ui_dip(34, g_dpi),
                                       g_hPageWnd, (HMENU)IDC_IMP_IMPORT_BTN, g_hInstance, NULL);
     SendMessageW(hImportBtn, WM_SETFONT, (WPARAM)g_fBold, FALSE);
-    y += ui_dip(48, g_dpi);
+    y += ui_dip(44, g_dpi);
 
-    g_hImpStatusLabel = make_label(g_hPageWnd, g_impStatusText, padX, y, colW, ui_dip(36, g_dpi),
+    g_hImpStatusLabel = make_label(g_hPageWnd, g_impStatusText, padX, y, colW, ui_dip(34, g_dpi),
                                    g_fSmall, IDC_IMP_STATUS, 0);
-    y += ui_dip(48, g_dpi);
+    y += ui_dip(44, g_dpi);
 
+    /* Configuration File & Reset */
     make_label(g_hPageWnd, L"Configuration File & Reset", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(30, g_dpi);
 
@@ -1805,8 +2330,8 @@ static void rebuild_current_page(bool reset_scroll) {
         case 0: build_general_page(pageW); break;
         case 1: build_color_page(pageW); break;
         case 2: build_brightness_page(pageW); break;
-        case 3: build_updates_page(pageW); break;
-        case 4: build_import_export_page(pageW); break;
+        case 3: build_schedule_idle_page(pageW); break;
+        case 4: build_updates_backup_page(pageW); break;
         default: build_general_page(pageW); break;
     }
 
@@ -1921,6 +2446,203 @@ static void save_pending_monitor_sizes(bool normalize_ui) {
     if (any_changed) {
         settings_save_locked_snapshot();
         taskbar_engine_invalidate_cache();
+    }
+}
+
+static void save_pending_monitor_clamps(bool normalize_ui) {
+    g_dirtyMonClamp = false;
+    if (!g_settings) return;
+    bool prevSuppress = g_suppressEvents;
+    bool any_changed = false;
+
+    bool scale_mode = false;
+    bool pts = false;
+    settings_lock();
+    scale_mode = g_settings->scale_clamped_brightness;
+    pts = g_settings->use_points_for_brightness;
+    settings_unlock();
+
+    for (int i = 0; i < g_monCtrlCount; i++) {
+        MonRowCtrls *mc = &g_monCtrls[i];
+        if (!mc->hMinEdit || !mc->hMaxEdit || !IsWindow(mc->hMinEdit) || !IsWindow(mc->hMaxEdit)) continue;
+
+        wchar_t minBuf[16] = L"", maxBuf[16] = L"";
+        GetWindowTextW(mc->hMinEdit, minBuf, 16);
+        GetWindowTextW(mc->hMaxEdit, maxBuf, 16);
+        if (!normalize_ui && (!minBuf[0] || !maxBuf[0])) continue;
+
+        int mn = minBuf[0] ? _wtoi(minBuf) : 0;
+        int mx = maxBuf[0] ? _wtoi(maxBuf) : 100;
+        if (mn < 0) mn = 0;
+        if (mn > 100) mn = 100;
+        if (mx < 0) mx = 0;
+        if (mx > 100) mx = 100;
+
+        if (mn > mx) {
+            if (!normalize_ui) continue;
+            mx = mn;
+        }
+
+        if (brightness_set_clamp_bounds(mc->hardware_id, mn, mx)) {
+            any_changed = true;
+        }
+        mc->clamp_min = mn;
+        mc->clamp_max = mx;
+
+        if (normalize_ui) {
+            wchar_t nMin[16], nMax[16];
+            swprintf(nMin, 16, L"%d", mn);
+            swprintf(nMax, 16, L"%d", mx);
+            g_suppressEvents = true;
+            if (wcscmp(minBuf, nMin) != 0) SetWindowTextW(mc->hMinEdit, nMin);
+            if (wcscmp(maxBuf, nMax) != 0) SetWindowTextW(mc->hMaxEdit, nMax);
+            g_suppressEvents = prevSuppress;
+        }
+
+        if (mc->is_connected && mc->supports_brightness && mc->hSlider && IsWindow(mc->hSlider)) {
+            LONG_PTR style = GetWindowLongPtrW(mc->hSlider, GWL_STYLE);
+            bool showRange = (!scale_mode && (mn > 0 || mx < 100));
+            if (showRange) style |= TBS_ENABLESELRANGE;
+            else style &= ~TBS_ENABLESELRANGE;
+            SetWindowLongPtrW(mc->hSlider, GWL_STYLE, style);
+            if (showRange) {
+                SendMessageW(mc->hSlider, TBM_SETSEL, TRUE, MAKELONG(mn, mx));
+            }
+
+            MonitorInfo mi;
+            int cnt = brightness_get_count();
+            for (int k = 0; k < cnt; k++) {
+                if (brightness_get_info(k, &mi) && _stricmp(mi.hardware_id, mc->hardware_id) == 0) {
+                    int uiVal = brightness_hw_to_ui(mi.current_brightness, mn, mx, scale_mode);
+                    SendMessageW(mc->hSlider, TBM_SETPOS, TRUE, uiVal);
+                    if (mc->hValLabel && IsWindow(mc->hValLabel)) {
+                        wchar_t vbuf[32];
+                        ui_format_brightness_text(uiVal, pts, vbuf, 32);
+                        SetWindowTextW(mc->hValLabel, vbuf);
+                    }
+                    break;
+                }
+            }
+            InvalidateRect(mc->hSlider, NULL, TRUE);
+        }
+    }
+    g_suppressEvents = prevSuppress;
+    if (any_changed) {
+        settings_save_locked_snapshot();
+        flyout_update_values();
+    }
+}
+
+static void save_pending_idle_settings(bool normalize_ui) {
+    g_dirtyIdle = false;
+    if (!g_settings || !g_hIdleTimeEdit || !IsWindow(g_hIdleTimeEdit)) return;
+
+    wchar_t buf[32] = L"";
+    GetWindowTextW(g_hIdleTimeEdit, buf, 32);
+    if (!normalize_ui && !buf[0]) return;
+
+    int unitSel = (g_hIdleUnitCombo && IsWindow(g_hIdleUnitCombo))
+        ? (int)SendMessageW(g_hIdleUnitCombo, CB_GETCURSEL, 0, 0) : 0;
+    bool isSec = (unitSel == 1);
+    int val = buf[0] ? _wtoi(buf) : (isSec ? 300 : 5);
+
+    if (isSec) {
+        if (!normalize_ui && val < 10) return;
+        if (val < 10) val = 10;
+        if (val > 86400) val = 86400;
+    } else {
+        if (!normalize_ui && val < 1) return;
+        if (val < 1) val = 1;
+        if (val > 1440) val = 1440;
+    }
+    int totalSec = isSec ? val : (val * 60);
+
+    if (normalize_ui) {
+        wchar_t norm[32];
+        swprintf(norm, 32, L"%d", val);
+        if (wcscmp(buf, norm) != 0) {
+            bool prev = g_suppressEvents;
+            g_suppressEvents = true;
+            SetWindowTextW(g_hIdleTimeEdit, norm);
+            g_suppressEvents = prev;
+        }
+    }
+
+    settings_lock();
+    bool changed = (g_settings->idle_dim_timeout_sec != totalSec);
+    g_settings->idle_dim_timeout_sec = totalSec;
+    settings_unlock();
+
+    if (changed) {
+        settings_save_locked_snapshot();
+        if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+    }
+}
+
+static int find_sched_index_by_id(const char *rule_id) {
+    if (!g_settings || !rule_id || !*rule_id) return -1;
+    for (int i = 0; i < g_settings->schedule_count; i++) {
+        if (strcmp(g_settings->schedules[i].id, rule_id) == 0) return i;
+    }
+    return -1;
+}
+
+static void save_pending_schedule_edits(bool normalize_ui) {
+    g_dirtySched = false;
+    if (!g_settings || !g_schedCtrls) return;
+    bool prev = g_suppressEvents;
+    bool any_changed = false;
+
+    for (int i = 0; i < g_schedCtrlCount; i++) {
+        SchedCardCtrls *sc = &g_schedCtrls[i];
+        if (!sc->hHourEdit || !IsWindow(sc->hHourEdit)) continue;
+
+        wchar_t hBuf[16] = L"", mBuf[16] = L"", bBuf[16] = L"";
+        GetWindowTextW(sc->hHourEdit, hBuf, 16);
+        GetWindowTextW(sc->hMinEdit, mBuf, 16);
+        GetWindowTextW(sc->hBriEdit, bBuf, 16);
+        if (!normalize_ui && (!hBuf[0] || !mBuf[0] || !bBuf[0])) continue;
+
+        int hr = hBuf[0] ? _wtoi(hBuf) : 0;
+        int mn = mBuf[0] ? _wtoi(mBuf) : 0;
+        int br = bBuf[0] ? _wtoi(bBuf) : 50;
+        if (hr < 0) hr = 0;
+        if (hr > 23) hr = 23;
+        if (mn < 0) mn = 0;
+        if (mn > 59) mn = 59;
+        if (br < 0) br = 0;
+        if (br > 100) br = 100;
+
+        settings_lock();
+        int idx = find_sched_index_by_id(sc->rule_id);
+        if (idx >= 0) {
+            BrightnessScheduleRule *sr = &g_settings->schedules[idx];
+            if (sr->hour != hr || sr->minute != mn || sr->brightness != br) {
+                sr->hour = hr;
+                sr->minute = mn;
+                sr->brightness = br;
+                any_changed = true;
+            }
+        }
+        settings_unlock();
+
+        if (normalize_ui) {
+            wchar_t nh[16], nm[16], nb[16];
+            swprintf(nh, 16, L"%02d", hr);
+            swprintf(nm, 16, L"%02d", mn);
+            swprintf(nb, 16, L"%d", br);
+            g_suppressEvents = true;
+            if (wcscmp(hBuf, nh) != 0) SetWindowTextW(sc->hHourEdit, nh);
+            if (wcscmp(mBuf, nm) != 0) SetWindowTextW(sc->hMinEdit, nm);
+            if (wcscmp(bBuf, nb) != 0) SetWindowTextW(sc->hBriEdit, nb);
+            g_suppressEvents = prev;
+        }
+    }
+    g_suppressEvents = prev;
+
+    if (any_changed) {
+        settings_save_locked_snapshot();
+        if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
     }
 }
 
@@ -2092,7 +2814,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             GetClientRect(hwnd, &rc);
             FillRect(hdc, &rc, g_brPage);
 
-            if (g_activeTab == 2 && g_cardRectCount > 0) {
+            if ((g_activeTab == 2 || g_activeTab == 3) && g_cardRectCount > 0) {
                 HPEN hPen = CreatePen(PS_SOLID, 1, RGB(220, 224, 232));
                 HPEN oldP = (HPEN)SelectObject(hdc, hPen);
                 HBRUSH oldB = (HBRUSH)SelectObject(hdc, g_brCard);
@@ -2165,11 +2887,29 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 save_pending_monitor_sizes(false);
                 return 0;
             }
+            if (wParam == IDT_MON_CLAMP_SAVE) {
+                KillTimer(hwnd, IDT_MON_CLAMP_SAVE);
+                g_dirtyMonClamp = false;
+                save_pending_monitor_clamps(false);
+                return 0;
+            }
             if (wParam == IDT_HK_VAL_SAVE) {
                 KillTimer(hwnd, IDT_HK_VAL_SAVE);
                 g_dirtyHkVal = false;
                 settings_save_locked_snapshot();
                 hotkeys_reload();
+                return 0;
+            }
+            if (wParam == IDT_IDLE_SAVE) {
+                KillTimer(hwnd, IDT_IDLE_SAVE);
+                g_dirtyIdle = false;
+                save_pending_idle_settings(false);
+                return 0;
+            }
+            if (wParam == IDT_SCHED_SAVE) {
+                KillTimer(hwnd, IDT_SCHED_SAVE);
+                g_dirtySched = false;
+                save_pending_schedule_edits(false);
                 return 0;
             }
             break;
@@ -2271,22 +3011,33 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 return 0;
             }
 
+            if (id == IDC_IDLE_LEVEL_SLIDER) {
+                int pos = (int)SendMessageW(hCtrl, TBM_GETPOS, 0, 0);
+                if (g_hIdleLevelLabel) {
+                    wchar_t buf[16];
+                    swprintf(buf, 16, L"%d%%", pos);
+                    SetWindowTextW(g_hIdleLevelLabel, buf);
+                }
+                if (g_settings) {
+                    settings_lock();
+                    bool changed = (g_settings->idle_dim_level != pos);
+                    g_settings->idle_dim_level = pos;
+                    settings_unlock();
+                    if (changed && LOWORD(wParam) != TB_THUMBTRACK) {
+                        settings_save_locked_snapshot();
+                    } else if (changed) {
+                        g_dirtyIdle = true;
+                        SetTimer(hwnd, IDT_IDLE_SAVE, 250, NULL);
+                    }
+                }
+                return 0;
+            }
+
             if (id >= IDC_MON_SLIDER_BASE && id < IDC_MON_SLIDER_BASE + MAX_KNOWN_MONITORS) {
                 if (LOWORD(wParam) == SB_ENDSCROLL) return 0;
                 int rowIdx = (int)(id - IDC_MON_SLIDER_BASE);
                 if (rowIdx >= 0 && rowIdx < g_monCtrlCount) {
                     int pos = (int)SendMessageW(hCtrl, TBM_GETPOS, 0, 0);
-                    if (g_monCtrls[rowIdx].hValLabel) {
-                        wchar_t vbuf[32];
-                        bool pts = false;
-                        if (g_settings) {
-                            settings_lock();
-                            pts = g_settings->use_points_for_brightness;
-                            settings_unlock();
-                        }
-                        ui_format_brightness_text(pos, pts, vbuf, 32);
-                        SetWindowTextW(g_monCtrls[rowIdx].hValLabel, vbuf);
-                    }
                     brightness_set_by_hardware_id(g_monCtrls[rowIdx].hardware_id, pos);
                 }
                 return 0;
@@ -2590,6 +3341,14 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 settings_save_locked_snapshot();
                 return 0;
             }
+            if (id == IDC_UPD_PRERELEASE && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->include_prereleases = chk;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                return 0;
+            }
             if (id == IDC_UPD_FREQ_COMBO && code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
                 if (sel >= 0 && sel <= 3) {
@@ -2597,6 +3356,178 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     g_settings->update_frequency = (UpdateFrequency)sel;
                     settings_unlock();
                     settings_save_locked_snapshot();
+                }
+                return 0;
+            }
+
+            /* Schedules & Idle Tab */
+            if (id == IDC_IDLE_ENABLE && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->idle_dim_enabled = chk;
+                settings_unlock();
+                sync_idle_ui_enabled(chk);
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                return 0;
+            }
+            if (id == IDC_IDLE_TIME_EDIT && code == EN_CHANGE) {
+                g_dirtyIdle = true;
+                SetTimer(hwnd, IDT_IDLE_SAVE, 350, NULL);
+                return 0;
+            }
+            if (id == IDC_IDLE_TIME_EDIT && code == EN_KILLFOCUS) {
+                KillTimer(hwnd, IDT_IDLE_SAVE);
+                g_dirtyIdle = false;
+                save_pending_idle_settings(true);
+                return 0;
+            }
+            if (id == IDC_IDLE_UNIT_COMBO && code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                bool toSec = (sel == 1);
+                settings_lock();
+                int curSec = g_settings->idle_dim_timeout_sec;
+                settings_unlock();
+                int disp = toSec ? curSec : ((curSec + 59) / 60);
+                if (toSec) {
+                    if (disp < 10) disp = 10;
+                    if (disp > 86400) disp = 86400;
+                } else {
+                    if (disp < 1) disp = 1;
+                    if (disp > 1440) disp = 1440;
+                }
+                int newSec = toSec ? disp : (disp * 60);
+                settings_lock();
+                g_settings->idle_dim_timeout_sec = newSec;
+                settings_unlock();
+                g_suppressEvents = true;
+                if (g_hIdleTimeUd) {
+                    SendMessageW(g_hIdleTimeUd, UDM_SETRANGE32, toSec ? 10 : 1, toSec ? 86400 : 1440);
+                    SendMessageW(g_hIdleTimeUd, UDM_SETPOS32, 0, disp);
+                }
+                g_suppressEvents = false;
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                return 0;
+            }
+            if (id == IDC_SCHED_ENABLE && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->schedules_enabled = chk;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                return 0;
+            }
+            if (id == IDC_SCHED_ADD && code == BN_CLICKED) {
+                flush_dirty_page_edits();
+                bool added = false;
+                settings_lock();
+                if (g_settings->schedule_count < MAX_SCHEDULE_RULES) {
+                    BrightnessScheduleRule *sr = &g_settings->schedules[g_settings->schedule_count++];
+                    memset(sr, 0, sizeof(*sr));
+                    settings_generate_guid(sr->id, sizeof(sr->id));
+                    sr->enabled = true;
+                    sr->hour = 22;
+                    sr->minute = 0;
+                    sr->brightness = 30;
+                    settings_copy_str(sr->target_monitor_id, sizeof(sr->target_monitor_id), "ALL");
+                    sr->effect_action = SCHED_EFFECT_NONE;
+                    added = true;
+                }
+                settings_unlock();
+                if (added) {
+                    settings_save_locked_snapshot();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                    PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                }
+                return 0;
+            }
+            if (id >= IDC_SCHED_EN_BASE && id < IDC_SCHED_EN_BASE + MAX_SCHEDULE_RULES && code == BN_CLICKED) {
+                int idx = (int)(id - IDC_SCHED_EN_BASE);
+                if (g_schedCtrls && idx >= 0 && idx < g_schedCtrlCount) {
+                    bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    settings_lock();
+                    int sIdx = find_sched_index_by_id(g_schedCtrls[idx].rule_id);
+                    if (sIdx >= 0) g_settings->schedules[sIdx].enabled = chk;
+                    settings_unlock();
+                    settings_save_locked_snapshot();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                }
+                return 0;
+            }
+            if (id >= IDC_SCHED_DEL_BASE && id < IDC_SCHED_DEL_BASE + MAX_SCHEDULE_RULES && code == BN_CLICKED) {
+                int idx = (int)(id - IDC_SCHED_DEL_BASE);
+                if (g_schedCtrls && idx >= 0 && idx < g_schedCtrlCount) {
+                    flush_dirty_page_edits();
+                    const char *rid = g_schedCtrls[idx].rule_id;
+                    settings_lock();
+                    for (int k = 0; k < g_settings->schedule_count; k++) {
+                        if (strcmp(g_settings->schedules[k].id, rid) == 0) {
+                            memmove(&g_settings->schedules[k], &g_settings->schedules[k + 1],
+                                    sizeof(BrightnessScheduleRule) * (size_t)(g_settings->schedule_count - k - 1));
+                            g_settings->schedule_count--;
+                            break;
+                        }
+                    }
+                    settings_unlock();
+                    settings_save_locked_snapshot();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                    PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                }
+                return 0;
+            }
+            if (((id >= IDC_SCHED_HR_BASE && id < IDC_SCHED_HR_BASE + MAX_SCHEDULE_RULES) ||
+                 (id >= IDC_SCHED_MIN_BASE && id < IDC_SCHED_MIN_BASE + MAX_SCHEDULE_RULES) ||
+                 (id >= IDC_SCHED_BRI_BASE && id < IDC_SCHED_BRI_BASE + MAX_SCHEDULE_RULES)) && code == EN_CHANGE) {
+                g_dirtySched = true;
+                SetTimer(hwnd, IDT_SCHED_SAVE, 350, NULL);
+                return 0;
+            }
+            if (((id >= IDC_SCHED_HR_BASE && id < IDC_SCHED_HR_BASE + MAX_SCHEDULE_RULES) ||
+                 (id >= IDC_SCHED_MIN_BASE && id < IDC_SCHED_MIN_BASE + MAX_SCHEDULE_RULES) ||
+                 (id >= IDC_SCHED_BRI_BASE && id < IDC_SCHED_BRI_BASE + MAX_SCHEDULE_RULES)) && code == EN_KILLFOCUS) {
+                KillTimer(hwnd, IDT_SCHED_SAVE);
+                g_dirtySched = false;
+                save_pending_schedule_edits(true);
+                return 0;
+            }
+            if (id >= IDC_SCHED_TGT_BASE && id < IDC_SCHED_TGT_BASE + MAX_SCHEDULE_RULES && code == CBN_SELCHANGE) {
+                int idx = (int)(id - IDC_SCHED_TGT_BASE);
+                if (g_schedCtrls && idx >= 0 && idx < g_schedCtrlCount) {
+                    int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0 && sel < g_schedCtrls[idx].target_count) {
+                        const char *tid = "ALL";
+                        if (g_sharedTargetIds && sel < g_sharedTargetCount) tid = g_sharedTargetIds[sel];
+                        else if (g_schedCtrls[idx].extra_target_id[0]) tid = g_schedCtrls[idx].extra_target_id;
+                        settings_lock();
+                        int sIdx = find_sched_index_by_id(g_schedCtrls[idx].rule_id);
+                        if (sIdx >= 0) {
+                            settings_copy_str(g_settings->schedules[sIdx].target_monitor_id,
+                                              sizeof(g_settings->schedules[sIdx].target_monitor_id), tid);
+                        }
+                        settings_unlock();
+                        settings_save_locked_snapshot();
+                    }
+                }
+                return 0;
+            }
+            if (id >= IDC_SCHED_FX_BASE && id < IDC_SCHED_FX_BASE + MAX_SCHEDULE_RULES && code == CBN_SELCHANGE) {
+                int idx = (int)(id - IDC_SCHED_FX_BASE);
+                if (g_schedCtrls && idx >= 0 && idx < g_schedCtrlCount) {
+                    int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0 && sel < g_schedCtrls[idx].effect_count) {
+                        settings_lock();
+                        int sIdx = find_sched_index_by_id(g_schedCtrls[idx].rule_id);
+                        if (sIdx >= 0) {
+                            g_settings->schedules[sIdx].effect_action = (ScheduleEffectAction)g_schedCtrls[idx].effect_actions[sel];
+                            settings_copy_str(g_settings->schedules[sIdx].effect_name,
+                                              sizeof(g_settings->schedules[sIdx].effect_name),
+                                              g_schedCtrls[idx].effect_names[sel]);
+                        }
+                        settings_unlock();
+                        settings_save_locked_snapshot();
+                    }
                 }
                 return 0;
             }
@@ -2616,7 +3547,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 return 0;
             }
 
-            /* Brightness Tab: Unit & Add Hotkey */
+            /* Brightness Tab: Unit, Link, Clamp Mode & Add Hotkey */
             if (id == IDC_BRI_UNIT_COMBO && code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
                 bool pts = (sel == 1);
@@ -2633,6 +3564,27 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     }
                 }
                 flyout_update_values();
+                return 0;
+            }
+
+            if (id == IDC_BRI_LINK_CHECK && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->link_brightness = chk;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                return 0;
+            }
+
+            if (id == IDC_BRI_CLAMP_MODE && code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                bool scale_mode = (sel == 1);
+                settings_lock();
+                g_settings->scale_clamped_brightness = scale_mode;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                flyout_update_values();
+                PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
                 return 0;
             }
 
@@ -2685,6 +3637,21 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 KillTimer(hwnd, IDT_MON_SIZE_SAVE);
                 g_dirtyMonSize = false;
                 save_pending_monitor_sizes(true);
+                return 0;
+            }
+
+            /* Monitor Min/Max Clamp Edits */
+            if (((id >= IDC_MON_MIN_BASE && id < IDC_MON_MIN_BASE + MAX_KNOWN_MONITORS) ||
+                 (id >= IDC_MON_MAX_BASE && id < IDC_MON_MAX_BASE + MAX_KNOWN_MONITORS)) && code == EN_CHANGE) {
+                g_dirtyMonClamp = true;
+                SetTimer(hwnd, IDT_MON_CLAMP_SAVE, 400, NULL);
+                return 0;
+            }
+            if (((id >= IDC_MON_MIN_BASE && id < IDC_MON_MIN_BASE + MAX_KNOWN_MONITORS) ||
+                 (id >= IDC_MON_MAX_BASE && id < IDC_MON_MAX_BASE + MAX_KNOWN_MONITORS)) && code == EN_KILLFOCUS) {
+                KillTimer(hwnd, IDT_MON_CLAMP_SAVE);
+                g_dirtyMonClamp = false;
+                save_pending_monitor_clamps(true);
                 return 0;
             }
 
@@ -2794,7 +3761,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 if (idx >= 0 && idx < g_cardCtrlCount) {
                     flush_dirty_page_edits();
                     int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
-                    if (sel >= 0 && sel <= 3) {
+                    if (sel >= 0 && sel <= 4) {
                         settings_lock();
                         int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
                         if (rIdx >= 0) {
@@ -2805,6 +3772,9 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                                     r->action = SHORTCUT_SET_TO;
                                 }
                                 if (r->value < 1 || r->value > 5) r->value = 4;
+                            } else if (r->feature == DDC_FEATURE_INPUT_SOURCE) {
+                                r->action = SHORTCUT_SET_TO;
+                                if (r->value < 1 || r->value > 255) r->value = 0x0F;
                             } else {
                                 if (r->action == SHORTCUT_TOGGLE) r->action = SHORTCUT_SET_TO;
                                 if (r->action != SHORTCUT_SET_TO && r->value < 1) r->value = 5;
@@ -2917,16 +3887,84 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 int idx = (int)(id - IDC_HK_POWER_BASE);
                 if (idx >= 0 && idx < g_cardCtrlCount) {
                     int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
-                    if (sel >= 0 && sel <= 4) {
-                        settings_lock();
-                        int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
-                        if (rIdx >= 0) {
-                            g_settings->shortcuts[rIdx].value = sel + 1;
+                    int numPresets = (int)(sizeof(g_hkInputPresets) / sizeof(g_hkInputPresets[0]));
+                    bool showCustom = false;
+                    bool isInput = false;
+                    int customVal = 15;
+                    settings_lock();
+                    int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
+                    if (rIdx >= 0) {
+                        BrightnessShortcutRule *r = &g_settings->shortcuts[rIdx];
+                        if (r->feature == DDC_FEATURE_INPUT_SOURCE) {
+                            isInput = true;
+                            if (sel >= 0 && sel < numPresets) {
+                                r->value = g_hkInputPresets[sel].code;
+                            } else if (sel == numPresets) {
+                                showCustom = true;
+                                if (r->value < 1 || r->value > 255) r->value = 15;
+                                customVal = r->value;
+                            }
+                        } else if (sel >= 0 && sel <= 4) {
+                            r->value = sel + 1;
                         }
-                        settings_unlock();
-                        settings_save_locked_snapshot();
-                        hotkeys_reload();
                     }
+                    settings_unlock();
+                    if (isInput && g_cardCtrls[idx].hInputCustomEdit) {
+                        ShowWindow(g_cardCtrls[idx].hInputCustomEdit, showCustom ? SW_SHOW : SW_HIDE);
+                        if (showCustom) {
+                            wchar_t cBuf[16];
+                            swprintf(cBuf, 16, L"%d", customVal);
+                            g_suppressEvents = true;
+                            SetWindowTextW(g_cardCtrls[idx].hInputCustomEdit, cBuf);
+                            g_suppressEvents = false;
+                            SetFocus(g_cardCtrls[idx].hInputCustomEdit);
+                        }
+                    }
+                    settings_save_locked_snapshot();
+                    hotkeys_reload();
+                }
+                return 0;
+            }
+
+            if (id >= IDC_HK_INPUT_CUSTOM_BASE && id < IDC_HK_INPUT_CUSTOM_BASE + MAX_SHORTCUT_RULES && code == EN_CHANGE) {
+                int idx = (int)(id - IDC_HK_INPUT_CUSTOM_BASE);
+                if (g_cardCtrls && idx >= 0 && idx < g_cardCtrlCount) {
+                    wchar_t numBuf[16] = L"";
+                    GetWindowTextW(hCtrl, numBuf, 16);
+                    int v = _wtoi(numBuf);
+                    if (v < 1) v = 1;
+                    if (v > 255) v = 255;
+                    settings_lock();
+                    int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
+                    if (rIdx >= 0) g_settings->shortcuts[rIdx].value = v;
+                    settings_unlock();
+                    g_dirtyHkVal = true;
+                    SetTimer(hwnd, IDT_HK_VAL_SAVE, 300, NULL);
+                }
+                return 0;
+            }
+            if (id >= IDC_HK_INPUT_CUSTOM_BASE && id < IDC_HK_INPUT_CUSTOM_BASE + MAX_SHORTCUT_RULES && code == EN_KILLFOCUS) {
+                int idx = (int)(id - IDC_HK_INPUT_CUSTOM_BASE);
+                if (g_cardCtrls && idx >= 0 && idx < g_cardCtrlCount && hCtrl) {
+                    int savedVal = 15;
+                    settings_lock();
+                    int rIdx = find_rule_index_by_id(g_cardCtrls[idx].rule_id);
+                    if (rIdx >= 0) savedVal = g_settings->shortcuts[rIdx].value;
+                    settings_unlock();
+                    wchar_t curTxt[16] = L"", normTxt[16] = L"";
+                    GetWindowTextW(hCtrl, curTxt, 16);
+                    swprintf(normTxt, 16, L"%d", savedVal);
+                    if (wcscmp(curTxt, normTxt) != 0) {
+                        g_suppressEvents = true;
+                        SetWindowTextW(hCtrl, normTxt);
+                        g_suppressEvents = false;
+                    }
+                }
+                KillTimer(hwnd, IDT_HK_VAL_SAVE);
+                if (g_dirtyHkVal) {
+                    g_dirtyHkVal = false;
+                    settings_save_locked_snapshot();
+                    hotkeys_reload();
                 }
                 return 0;
             }
@@ -2944,6 +3982,178 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     }
                     settings_unlock();
                     settings_save_locked_snapshot();
+                }
+                return 0;
+            }
+
+            /* Schedules & Idle Tab */
+            if (id == IDC_IDLE_ENABLE && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->idle_dim_enabled = chk;
+                settings_unlock();
+                sync_idle_ui_enabled(chk);
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                return 0;
+            }
+            if (id == IDC_IDLE_TIME_EDIT && code == EN_CHANGE) {
+                g_dirtyIdle = true;
+                SetTimer(hwnd, IDT_IDLE_SAVE, 350, NULL);
+                return 0;
+            }
+            if (id == IDC_IDLE_TIME_EDIT && code == EN_KILLFOCUS) {
+                KillTimer(hwnd, IDT_IDLE_SAVE);
+                g_dirtyIdle = false;
+                save_pending_idle_settings(true);
+                return 0;
+            }
+            if (id == IDC_IDLE_UNIT_COMBO && code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                bool toSec = (sel == 1);
+                settings_lock();
+                int curSec = g_settings->idle_dim_timeout_sec;
+                settings_unlock();
+                int disp = toSec ? curSec : ((curSec + 59) / 60);
+                if (toSec) {
+                    if (disp < 10) disp = 10;
+                    if (disp > 86400) disp = 86400;
+                } else {
+                    if (disp < 1) disp = 1;
+                    if (disp > 1440) disp = 1440;
+                }
+                int newSec = toSec ? disp : (disp * 60);
+                settings_lock();
+                g_settings->idle_dim_timeout_sec = newSec;
+                settings_unlock();
+                g_suppressEvents = true;
+                if (g_hIdleTimeUd) {
+                    SendMessageW(g_hIdleTimeUd, UDM_SETRANGE32, toSec ? 10 : 1, toSec ? 86400 : 1440);
+                    SendMessageW(g_hIdleTimeUd, UDM_SETPOS32, 0, disp);
+                }
+                g_suppressEvents = false;
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                return 0;
+            }
+            if (id == IDC_SCHED_ENABLE && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->schedules_enabled = chk;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                return 0;
+            }
+            if (id == IDC_SCHED_ADD && code == BN_CLICKED) {
+                flush_dirty_page_edits();
+                bool added = false;
+                settings_lock();
+                if (g_settings->schedule_count < MAX_SCHEDULE_RULES) {
+                    BrightnessScheduleRule *sr = &g_settings->schedules[g_settings->schedule_count++];
+                    memset(sr, 0, sizeof(*sr));
+                    settings_generate_guid(sr->id, sizeof(sr->id));
+                    sr->enabled = true;
+                    sr->hour = 22;
+                    sr->minute = 0;
+                    sr->brightness = 30;
+                    settings_copy_str(sr->target_monitor_id, sizeof(sr->target_monitor_id), "ALL");
+                    sr->effect_action = SCHED_EFFECT_NONE;
+                    added = true;
+                }
+                settings_unlock();
+                if (added) {
+                    settings_save_locked_snapshot();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                    PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                }
+                return 0;
+            }
+            if (id >= IDC_SCHED_EN_BASE && id < IDC_SCHED_EN_BASE + MAX_SCHEDULE_RULES && code == BN_CLICKED) {
+                int idx = (int)(id - IDC_SCHED_EN_BASE);
+                if (g_schedCtrls && idx >= 0 && idx < g_schedCtrlCount) {
+                    bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    settings_lock();
+                    int sIdx = find_sched_index_by_id(g_schedCtrls[idx].rule_id);
+                    if (sIdx >= 0) g_settings->schedules[sIdx].enabled = chk;
+                    settings_unlock();
+                    settings_save_locked_snapshot();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                }
+                return 0;
+            }
+            if (id >= IDC_SCHED_DEL_BASE && id < IDC_SCHED_DEL_BASE + MAX_SCHEDULE_RULES && code == BN_CLICKED) {
+                int idx = (int)(id - IDC_SCHED_DEL_BASE);
+                if (g_schedCtrls && idx >= 0 && idx < g_schedCtrlCount) {
+                    flush_dirty_page_edits();
+                    const char *rid = g_schedCtrls[idx].rule_id;
+                    settings_lock();
+                    for (int k = 0; k < g_settings->schedule_count; k++) {
+                        if (strcmp(g_settings->schedules[k].id, rid) == 0) {
+                            memmove(&g_settings->schedules[k], &g_settings->schedules[k + 1],
+                                    sizeof(BrightnessScheduleRule) * (size_t)(g_settings->schedule_count - k - 1));
+                            g_settings->schedule_count--;
+                            break;
+                        }
+                    }
+                    settings_unlock();
+                    settings_save_locked_snapshot();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                    PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                }
+                return 0;
+            }
+            if (((id >= IDC_SCHED_HR_BASE && id < IDC_SCHED_HR_BASE + MAX_SCHEDULE_RULES) ||
+                 (id >= IDC_SCHED_MIN_BASE && id < IDC_SCHED_MIN_BASE + MAX_SCHEDULE_RULES) ||
+                 (id >= IDC_SCHED_BRI_BASE && id < IDC_SCHED_BRI_BASE + MAX_SCHEDULE_RULES)) && code == EN_CHANGE) {
+                g_dirtySched = true;
+                SetTimer(hwnd, IDT_SCHED_SAVE, 350, NULL);
+                return 0;
+            }
+            if (((id >= IDC_SCHED_HR_BASE && id < IDC_SCHED_HR_BASE + MAX_SCHEDULE_RULES) ||
+                 (id >= IDC_SCHED_MIN_BASE && id < IDC_SCHED_MIN_BASE + MAX_SCHEDULE_RULES) ||
+                 (id >= IDC_SCHED_BRI_BASE && id < IDC_SCHED_BRI_BASE + MAX_SCHEDULE_RULES)) && code == EN_KILLFOCUS) {
+                KillTimer(hwnd, IDT_SCHED_SAVE);
+                g_dirtySched = false;
+                save_pending_schedule_edits(true);
+                return 0;
+            }
+            if (id >= IDC_SCHED_TGT_BASE && id < IDC_SCHED_TGT_BASE + MAX_SCHEDULE_RULES && code == CBN_SELCHANGE) {
+                int idx = (int)(id - IDC_SCHED_TGT_BASE);
+                if (g_schedCtrls && idx >= 0 && idx < g_schedCtrlCount) {
+                    int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0 && sel < g_schedCtrls[idx].target_count) {
+                        const char *tid = "ALL";
+                        if (g_sharedTargetIds && sel < g_sharedTargetCount) tid = g_sharedTargetIds[sel];
+                        else if (g_schedCtrls[idx].extra_target_id[0]) tid = g_schedCtrls[idx].extra_target_id;
+                        settings_lock();
+                        int sIdx = find_sched_index_by_id(g_schedCtrls[idx].rule_id);
+                        if (sIdx >= 0) {
+                            settings_copy_str(g_settings->schedules[sIdx].target_monitor_id,
+                                              sizeof(g_settings->schedules[sIdx].target_monitor_id), tid);
+                        }
+                        settings_unlock();
+                        settings_save_locked_snapshot();
+                    }
+                }
+                return 0;
+            }
+            if (id >= IDC_SCHED_FX_BASE && id < IDC_SCHED_FX_BASE + MAX_SCHEDULE_RULES && code == CBN_SELCHANGE) {
+                int idx = (int)(id - IDC_SCHED_FX_BASE);
+                if (g_schedCtrls && idx >= 0 && idx < g_schedCtrlCount) {
+                    int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0 && sel < g_schedCtrls[idx].effect_count) {
+                        settings_lock();
+                        int sIdx = find_sched_index_by_id(g_schedCtrls[idx].rule_id);
+                        if (sIdx >= 0) {
+                            g_settings->schedules[sIdx].effect_action = (ScheduleEffectAction)g_schedCtrls[idx].effect_actions[sel];
+                            settings_copy_str(g_settings->schedules[sIdx].effect_name,
+                                              sizeof(g_settings->schedules[sIdx].effect_name),
+                                              g_schedCtrls[idx].effect_names[sel]);
+                        }
+                        settings_unlock();
+                        settings_save_locked_snapshot();
+                    }
                 }
                 return 0;
             }
@@ -3080,7 +4290,7 @@ static int hit_test_tab_bar(HWND hwnd, POINT pt) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     int padL = ui_dip(16, g_dpi);
-    int tabW = ui_dip(116, g_dpi);
+    int tabW = ui_dip(122, g_dpi);
     int idx = (pt.x - padL) / tabW;
     if (pt.x >= padL && idx >= 0 && idx < NUM_SETTINGS_TABS) {
         return idx;
@@ -3109,7 +4319,7 @@ static void draw_tab_bar(HWND hwnd, HDC targetDC) {
     FillRect(hdc, &barRect, g_brTabBar);
 
     int padL = ui_dip(16, g_dpi);
-    int tabW = ui_dip(116, g_dpi);
+    int tabW = ui_dip(122, g_dpi);
     int indH = ui_dip(3, g_dpi);
 
     SetBkMode(hdc, TRANSPARENT);
@@ -3444,6 +4654,28 @@ void settings_ui_show(HWND hDaemonWnd) {
     daemon_log("settings_ui_show: hwnd=%p dpi=%u", (void*)g_hSettingsWnd, dpi);
 }
 
+void settings_ui_show_tab(HWND hDaemonWnd, int tab_index) {
+    if (tab_index < 0) tab_index = 0;
+    if (tab_index >= NUM_SETTINGS_TABS) tab_index = NUM_SETTINGS_TABS - 1;
+
+    if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd)) {
+        g_activeTab = tab_index;
+        settings_ui_show(hDaemonWnd);
+        return;
+    }
+
+    if (g_activeTab != tab_index) {
+        flush_dirty_page_edits();
+        g_activeTab = tab_index;
+        RECT barRc;
+        GetClientRect(g_hSettingsWnd, &barRc);
+        barRc.bottom = ui_dip(44, g_dpi);
+        InvalidateRect(g_hSettingsWnd, &barRc, FALSE);
+        rebuild_current_page(true);
+    }
+    settings_ui_show(hDaemonWnd);
+}
+
 HWND settings_ui_get_hwnd(void) {
     return g_hSettingsWnd;
 }
@@ -3536,18 +4768,23 @@ void settings_ui_refresh(void) {
         } else {
             HWND hUnit = GetDlgItem(g_hPageWnd, IDC_BRI_UNIT_COMBO);
             if (hUnit) SendMessageW(hUnit, CB_SETCURSEL, s->use_points_for_brightness ? 1 : 0, 0);
+            if (g_hBriLinkCheck) SendMessageW(g_hBriLinkCheck, BM_SETCHECK, s->link_brightness ? BST_CHECKED : BST_UNCHECKED, 0);
+            if (g_hBriClampCombo) SendMessageW(g_hBriClampCombo, CB_SETCURSEL, s->scale_clamped_brightness ? 1 : 0, 0);
             for (int i = 0; known && i < knownCount && i < g_monCtrlCount && g_monCtrls; i++) {
                 if (g_monCtrls[i].is_connected && g_monCtrls[i].supports_brightness &&
                     _stricmp(g_monCtrls[i].hardware_id, known[i].hardware_id) == 0) {
+                    int uiVal = brightness_hw_to_ui(known[i].current_brightness,
+                                                    known[i].clamp_min, known[i].clamp_max,
+                                                    s->scale_clamped_brightness);
                     if (g_monCtrls[i].hSlider && IsWindow(g_monCtrls[i].hSlider)) {
                         int cur = (int)SendMessageW(g_monCtrls[i].hSlider, TBM_GETPOS, 0, 0);
-                        if (cur != known[i].current_brightness) {
-                            SendMessageW(g_monCtrls[i].hSlider, TBM_SETPOS, TRUE, known[i].current_brightness);
+                        if (cur != uiVal) {
+                            SendMessageW(g_monCtrls[i].hSlider, TBM_SETPOS, TRUE, uiVal);
                         }
                     }
                     if (g_monCtrls[i].hValLabel && IsWindow(g_monCtrls[i].hValLabel)) {
                         wchar_t vbuf[32];
-                        ui_format_brightness_text(known[i].current_brightness, s->use_points_for_brightness, vbuf, 32);
+                        ui_format_brightness_text(uiVal, s->use_points_for_brightness, vbuf, 32);
                         SetWindowTextW(g_monCtrls[i].hValLabel, vbuf);
                     }
                 }
@@ -3559,7 +4796,30 @@ void settings_ui_refresh(void) {
         }
         free(known);
     } else if (g_activeTab == 3) {
+        HWND hFocus = GetFocus();
+        bool editing = false;
+        if (hFocus && g_hPageWnd && IsChild(g_hPageWnd, hFocus)) {
+            wchar_t cls[64];
+            if (GetClassNameW(hFocus, cls, 64) > 0 && _wcsicmp(cls, L"Edit") == 0) {
+                editing = true;
+            }
+        }
+        if (!editing && s->schedule_count != g_schedCtrlCount) {
+            PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+        } else {
+            if (g_hIdleEnableCheck) SendMessageW(g_hIdleEnableCheck, BM_SETCHECK, s->idle_dim_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+            sync_idle_ui_enabled(s->idle_dim_enabled);
+            if (g_hIdleLevelSlider) SendMessageW(g_hIdleLevelSlider, TBM_SETPOS, TRUE, s->idle_dim_level);
+            if (g_hIdleLevelLabel) {
+                wchar_t lbuf[16];
+                swprintf(lbuf, 16, L"%d%%", s->idle_dim_level);
+                SetWindowTextW(g_hIdleLevelLabel, lbuf);
+            }
+            if (g_hSchedEnableCheck) SendMessageW(g_hSchedEnableCheck, BM_SETCHECK, s->schedules_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        }
+    } else if (g_activeTab == 4) {
         if (g_hUpdAutoCheck) SendMessageW(g_hUpdAutoCheck, BM_SETCHECK, s->check_for_updates ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hUpdPreCheck) SendMessageW(g_hUpdPreCheck, BM_SETCHECK, s->include_prereleases ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hUpdFreqCombo) {
             SendMessageW(g_hUpdFreqCombo, CB_SETCURSEL, (WPARAM)s->update_frequency, 0);
             EnableWindow(g_hUpdFreqCombo, s->check_for_updates ? TRUE : FALSE);
@@ -3578,23 +4838,26 @@ void settings_ui_refresh(void) {
 void settings_ui_on_brightness_changed(const char *hardware_id, int brightness) {
     if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd) || g_activeTab != 2 || !hardware_id || !g_monCtrls) return;
     bool pts = false;
+    bool scale_mode = false;
     if (g_settings) {
         settings_lock();
         pts = g_settings->use_points_for_brightness;
+        scale_mode = g_settings->scale_clamped_brightness;
         settings_unlock();
     }
 
     for (int i = 0; i < g_monCtrlCount; i++) {
         if (g_monCtrls[i].is_connected && _stricmp(g_monCtrls[i].hardware_id, hardware_id) == 0) {
+            int uiVal = brightness_hw_to_ui(brightness, g_monCtrls[i].clamp_min, g_monCtrls[i].clamp_max, scale_mode);
             if (g_monCtrls[i].hSlider && IsWindow(g_monCtrls[i].hSlider)) {
                 int cur = (int)SendMessageW(g_monCtrls[i].hSlider, TBM_GETPOS, 0, 0);
-                if (cur != brightness) {
-                    SendMessageW(g_monCtrls[i].hSlider, TBM_SETPOS, TRUE, brightness);
+                if (cur != uiVal) {
+                    SendMessageW(g_monCtrls[i].hSlider, TBM_SETPOS, TRUE, uiVal);
                 }
             }
             if (g_monCtrls[i].hValLabel && IsWindow(g_monCtrls[i].hValLabel)) {
                 wchar_t vbuf[32];
-                ui_format_brightness_text(brightness, pts, vbuf, 32);
+                ui_format_brightness_text(uiVal, pts, vbuf, 32);
                 SetWindowTextW(g_monCtrls[i].hValLabel, vbuf);
             }
             break;

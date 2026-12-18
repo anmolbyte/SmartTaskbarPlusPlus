@@ -48,6 +48,13 @@ int test_settings_defaults(void) {
     ASSERT_TRUE(s.right_click_action == CLICK_ACTION_OPEN_MENU);
     ASSERT_TRUE(s.check_for_updates == true);
     ASSERT_TRUE(s.update_frequency == UPDATE_FREQ_DAY);
+    ASSERT_TRUE(s.link_brightness == false);
+    ASSERT_TRUE(s.scale_clamped_brightness == false);
+    ASSERT_TRUE(s.idle_dim_enabled == false);
+    ASSERT_TRUE(s.idle_dim_timeout_sec == 300);
+    ASSERT_TRUE(s.idle_dim_level == 10);
+    ASSERT_TRUE(s.schedules_enabled == false);
+    ASSERT_TRUE(s.schedule_count == 0);
     printf("  -> PASS\n");
     return 0;
 }
@@ -461,6 +468,9 @@ int test_updater_semver(void) {
     ASSERT_TRUE(updater_is_newer_version("v2.3.5.1", "2.3.5"));
     ASSERT_TRUE(!updater_is_newer_version("v2.3.5.0", "2.3.5"));
     ASSERT_TRUE(!updater_is_newer_version("v2.4.0-beta.1", "2.3.5"));
+    ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-beta.1", "2.3.5", true));
+    ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-beta.2", "2.4.0-beta.1", true));
+    ASSERT_TRUE(!updater_is_newer_version_ex("v2.4.0-beta.1", "2.4.0-beta.2", true));
     ASSERT_TRUE(updater_is_newer_version("v2.3.5", "2.3.5-rc1"));
     ASSERT_TRUE(!updater_is_newer_version("", "2.3.5"));
     ASSERT_TRUE(!updater_is_newer_version("invalid", "2.3.5"));
@@ -938,6 +948,151 @@ int test_audit_regression_fixes(void) {
     return 0;
 }
 
+int test_twinkle_monitorian_features(void) {
+    printf("[TEST] Clamping, scaling, input source shortcuts, idle/schedule JSON & matching...\n");
+
+    /* 1. Clamping & scaling math */
+    ASSERT_TRUE(brightness_clamp_hw(5, 20, 80) == 20);
+    ASSERT_TRUE(brightness_clamp_hw(95, 20, 80) == 80);
+    ASSERT_TRUE(brightness_clamp_hw(50, 80, 20) == 50); /* swapped bounds handled */
+    ASSERT_TRUE(brightness_clamp_hw(50, 40, 40) == 40);
+
+    /* Direct clamp mode (scale_mode = false) */
+    ASSERT_TRUE(brightness_hw_to_ui(50, 20, 80, false) == 50);
+    ASSERT_TRUE(brightness_hw_to_ui(10, 20, 80, false) == 20);
+    ASSERT_TRUE(brightness_ui_to_hw(10, 20, 80, false) == 20);
+    ASSERT_TRUE(brightness_ui_to_hw(90, 20, 80, false) == 80);
+
+    /* Scaled 0-100% mode (scale_mode = true) */
+    ASSERT_TRUE(brightness_hw_to_ui(20, 20, 80, true) == 0);
+    ASSERT_TRUE(brightness_hw_to_ui(50, 20, 80, true) == 50);
+    ASSERT_TRUE(brightness_hw_to_ui(80, 20, 80, true) == 100);
+    ASSERT_TRUE(brightness_ui_to_hw(0, 20, 80, true) == 20);
+    ASSERT_TRUE(brightness_ui_to_hw(50, 20, 80, true) == 50);
+    ASSERT_TRUE(brightness_ui_to_hw(100, 20, 80, true) == 80);
+    ASSERT_TRUE(brightness_hw_to_ui(40, 40, 40, true) == 0);
+    ASSERT_TRUE(brightness_ui_to_hw(50, 40, 40, true) == 40);
+
+    /* 2. Full JSON save/load for new fields, InputSource shortcut, KnownMonitor clamps, Schedules */
+    AppSettings s;
+    settings_get_default(&s);
+    s.link_brightness = true;
+    s.scale_clamped_brightness = true;
+    s.idle_dim_enabled = true;
+    s.idle_dim_timeout_sec = 180;
+    s.idle_dim_level = 15;
+    s.schedules_enabled = true;
+    s.schedule_count = 3;
+
+    settings_copy_str(s.schedules[0].id, 64, "sch-1");
+    s.schedules[0].enabled = true;
+    s.schedules[0].hour = 22;
+    s.schedules[0].minute = 0;
+    s.schedules[0].brightness = 25;
+    settings_copy_str(s.schedules[0].target_monitor_id, 128, "ALL");
+    s.schedules[0].effect_action = SCHED_EFFECT_SET;
+    settings_copy_str(s.schedules[0].effect_name, 64, "NegativeRed");
+
+    settings_copy_str(s.schedules[1].id, 64, "sch-2");
+    s.schedules[1].enabled = true;
+    s.schedules[1].hour = 22;
+    s.schedules[1].minute = 0;
+    s.schedules[1].brightness = 40;
+    settings_copy_str(s.schedules[1].target_monitor_id, 128, "MON_EXT1");
+    s.schedules[1].effect_action = SCHED_EFFECT_NONE;
+
+    settings_copy_str(s.schedules[2].id, 64, "sch-3");
+    s.schedules[2].enabled = false;
+    s.schedules[2].hour = 0;
+    s.schedules[2].minute = 0;
+    s.schedules[2].brightness = 10;
+    settings_copy_str(s.schedules[2].target_monitor_id, 128, "ALL");
+    s.schedules[2].effect_action = SCHED_EFFECT_OFF;
+
+    s.known_monitor_count = 1;
+    settings_copy_str(s.known_monitors[0].hardware_id, 128, "MON_EXT1");
+    settings_copy_str(s.known_monitors[0].system_model_name, 128, "Dell U2720Q");
+    s.known_monitors[0].clamp_min = 15;
+    s.known_monitors[0].clamp_max = 85;
+
+    s.shortcut_count = 1;
+    settings_copy_str(s.shortcuts[0].id, 64, "inp-1");
+    settings_copy_str(s.shortcuts[0].accelerator, 128, "Ctrl+Alt+1");
+    settings_copy_str(s.shortcuts[0].target_monitor_id, 128, "MON_EXT1");
+    s.shortcuts[0].feature = DDC_FEATURE_INPUT_SOURCE;
+    s.shortcuts[0].action = SHORTCUT_SET_TO;
+    s.shortcuts[0].value = 0x11;
+    s.shortcuts[0].enabled = true;
+
+    ASSERT_TRUE(settings_save(&s));
+    AppSettings loaded;
+    ASSERT_TRUE(settings_load(&loaded));
+    ASSERT_TRUE(loaded.link_brightness == true);
+    ASSERT_TRUE(loaded.scale_clamped_brightness == true);
+    ASSERT_TRUE(loaded.idle_dim_enabled == true);
+    ASSERT_TRUE(loaded.idle_dim_timeout_sec == 180);
+    ASSERT_TRUE(loaded.idle_dim_level == 15);
+    ASSERT_TRUE(loaded.schedules_enabled == true);
+    ASSERT_TRUE(loaded.schedule_count == 3);
+    ASSERT_TRUE(loaded.schedules[0].hour == 22 && loaded.schedules[0].minute == 0 && loaded.schedules[0].brightness == 25);
+    ASSERT_TRUE(loaded.schedules[0].effect_action == SCHED_EFFECT_SET);
+    ASSERT_STR_EQ(loaded.schedules[0].effect_name, "NegativeRed");
+    ASSERT_TRUE(loaded.schedules[2].enabled == false && loaded.schedules[2].effect_action == SCHED_EFFECT_OFF);
+    ASSERT_TRUE(loaded.known_monitor_count == 1);
+    ASSERT_TRUE(loaded.known_monitors[0].clamp_min == 15 && loaded.known_monitors[0].clamp_max == 85);
+    ASSERT_TRUE(loaded.shortcut_count == 1);
+    ASSERT_TRUE(loaded.shortcuts[0].feature == DDC_FEATURE_INPUT_SOURCE && loaded.shortcuts[0].value == 0x11);
+
+    /* 3. Legacy KnownMonitors without MinBrightness/MaxBrightness defaults to 0..100 */
+    wchar_t temp_dir[MAX_PATH], leg_path[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp_dir);
+    swprintf(leg_path, MAX_PATH, L"%lsstpp_leg_mon_%lu.json", temp_dir, GetCurrentProcessId());
+    FILE *f = _wfopen(leg_path, L"wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("{\"KnownMonitors\":[{\"HardwareId\":\"MON_OLD\",\"SystemModelName\":\"OldMon\"}],"
+          "\"BrightnessShortcuts\":[{\"Id\":\"i2\",\"Accelerator\":\"Ctrl+Alt+2\",\"Feature\":\"InputSource\",\"Value\":\"USBC\",\"Enabled\":true}]}", f);
+    fclose(f);
+    AppSettings leg_s;
+    char err[128];
+    ASSERT_TRUE(settings_import_from_file(leg_path, &leg_s, err, sizeof(err)));
+    DeleteFileW(leg_path);
+    ASSERT_TRUE(leg_s.known_monitor_count == 1);
+    ASSERT_TRUE(leg_s.known_monitors[0].clamp_min == 0 && leg_s.known_monitors[0].clamp_max == 100);
+    ASSERT_TRUE(leg_s.shortcut_count == 1 && leg_s.shortcuts[0].feature == DDC_FEATURE_INPUT_SOURCE && leg_s.shortcuts[0].value == 0x1B);
+
+    /* 4. Schedule matching logic */
+    int matches[MAX_SCHEDULE_RULES];
+    /* Same-minute dual rules fire in order */
+    int cnt = brightness_collect_matching_schedules(&loaded, 2026, 12, 17, 21 * 60 + 59,
+                                                  2026, 12, 17, 22 * 60 + 0, matches, MAX_SCHEDULE_RULES);
+    ASSERT_TRUE(cnt == 2 && matches[0] == 0 && matches[1] == 1);
+    /* Same minute does not re-fire */
+    cnt = brightness_collect_matching_schedules(&loaded, 2026, 12, 17, 22 * 60 + 0,
+                                                2026, 12, 17, 22 * 60 + 0, matches, MAX_SCHEDULE_RULES);
+    ASSERT_TRUE(cnt == 0);
+    /* 2-minute hiccup catches up */
+    cnt = brightness_collect_matching_schedules(&loaded, 2026, 12, 17, 21 * 60 + 59,
+                                                2026, 12, 17, 22 * 60 + 1, matches, MAX_SCHEDULE_RULES);
+    ASSERT_TRUE(cnt == 2);
+    /* >2 minute sleep gap skips old 22:00 rules */
+    cnt = brightness_collect_matching_schedules(&loaded, 2026, 12, 17, 21 * 60 + 0,
+                                                2026, 12, 17, 22 * 60 + 5, matches, MAX_SCHEDULE_RULES);
+    ASSERT_TRUE(cnt == 0);
+    /* Midnight wrap + disabled rule ignored */
+    loaded.schedules[2].enabled = true;
+    cnt = brightness_collect_matching_schedules(&loaded, 2026, 12, 17, 23 * 60 + 59,
+                                                2026, 12, 18, 0, matches, MAX_SCHEDULE_RULES);
+    ASSERT_TRUE(cnt == 1 && matches[0] == 2);
+    /* Disabled schedules master toggle returns 0 */
+    loaded.schedules_enabled = false;
+    cnt = brightness_collect_matching_schedules(&loaded, 2026, 12, 17, 23 * 60 + 59,
+                                                2026, 12, 18, 0, matches, MAX_SCHEDULE_RULES);
+    ASSERT_TRUE(cnt == 0);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
 int main(void) {
     printf("===========================================\n");
     printf("SmartTaskbar++ Unit Tests\n");
@@ -963,6 +1118,7 @@ int main(void) {
     res |= test_custom_color_matrices();
     res |= test_preferences_export_import();
     res |= test_audit_regression_fixes();
+    res |= test_twinkle_monitorian_features();
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);

@@ -16,9 +16,32 @@
 void daemon_log(const char *fmt, ...);
 void settings_ui_refresh(void);
 
-#define FLYOUT_CLASS_NAME  L"SmartTaskbar_Brightness_Flyout_Class"
-#define SUBMENU_CLASS_NAME L"SmartTaskbar_Submenu_Flyout_Class"
-#define MAX_MENU_ROWS      48
+#define FLYOUT_CLASS_NAME    L"SmartTaskbar_Brightness_Flyout_Class"
+#define SUBMENU_CLASS_NAME   L"SmartTaskbar_Submenu_Flyout_Class"
+#define MAX_MENU_ROWS        48
+#define IDC_FLYOUT_GEAR_BASE 500
+
+typedef enum {
+    SUBMENU_NONE = 0,
+    SUBMENU_EFFECTS = 1,
+    SUBMENU_MONITOR = 2
+} SubmenuMode;
+
+typedef struct {
+    BYTE code;
+    const wchar_t *label;
+} InputSourceDef;
+
+static const InputSourceDef g_inputDefs[] = {
+    { 0x0F, L"Input: DisplayPort 1" },
+    { 0x10, L"Input: DisplayPort 2" },
+    { 0x11, L"Input: HDMI 1" },
+    { 0x12, L"Input: HDMI 2" },
+    { 0x13, L"Input: HDMI 3" },
+    { 0x1B, L"Input: USB-C" },
+    { 0x03, L"Input: DVI 1" },
+    { 0x01, L"Input: VGA 1" },
+};
 
 typedef struct {
     UINT id;
@@ -32,6 +55,7 @@ typedef struct {
 
 typedef struct {
     HWND hLabelName;
+    HWND hBtnGear;
     HWND hLabelVal;
     HWND hTrackbar;
     int monitor_index;
@@ -101,6 +125,9 @@ static MenuRow g_subRows[MAX_MENU_ROWS];
 static int g_subRowCount = 0;
 static int g_subHovered = -1;
 static bool g_subTrackingLeave = false;
+static SubmenuMode g_submenuMode = SUBMENU_NONE;
+static int g_submenuMonIdx = -1;
+static char g_submenuMonHwId[128] = "";
 
 static void ensure_common_controls(void) {
     if (g_commonCtrlsInit) return;
@@ -173,8 +200,9 @@ static void create_fonts(UINT dpi) {
 static void clear_controls(void) {
     for (int i = 0; i < g_controlCount; i++) {
         if (g_controls[i].hLabelName) DestroyWindow(g_controls[i].hLabelName);
-        if (g_controls[i].hLabelVal) DestroyWindow(g_controls[i].hLabelVal);
-        if (g_controls[i].hTrackbar) DestroyWindow(g_controls[i].hTrackbar);
+        if (g_controls[i].hBtnGear)   DestroyWindow(g_controls[i].hBtnGear);
+        if (g_controls[i].hLabelVal)  DestroyWindow(g_controls[i].hLabelVal);
+        if (g_controls[i].hTrackbar)  DestroyWindow(g_controls[i].hTrackbar);
     }
     g_controlCount = 0;
 }
@@ -322,6 +350,9 @@ static void submenu_hide(void) {
     }
     g_subHovered = -1;
     g_subTrackingLeave = false;
+    g_submenuMode = SUBMENU_NONE;
+    g_submenuMonIdx = -1;
+    g_submenuMonHwId[0] = '\0';
 }
 
 static void build_submenu_rows(int width, UINT dpi) {
@@ -365,6 +396,45 @@ static void build_submenu_rows(int width, UINT dpi) {
                            false, checked, false, false, width, &curY, dpi, itemDipH);
         }
     }
+}
+
+static void position_and_show_submenu(int anchorTopScreenY, int subWidth, int subHeight, const MONITORINFO *mi, UINT dpi) {
+    if (!g_hSubmenu) {
+        g_hSubmenu = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            SUBMENU_CLASS_NAME,
+            L"SmartTaskbar++ Submenu",
+            WS_POPUP | WS_CLIPCHILDREN,
+            0, 0, subWidth, subHeight,
+            g_hFlyout, NULL, g_hInstance, NULL
+        );
+        if (!g_hSubmenu) return;
+    }
+    ui_apply_dwm_popup_style(g_hSubmenu, g_isDarkTheme);
+
+    RECT rcMain;
+    GetWindowRect(g_hFlyout, &rcMain);
+
+    int overlap = ui_dip(4, dpi);
+    int x = rcMain.right - overlap;
+    if (x + subWidth > mi->rcWork.right - ui_dip(6, dpi)) {
+        x = rcMain.left - subWidth + overlap;
+    }
+    if (x < mi->rcWork.left + ui_dip(6, dpi)) {
+        x = mi->rcWork.left + ui_dip(6, dpi);
+    }
+
+    int y = anchorTopScreenY - ui_dip(6, dpi);
+    if (y + subHeight > mi->rcWork.bottom - ui_dip(6, dpi)) {
+        y = mi->rcWork.bottom - subHeight - ui_dip(6, dpi);
+    }
+    if (y < mi->rcWork.top + ui_dip(6, dpi)) {
+        y = mi->rcWork.top + ui_dip(6, dpi);
+    }
+
+    g_subHovered = -1;
+    SetWindowPos(g_hSubmenu, HWND_TOPMOST, x, y, subWidth, subHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_hSubmenu, NULL, FALSE);
 }
 
 static void show_screen_effects_submenu(int anchorRowIdx) {
@@ -420,44 +490,70 @@ static void show_screen_effects_submenu(int anchorRowIdx) {
         subHeight = (col1H > col2H) ? col1H : col2H;
     }
 
-    if (!g_hSubmenu) {
-        g_hSubmenu = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            SUBMENU_CLASS_NAME,
-            L"SmartTaskbar++ Screen Effects",
-            WS_POPUP | WS_CLIPCHILDREN,
-            0, 0, subWidth, subHeight,
-            g_hFlyout, NULL, g_hInstance, NULL
-        );
-        if (!g_hSubmenu) return;
-    }
-    ui_apply_dwm_popup_style(g_hSubmenu, g_isDarkTheme);
-
-    RECT rcMain;
-    GetWindowRect(g_hFlyout, &rcMain);
     POINT rowTopLeft = { 0, g_mainRows[anchorRowIdx].rect.top };
     ClientToScreen(g_hFlyout, &rowTopLeft);
+    g_submenuMode = SUBMENU_EFFECTS;
+    g_submenuMonIdx = -1;
+    g_submenuMonHwId[0] = '\0';
+    position_and_show_submenu(rowTopLeft.y, subWidth, subHeight, &mi, dpi);
+}
 
-    int overlap = ui_dip(4, dpi);
-    int x = rcMain.right - overlap;
-    if (x + subWidth > mi.rcWork.right - ui_dip(6, dpi)) {
-        x = rcMain.left - subWidth + overlap;
-    }
-    if (x < mi.rcWork.left + ui_dip(6, dpi)) {
-        x = mi.rcWork.left + ui_dip(6, dpi);
+static void show_monitor_submenu(int ctrl_idx) {
+    if (!g_hFlyout || ctrl_idx < 0 || ctrl_idx >= g_controlCount) return;
+    int mon_idx = g_controls[ctrl_idx].monitor_index;
+    MonitorInfo info;
+    if (!brightness_get_info(mon_idx, &info)) return;
+
+    if (g_submenuMode == SUBMENU_MONITOR && g_submenuMonIdx == mon_idx &&
+        g_hSubmenu && IsWindowVisible(g_hSubmenu)) {
+        submenu_hide();
+        return;
     }
 
-    int y = rowTopLeft.y - ui_dip(6, dpi);
-    if (y + subHeight > mi.rcWork.bottom - ui_dip(6, dpi)) {
-        y = mi.rcWork.bottom - subHeight - ui_dip(6, dpi);
+    UINT dpi = g_currentDpi;
+    int colW = ui_dip(224, dpi);
+    int padY = ui_dip(6, dpi);
+    int curY = padY;
+    g_subRowCount = 0;
+
+    if (!info.is_internal && info.has_physical_handle) {
+        int numInputs = (int)(sizeof(g_inputDefs) / sizeof(g_inputDefs[0]));
+        for (int k = 0; k < numInputs; k++) {
+            add_menu_row_h(g_subRows, &g_subRowCount, (UINT)(IDM_MON_INPUT_BASE + k),
+                           g_inputDefs[k].label, false, false, false, false, colW, &curY, dpi, 28);
+        }
+        add_menu_row_h(g_subRows, &g_subRowCount, 0, NULL, true, false, false, false, colW, &curY, dpi, 28);
+        add_menu_row_h(g_subRows, &g_subRowCount, IDM_MON_POWER_OFF, L"Turn Off Display (Standby)",
+                       false, false, false, false, colW, &curY, dpi, 28);
+        add_menu_row_h(g_subRows, &g_subRowCount, IDM_MON_POWER_ON, L"Power On Display",
+                       false, false, false, false, colW, &curY, dpi, 28);
+        add_menu_row_h(g_subRows, &g_subRowCount, 0, NULL, true, false, false, false, colW, &curY, dpi, 28);
     }
-    if (y < mi.rcWork.top + ui_dip(6, dpi)) {
-        y = mi.rcWork.top + ui_dip(6, dpi);
+    add_menu_row_h(g_subRows, &g_subRowCount, IDM_MON_SETTINGS, L"Display Settings...",
+                   false, false, true, false, colW, &curY, dpi, 30);
+
+    if (g_subRowCount <= 0) return;
+    int subHeight = g_subRows[g_subRowCount - 1].rect.bottom + padY;
+
+    HMONITOR hMon = MonitorFromWindow(g_hFlyout, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
     }
 
-    g_subHovered = -1;
-    SetWindowPos(g_hSubmenu, HWND_TOPMOST, x, y, subWidth, subHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(g_hSubmenu, NULL, FALSE);
+    RECT rcBtn = { 0 };
+    if (g_controls[ctrl_idx].hBtnGear) {
+        GetWindowRect(g_controls[ctrl_idx].hBtnGear, &rcBtn);
+    } else {
+        GetWindowRect(g_hFlyout, &rcBtn);
+    }
+
+    g_submenuMode = SUBMENU_MONITOR;
+    g_submenuMonIdx = mon_idx;
+    settings_copy_str(g_submenuMonHwId, sizeof(g_submenuMonHwId), info.hardware_id);
+    position_and_show_submenu(rcBtn.top, colW, subHeight, &mi, dpi);
 }
 
 static void execute_menu_command(UINT cmd) {
@@ -466,7 +562,7 @@ static void execute_menu_command(UINT cmd) {
     if (cmd == IDM_SCREEN_EFFECTS_SUBMENU) {
         for (int i = 0; i < g_mainRowCount; i++) {
             if (g_mainRows[i].id == IDM_SCREEN_EFFECTS_SUBMENU) {
-                if (!g_hSubmenu || !IsWindowVisible(g_hSubmenu)) {
+                if (!g_hSubmenu || !IsWindowVisible(g_hSubmenu) || g_submenuMode != SUBMENU_EFFECTS) {
                     show_screen_effects_submenu(i);
                 }
                 break;
@@ -475,9 +571,38 @@ static void execute_menu_command(UINT cmd) {
         return;
     }
 
+    char targetMonId[128] = "";
+    settings_copy_str(targetMonId, sizeof(targetMonId), g_submenuMonHwId);
+
     flyout_hide();
 
     switch (cmd) {
+        case IDM_LINK_BRIGHTNESS:
+            if (g_settings) {
+                settings_lock();
+                g_settings->link_brightness = !g_settings->link_brightness;
+                settings_unlock();
+                settings_save_locked(g_settings);
+                settings_ui_refresh();
+            }
+            break;
+
+        case IDM_MON_POWER_OFF:
+            if (targetMonId[0]) {
+                brightness_adjust_feature(targetMonId, DDC_FEATURE_POWER_MODE, SHORTCUT_SET_TO, 4);
+            }
+            break;
+
+        case IDM_MON_POWER_ON:
+            if (targetMonId[0]) {
+                brightness_adjust_feature(targetMonId, DDC_FEATURE_POWER_MODE, SHORTCUT_SET_TO, 1);
+            }
+            break;
+
+        case IDM_MON_SETTINGS:
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(g_hDaemonWnd, WM_APP_SHOW_SETTINGS_TAB, 2, 0);
+            break;
         case IDM_AUTO_MODE:
             if (g_settings) {
                 settings_lock();
@@ -541,6 +666,12 @@ static void execute_menu_command(UINT cmd) {
             break;
 
         default: {
+            int numInputs = (int)(sizeof(g_inputDefs) / sizeof(g_inputDefs[0]));
+            if (cmd >= IDM_MON_INPUT_BASE && cmd < (UINT)(IDM_MON_INPUT_BASE + numInputs) && targetMonId[0]) {
+                int idx = (int)(cmd - IDM_MON_INPUT_BASE);
+                brightness_adjust_feature(targetMonId, DDC_FEATURE_INPUT_SOURCE, SHORTCUT_SET_TO, (int)g_inputDefs[idx].code);
+                break;
+            }
             if (cmd >= IDM_EFFECT_CUSTOM_BASE && cmd < IDM_EFFECT_CUSTOM_BASE + MAX_CUSTOM_MATRICES && g_settings) {
                 int cidx = (int)(cmd - IDM_EFFECT_CUSTOM_BASE);
                 MAGCOLOREFFECT eff;
@@ -607,7 +738,7 @@ static void handle_hover_move(HWND hwnd, LPARAM lParam, MenuRow *rows, int rowCo
         if (isMainPopup && idx >= 0) {
             if (rows[idx].id == IDM_SCREEN_EFFECTS_SUBMENU) {
                 show_screen_effects_submenu(idx);
-            } else {
+            } else if (g_submenuMode == SUBMENU_EFFECTS) {
                 submenu_hide();
             }
         }
@@ -700,6 +831,7 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         }
 
         case WM_LBUTTONDOWN: {
+            if (g_submenuMode == SUBMENU_MONITOR) submenu_hide();
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
             g_mainPressedRow = hit_test_rows(g_mainRows, g_mainRowCount, pt);
             return 0;
@@ -716,6 +848,62 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_COMMAND: {
+            UINT id = LOWORD(wParam);
+            UINT code = HIWORD(wParam);
+            if (id >= IDC_FLYOUT_GEAR_BASE && id < IDC_FLYOUT_GEAR_BASE + MAX_APP_MONITORS && code == BN_CLICKED) {
+                show_monitor_submenu((int)(id - IDC_FLYOUT_GEAR_BASE));
+                return 0;
+            }
+            break;
+        }
+
+        case WM_DRAWITEM: {
+            DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *)lParam;
+            if (dis && dis->CtlID >= IDC_FLYOUT_GEAR_BASE && dis->CtlID < IDC_FLYOUT_GEAR_BASE + MAX_APP_MONITORS) {
+                HDC hdc = dis->hDC;
+                RECT rc = dis->rcItem;
+                bool active = ((dis->itemState & ODS_SELECTED) != 0) ||
+                              ((dis->itemState & ODS_FOCUS) != 0);
+                FillRect(hdc, &rc, g_hBgBrush);
+                if (active) {
+                    int rad = ui_dip(4, g_currentDpi);
+                    HBRUSH oldB = (HBRUSH)SelectObject(hdc, g_hHoverBrush);
+                    HPEN oldP = (HPEN)SelectObject(hdc, g_hHoverPen);
+                    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+                    SelectObject(hdc, oldP);
+                    SelectObject(hdc, oldB);
+                }
+
+                int cx = (rc.left + rc.right) / 2;
+                int cy = (rc.top + rc.bottom) / 2;
+                int rTooth = ui_dip(6, g_currentDpi);
+                int rDiag = ui_dip(4, g_currentDpi);
+                int rBody = ui_dip(4, g_currentDpi);
+                int rHole = ui_dip(2, g_currentDpi);
+                if (rTooth < 4) rTooth = 4;
+                if (rBody < 3) rBody = 3;
+
+                HPEN oldP = (HPEN)SelectObject(hdc, g_hGlyphPen);
+                MoveToEx(hdc, cx - rTooth, cy, NULL); LineTo(hdc, cx + rTooth + 1, cy);
+                MoveToEx(hdc, cx, cy - rTooth, NULL); LineTo(hdc, cx, cy + rTooth + 1);
+                MoveToEx(hdc, cx - rDiag, cy - rDiag, NULL); LineTo(hdc, cx + rDiag + 1, cy + rDiag + 1);
+                MoveToEx(hdc, cx - rDiag, cy + rDiag, NULL); LineTo(hdc, cx + rDiag + 1, cy - rDiag - 1);
+
+                HBRUSH hBodyBr = CreateSolidBrush(g_textColor);
+                HBRUSH oldB = (HBRUSH)SelectObject(hdc, hBodyBr);
+                SelectObject(hdc, GetStockObject(NULL_PEN));
+                Ellipse(hdc, cx - rBody, cy - rBody, cx + rBody + 1, cy + rBody + 1);
+                SelectObject(hdc, g_hBgBrush);
+                Ellipse(hdc, cx - rHole, cy - rHole, cx + rHole + 1, cy + rHole + 1);
+                SelectObject(hdc, oldB);
+                SelectObject(hdc, oldP);
+                DeleteObject(hBodyBr);
+                return TRUE;
+            }
+            break;
+        }
+
         case WM_HSCROLL: {
             submenu_hide();
             if (LOWORD(wParam) == SB_ENDSCROLL) {
@@ -725,22 +913,6 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
             if (hTrack) {
                 int mon_idx = (int)GetWindowLongPtrW(hTrack, GWLP_USERDATA);
                 int pos = (int)SendMessageW(hTrack, TBM_GETPOS, 0, 0);
-                bool pts = false;
-                if (g_settings) {
-                    settings_lock();
-                    pts = g_settings->use_points_for_brightness;
-                    settings_unlock();
-                }
-
-                for (int i = 0; i < g_controlCount; i++) {
-                    if (g_controls[i].monitor_index == mon_idx && g_controls[i].hLabelVal) {
-                        wchar_t buf[32];
-                        ui_format_brightness_text(pos, pts, buf, sizeof(buf) / sizeof(wchar_t));
-                        SetWindowTextW(g_controls[i].hLabelVal, buf);
-                        break;
-                    }
-                }
-
                 brightness_set_direct(mon_idx, pos);
             }
             return 0;
@@ -881,21 +1053,24 @@ void flyout_hide(void) {
 void flyout_update_values(void) {
     if (!flyout_is_visible()) return;
     bool pts = false;
+    bool scale_mode = false;
     if (g_settings) {
         settings_lock();
         pts = g_settings->use_points_for_brightness;
+        scale_mode = g_settings->scale_clamped_brightness;
         settings_unlock();
     }
 
     for (int i = 0; i < g_controlCount; i++) {
         MonitorInfo info;
         if (brightness_get_info(g_controls[i].monitor_index, &info)) {
+            int ui_val = brightness_hw_to_ui(info.current_brightness, info.clamp_min, info.clamp_max, scale_mode);
             if (g_controls[i].hTrackbar) {
-                SendMessageW(g_controls[i].hTrackbar, TBM_SETPOS, TRUE, info.current_brightness);
+                SendMessageW(g_controls[i].hTrackbar, TBM_SETPOS, TRUE, ui_val);
             }
             if (g_controls[i].hLabelVal) {
                 wchar_t buf[32];
-                ui_format_brightness_text(info.current_brightness, pts, buf, sizeof(buf) / sizeof(wchar_t));
+                ui_format_brightness_text(ui_val, pts, buf, sizeof(buf) / sizeof(wchar_t));
                 SetWindowTextW(g_controls[i].hLabelVal, buf);
             }
         }
@@ -974,21 +1149,29 @@ void flyout_show(HWND hTrayWnd) {
     g_mainRowCount = 0;
     g_mainHovered = -1;
 
-    int slidersStartY = curY;
-    if (briCount > 0) {
-        curY += briCount * sliderBlockH;
-        add_menu_row(g_mainRows, &g_mainRowCount, 0, NULL, true, false, false, false, width, &curY, dpi);
-    }
-
     bool autoChecked = false;
     bool fsChecked = false;
     bool pts = false;
+    bool linkChecked = false;
+    bool scaleClamped = false;
     if (g_settings) {
         settings_lock();
         autoChecked = (g_settings->auto_mode == AUTO_MODE_AUTO);
         fsChecked = g_settings->hide_taskbar_when_fullscreen;
         pts = g_settings->use_points_for_brightness;
+        linkChecked = g_settings->link_brightness;
+        scaleClamped = g_settings->scale_clamped_brightness;
         settings_unlock();
+    }
+
+    int slidersStartY = curY;
+    if (briCount > 0) {
+        curY += briCount * sliderBlockH;
+        if (briCount > 1) {
+            add_menu_row(g_mainRows, &g_mainRowCount, IDM_LINK_BRIGHTNESS, L"Link Brightness",
+                         false, linkChecked, false, false, width, &curY, dpi);
+        }
+        add_menu_row(g_mainRows, &g_mainRowCount, 0, NULL, true, false, false, false, width, &curY, dpi);
     }
 
     add_menu_row(g_mainRows, &g_mainRowCount, IDM_AUTO_MODE, L"Auto Mode",
@@ -1050,8 +1233,10 @@ void flyout_show(HWND hTrayWnd) {
         MonitorInfo info;
         if (!brightness_get_info(i, &info) || !info.supports_brightness) continue;
 
-        int valW = ui_dip(56, dpi);
-        int labelW = width - padX * 2 - valW;
+        int valW = ui_dip(48, dpi);
+        int gearW = ui_dip(20, dpi);
+        int gearGap = ui_dip(4, dpi);
+        int labelW = width - padX * 2 - valW - gearW - gearGap;
 
         wchar_t labelBuf[192];
         if (info.is_internal && !info.nickname[0] &&
@@ -1070,30 +1255,46 @@ void flyout_show(HWND hTrayWnd) {
         );
         SendMessageW(hName, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
+        HWND hBtnGear = CreateWindowExW(
+            0, L"BUTTON", L"",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            padX + labelW + gearGap, sliderY - ui_dip(1, dpi), gearW, ui_dip(20, dpi),
+            g_hFlyout, (HMENU)(UINT_PTR)(IDC_FLYOUT_GEAR_BASE + g_controlCount), g_hInstance, NULL
+        );
+
+        int uiVal = brightness_hw_to_ui(info.current_brightness, info.clamp_min, info.clamp_max, scaleClamped);
         wchar_t valBuf[32];
-        ui_format_brightness_text(info.current_brightness, pts, valBuf, sizeof(valBuf) / sizeof(wchar_t));
+        ui_format_brightness_text(uiVal, pts, valBuf, sizeof(valBuf) / sizeof(wchar_t));
         HWND hVal = CreateWindowExW(
             0, L"STATIC", valBuf,
             WS_CHILD | WS_VISIBLE | SS_RIGHT,
-            padX + labelW, sliderY, valW, ui_dip(18, dpi),
+            padX + labelW + gearGap + gearW, sliderY, valW, ui_dip(18, dpi),
             g_hFlyout, NULL, g_hInstance, NULL
         );
         SendMessageW(hVal, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
 
+        DWORD trackStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS;
+        bool showRange = (!scaleClamped && (info.clamp_min > 0 || info.clamp_max < 100));
+        if (showRange) trackStyle |= TBS_ENABLESELRANGE;
+
         HWND hTrack = CreateWindowExW(
             0, TRACKBAR_CLASSW, L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+            trackStyle,
             padX - ui_dip(4, dpi), sliderY + ui_dip(20, dpi), width - padX * 2 + ui_dip(8, dpi), ui_dip(26, dpi),
             g_hFlyout, NULL, g_hInstance, NULL
         );
 
         SendMessageW(hTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-        SendMessageW(hTrack, TBM_SETPOS, TRUE, info.current_brightness);
+        if (showRange) {
+            SendMessageW(hTrack, TBM_SETSEL, TRUE, MAKELONG(info.clamp_min, info.clamp_max));
+        }
+        SendMessageW(hTrack, TBM_SETPOS, TRUE, uiVal);
         SendMessageW(hTrack, TBM_SETPAGESIZE, 0, 5);
         SetWindowLongPtrW(hTrack, GWLP_USERDATA, (LONG_PTR)i);
         ui_attach_jump_slider(hTrack);
 
         g_controls[g_controlCount].hLabelName = hName;
+        g_controls[g_controlCount].hBtnGear = hBtnGear;
         g_controls[g_controlCount].hLabelVal = hVal;
         g_controls[g_controlCount].hTrackbar = hTrack;
         g_controls[g_controlCount].monitor_index = i;

@@ -25,6 +25,7 @@
 #define MAX_SHORTCUT_RULES 64
 #define MAX_KNOWN_MONITORS 32
 #define MAX_CUSTOM_MATRICES 16
+#define MAX_SCHEDULE_RULES 16
 
 typedef enum {
     AUTO_MODE_NONE = 0,
@@ -53,11 +54,29 @@ typedef enum {
 } UpdateFrequency;
 
 typedef enum {
-    DDC_FEATURE_BRIGHTNESS = 0,
-    DDC_FEATURE_CONTRAST   = 1,
-    DDC_FEATURE_VOLUME     = 2,
-    DDC_FEATURE_POWER_MODE = 3
+    DDC_FEATURE_BRIGHTNESS   = 0,
+    DDC_FEATURE_CONTRAST     = 1,
+    DDC_FEATURE_VOLUME       = 2,
+    DDC_FEATURE_POWER_MODE   = 3,
+    DDC_FEATURE_INPUT_SOURCE = 4
 } DdcFeatureType;
+
+typedef enum {
+    SCHED_EFFECT_NONE = 0,
+    SCHED_EFFECT_OFF  = 1,
+    SCHED_EFFECT_SET  = 2
+} ScheduleEffectAction;
+
+typedef struct {
+    char id[64];
+    bool enabled;
+    int hour;                    /* 0..23 */
+    int minute;                  /* 0..59 */
+    int brightness;              /* 0..100 */
+    char target_monitor_id[128]; /* "ALL" or hardware_id */
+    ScheduleEffectAction effect_action;
+    char effect_name[64];
+} BrightnessScheduleRule;
 
 typedef enum {
     SHORTCUT_INCREASE = 0,
@@ -94,6 +113,8 @@ typedef struct {
     char nickname[64];
     bool is_internal;
     double custom_diagonal_inches; /* <= 0 means use auto-detected EDID/Windows size */
+    int clamp_min;                 /* 0..100 */
+    int clamp_max;                 /* 0..100 */
     char first_seen[64];
     char last_seen[64];
     char display_name[128];
@@ -112,10 +133,21 @@ typedef struct {
     TrayClickAction right_click_action;
     LargeScreenDetectionMode detection_mode;
     bool check_for_updates;
+    bool include_prereleases;
     UpdateFrequency update_frequency;
     char last_update_check[64];
     char skipped_version[32];
     bool use_points_for_brightness;
+    bool link_brightness;
+    bool scale_clamped_brightness;
+
+    bool idle_dim_enabled;
+    int idle_dim_timeout_sec;
+    int idle_dim_level;
+
+    bool schedules_enabled;
+    BrightnessScheduleRule schedules[MAX_SCHEDULE_RULES];
+    int schedule_count;
 
     BrightnessShortcutRule shortcuts[MAX_SHORTCUT_RULES];
     int shortcut_count;

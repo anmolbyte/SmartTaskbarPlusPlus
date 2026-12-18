@@ -22,6 +22,8 @@ typedef struct {
     int current_brightness;       /* 0 to 100 */
     int min_brightness;
     int max_brightness;
+    int clamp_min;                /* User-configured min % (0..100) */
+    int clamp_max;                /* User-configured max % (0..100) */
     int physical_index;
     double auto_diagonal_inches;  /* Raw EDID / GDI diagonal when measured */
     wchar_t wmi_instance_name[256];
@@ -38,6 +40,8 @@ typedef struct {
     bool is_connected;
     bool supports_brightness;
     int current_brightness;
+    int clamp_min;
+    int clamp_max;
     double auto_diagonal_inches;   /* 0.0 if unknown or offline */
     double custom_diagonal_inches; /* <= 0.0 means use auto-detected size */
     char last_seen[64];
@@ -52,6 +56,20 @@ void brightness_set_direct(int index, int brightness);
 bool brightness_set_by_hardware_id(const char *hardware_id, int brightness);
 void brightness_adjust(const char *target_id, int action, int value);
 void brightness_adjust_feature(const char *target_id, int feature, int action, int value);
+
+int brightness_clamp_hw(int val, int clamp_min, int clamp_max);
+int brightness_hw_to_ui(int hw_val, int clamp_min, int clamp_max, bool scale_mode);
+int brightness_ui_to_hw(int ui_val, int clamp_min, int clamp_max, bool scale_mode);
+bool brightness_set_clamp_bounds(const char *hardware_id, int clamp_min, int clamp_max);
+
+bool brightness_is_idle_dimmed(void);
+void brightness_idle_dim(int dim_level);
+void brightness_idle_restore(void);
+void brightness_apply_schedule_target(const char *target_id, int brightness_pct);
+int brightness_collect_matching_schedules(const AppSettings *settings,
+                                          int prev_year, int prev_month, int prev_day, int prev_min,
+                                          int cur_year, int cur_month, int cur_day, int cur_min,
+                                          int *out_indices, int max_out);
 
 int ddc_scale_from_raw(DWORD raw_cur, DWORD raw_max);
 DWORD ddc_scale_to_raw(int pct, DWORD raw_max);

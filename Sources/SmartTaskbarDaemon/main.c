@@ -22,6 +22,7 @@
 #define IDT_UPDATE_STARTUP_TIMER  2
 #define IDT_UPDATE_PERIODIC_TIMER 3
 #define IDT_UPDATE_PENDING_TIMER  4
+#define IDT_AUTOMATION_TIMER      5
 
 #define ENGINE_FAST_MS            100
 #define ENGINE_STEADY_MS          250
@@ -114,6 +115,11 @@ static bool g_sessionLocked = false;
 static bool g_systemSuspended = false;
 static bool g_pendingMonitorRefresh = false;
 static UINT g_engineTimerMs = 0;
+static UINT g_autoTimerMs = 0;
+static int g_schedPrevYear = 0;
+static int g_schedPrevMonth = 0;
+static int g_schedPrevDay = 0;
+static int g_schedPrevMin = -1;
 static bool g_cleanedUp = false;
 
 static void sync_engine_timer(HWND hwnd) {
@@ -135,6 +141,64 @@ static void sync_engine_timer(HWND hwnd) {
         SetTimer(hwnd, IDT_ENGINE_TIMER, desired, NULL);
     }
     g_engineTimerMs = desired;
+}
+
+static void reset_schedule_cursor(void) {
+    g_schedPrevYear = 0;
+    g_schedPrevMonth = 0;
+    g_schedPrevDay = 0;
+    g_schedPrevMin = -1;
+}
+
+static void sync_automation_timer(HWND hwnd) {
+    if (g_cleanedUp || !hwnd || !IsWindow(hwnd)) return;
+
+    settings_lock();
+    bool idle_on = g_settings.idle_dim_enabled;
+    int idle_sec = g_settings.idle_dim_timeout_sec;
+    bool sched_on = g_settings.schedules_enabled;
+    bool any_sched = false;
+    if (sched_on) {
+        for (int i = 0; i < g_settings.schedule_count && i < MAX_SCHEDULE_RULES; i++) {
+            if (g_settings.schedules[i].enabled) {
+                any_sched = true;
+                break;
+            }
+        }
+    }
+    settings_unlock();
+
+    if (!idle_on && brightness_is_idle_dimmed()) {
+        brightness_idle_restore();
+    }
+    if (!sched_on || !any_sched) {
+        reset_schedule_cursor();
+    }
+
+    UINT desired = 0;
+    if (!g_sessionLocked && !g_systemSuspended) {
+        if (idle_on) {
+            if (brightness_is_idle_dimmed()) {
+                desired = 1000;
+            } else {
+                DWORD half = ((DWORD)(idle_sec > 0 ? idle_sec : 60) * 1000UL) / 2UL;
+                if (half < 1000UL) half = 1000UL;
+                if (half > 5000UL) half = 5000UL;
+                desired = (UINT)half;
+            }
+        } else if (sched_on && any_sched) {
+            desired = 15000;
+        }
+    }
+
+    if (desired == g_autoTimerMs) return;
+
+    if (desired == 0) {
+        KillTimer(hwnd, IDT_AUTOMATION_TIMER);
+    } else {
+        SetTimer(hwnd, IDT_AUTOMATION_TIMER, desired, NULL);
+    }
+    g_autoTimerMs = desired;
 }
 
 static void CALLBACK win_event_proc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
@@ -200,7 +264,9 @@ static void cleanup_all(HWND hwnd) {
     KillTimer(hwnd, IDT_UPDATE_STARTUP_TIMER);
     KillTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER);
     KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
+    KillTimer(hwnd, IDT_AUTOMATION_TIMER);
     g_engineTimerMs = 0;
+    g_autoTimerMs = 0;
 
     uninstall_shell_hooks(hwnd);
 
@@ -269,6 +335,98 @@ static void reapply_color_effect_if_enabled(void) {
     }
 }
 
+static void run_automation_tick(HWND hwnd) {
+    settings_lock();
+    g_tickSnap.idle_dim_enabled = g_settings.idle_dim_enabled;
+    g_tickSnap.idle_dim_timeout_sec = g_settings.idle_dim_timeout_sec;
+    g_tickSnap.idle_dim_level = g_settings.idle_dim_level;
+    g_tickSnap.schedules_enabled = g_settings.schedules_enabled;
+    g_tickSnap.schedule_count = g_settings.schedule_count;
+    if (g_tickSnap.schedules_enabled && g_tickSnap.schedule_count > 0) {
+        int sc = g_tickSnap.schedule_count;
+        if (sc > MAX_SCHEDULE_RULES) sc = MAX_SCHEDULE_RULES;
+        memcpy(g_tickSnap.schedules, g_settings.schedules, sizeof(BrightnessScheduleRule) * (size_t)sc);
+    }
+    settings_unlock();
+
+    if (g_tickSnap.schedules_enabled && g_tickSnap.schedule_count > 0) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        int cur_min = (int)st.wHour * 60 + (int)st.wMinute;
+        if (g_schedPrevYear == 0) {
+            g_schedPrevYear = (int)st.wYear;
+            g_schedPrevMonth = (int)st.wMonth;
+            g_schedPrevDay = (int)st.wDay;
+            g_schedPrevMin = cur_min - 1;
+        }
+        int matched[MAX_SCHEDULE_RULES];
+        int mcount = brightness_collect_matching_schedules(
+            &g_tickSnap,
+            g_schedPrevYear, g_schedPrevMonth, g_schedPrevDay, g_schedPrevMin,
+            (int)st.wYear, (int)st.wMonth, (int)st.wDay, cur_min,
+            matched, MAX_SCHEDULE_RULES
+        );
+        g_schedPrevYear = (int)st.wYear;
+        g_schedPrevMonth = (int)st.wMonth;
+        g_schedPrevDay = (int)st.wDay;
+        g_schedPrevMin = cur_min;
+
+        for (int k = 0; k < mcount; k++) {
+            const BrightnessScheduleRule *sr = &g_tickSnap.schedules[matched[k]];
+            brightness_apply_schedule_target(sr->target_monitor_id, sr->brightness);
+
+            if (sr->effect_action != SCHED_EFFECT_NONE) {
+                MAGCOLOREFFECT eff;
+                bool apply_fx = false;
+                bool disable_fx = false;
+                settings_lock();
+                if (sr->effect_action == SCHED_EFFECT_OFF) {
+                    if (g_settings.is_negative_enabled) {
+                        g_settings.is_negative_enabled = false;
+                        disable_fx = true;
+                    }
+                } else if (sr->effect_action == SCHED_EFFECT_SET && sr->effect_name[0]) {
+                    settings_copy_str(g_settings.active_color_effect, sizeof(g_settings.active_color_effect), sr->effect_name);
+                    g_settings.is_negative_enabled = true;
+                    mag_get_matrix_for_settings(g_settings.active_color_effect, &g_settings, &eff);
+                    apply_fx = true;
+                }
+                settings_unlock();
+
+                if (apply_fx) {
+                    mag_apply_matrix(&eff);
+                    settings_save_locked(&g_settings);
+                    settings_ui_refresh();
+                } else if (disable_fx) {
+                    mag_restore_default();
+                    settings_save_locked(&g_settings);
+                    settings_ui_refresh();
+                }
+            }
+        }
+    }
+
+    if (g_tickSnap.idle_dim_enabled) {
+        LASTINPUTINFO lii;
+        lii.cbSize = sizeof(lii);
+        if (GetLastInputInfo(&lii)) {
+            DWORD idle_ms = GetTickCount() - lii.dwTime;
+            DWORD thresh_ms = (DWORD)(g_tickSnap.idle_dim_timeout_sec > 0 ? g_tickSnap.idle_dim_timeout_sec : 300) * 1000UL;
+            if (idle_ms >= thresh_ms) {
+                if (!brightness_is_idle_dimmed()) {
+                    brightness_idle_dim(g_tickSnap.idle_dim_level);
+                }
+            } else {
+                if (brightness_is_idle_dimmed()) {
+                    brightness_idle_restore();
+                }
+            }
+        }
+    }
+
+    sync_automation_timer(hwnd);
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     UINT restartMsg = tray_get_taskbar_restart_msg();
     if (restartMsg != 0 && uMsg == restartMsg) {
@@ -309,6 +467,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 if (!updater_has_unnotified_pending()) {
                     KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
                 }
+            } else if (wParam == IDT_AUTOMATION_TIMER) {
+                run_automation_tick(hwnd);
             }
             return 0;
 
@@ -316,6 +476,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             if (g_cleanedUp) return 0;
             taskbar_engine_on_shell_event();
             sync_engine_timer(hwnd);
+            sync_automation_timer(hwnd);
             return 0;
 
         case WM_WTSSESSION_CHANGE:
@@ -323,6 +484,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             if (wParam == WTS_SESSION_LOCK) {
                 g_sessionLocked = true;
                 sync_engine_timer(hwnd);
+                sync_automation_timer(hwnd);
             } else if (wParam == WTS_SESSION_UNLOCK) {
                 g_sessionLocked = false;
                 taskbar_engine_invalidate_cache();
@@ -333,7 +495,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     hotkeys_reload();
                     settings_ui_refresh();
                 }
+                if (brightness_is_idle_dimmed()) {
+                    brightness_idle_restore();
+                }
+                reset_schedule_cursor();
                 sync_engine_timer(hwnd);
+                sync_automation_timer(hwnd);
                 if (updater_has_unnotified_pending()) {
                     updater_flush_pending(hwnd, settings_ui_get_hwnd(), &g_settings);
                     if (!updater_has_unnotified_pending()) KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
@@ -347,6 +514,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 g_systemSuspended = true;
                 g_pendingMonitorRefresh = true;
                 sync_engine_timer(hwnd);
+                sync_automation_timer(hwnd);
             } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
                 bool needRefresh = (g_systemSuspended || g_pendingMonitorRefresh);
                 g_systemSuspended = false;
@@ -360,9 +528,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                         hotkeys_reload();
                         settings_ui_refresh();
                     }
+                    if (brightness_is_idle_dimmed()) {
+                        brightness_idle_restore();
+                    }
                     reapply_color_effect_if_enabled();
                 }
+                reset_schedule_cursor();
                 sync_engine_timer(hwnd);
+                sync_automation_timer(hwnd);
             }
             return TRUE;
 
@@ -381,6 +554,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             if (g_cleanedUp) return 0;
             daemon_log("WndProc: WM_APP_SHOW_SETTINGS");
             settings_ui_show(hwnd);
+            return 0;
+
+        case WM_APP_SHOW_SETTINGS_TAB:
+            if (g_cleanedUp) return 0;
+            daemon_log("WndProc: WM_APP_SHOW_SETTINGS_TAB tab=%d", (int)wParam);
+            settings_ui_show_tab(hwnd, (int)wParam);
             return 0;
 
         case WM_APP_SHOW_FLYOUT:
@@ -449,7 +628,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             brightness_refresh_monitors();
             hotkeys_reload();
             settings_ui_refresh();
+            reset_schedule_cursor();
             sync_engine_timer(hwnd);
+            sync_automation_timer(hwnd);
             return 0;
         }
 
@@ -660,6 +841,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     hotkeys_init(hwnd, &g_settings);
     install_shell_hooks(hwnd);
     sync_engine_timer(hwnd);
+    sync_automation_timer(hwnd);
 
     /* Open Settings on cold start unless launched silently, or if --settings is explicitly passed */
     if (!is_silent || cmdline_has_flag(lpCmdLine, L"--settings")) {

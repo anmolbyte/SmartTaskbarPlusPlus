@@ -235,10 +235,18 @@ void settings_get_default(AppSettings *settings) {
     settings->right_click_action = CLICK_ACTION_OPEN_MENU;
     settings->detection_mode = SCREEN_DETECTION_PRIMARY;
     settings->check_for_updates = true;
+    settings->include_prereleases = false;
     settings->update_frequency = UPDATE_FREQ_DAY;
     strncpy(settings->last_update_check, "0001-01-01T00:00:00", sizeof(settings->last_update_check) - 1);
     settings->skipped_version[0] = '\0';
     settings->use_points_for_brightness = false;
+    settings->link_brightness = false;
+    settings->scale_clamped_brightness = false;
+    settings->idle_dim_enabled = false;
+    settings->idle_dim_timeout_sec = 300;
+    settings->idle_dim_level = 10;
+    settings->schedules_enabled = false;
+    settings->schedule_count = 0;
 }
 
 static INIT_ONCE g_pathInitOnce = INIT_ONCE_STATIC_INIT;
@@ -377,6 +385,13 @@ static bool has_any_known_settings_key(const JsonValue *root) {
         "UpdateFrequency",
         "SkippedVersion",
         "UsePointsForBrightness",
+        "LinkBrightness",
+        "ScaleClampedBrightness",
+        "IdleDimEnabled",
+        "IdleDimTimeoutSec",
+        "IdleDimLevel",
+        "SchedulesEnabled",
+        "BrightnessSchedules",
         "BrightnessShortcuts",
         "CustomColorMatrices",
         "KnownMonitors",
@@ -499,6 +514,7 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
     }
 
     settings->check_for_updates = json_get_bool_member(root, "CheckForUpdates", true);
+    settings->include_prereleases = json_get_bool_member(root, "IncludePrereleases", false);
 
     /* UpdateFrequency */
     JsonValue *v_uf = json_object_get(root, "UpdateFrequency");
@@ -520,6 +536,70 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
     safe_copy_str(settings->skipped_version, sizeof(settings->skipped_version), skip);
 
     settings->use_points_for_brightness = json_get_bool_member(root, "UsePointsForBrightness", false);
+    settings->link_brightness = json_get_bool_member(root, "LinkBrightness", false);
+    settings->scale_clamped_brightness = json_get_bool_member(root, "ScaleClampedBrightness", false);
+
+    settings->idle_dim_enabled = json_get_bool_member(root, "IdleDimEnabled", false);
+    settings->idle_dim_timeout_sec = json_as_int(json_object_get(root, "IdleDimTimeoutSec"), 300);
+    if (settings->idle_dim_timeout_sec < 10) settings->idle_dim_timeout_sec = 10;
+    if (settings->idle_dim_timeout_sec > 86400) settings->idle_dim_timeout_sec = 86400;
+    settings->idle_dim_level = json_as_int(json_object_get(root, "IdleDimLevel"), 10);
+    if (settings->idle_dim_level < 0) settings->idle_dim_level = 0;
+    if (settings->idle_dim_level > 100) settings->idle_dim_level = 100;
+
+    settings->schedules_enabled = json_get_bool_member(root, "SchedulesEnabled", false);
+    JsonValue *v_sched = json_object_get(root, "BrightnessSchedules");
+    if (v_sched && v_sched->type == JSON_ARRAY) {
+        for (size_t i = 0; i < v_sched->u.arr.count && settings->schedule_count < MAX_SCHEDULE_RULES; i++) {
+            JsonValue *item = v_sched->u.arr.items[i];
+            if (!item || item->type != JSON_OBJECT) continue;
+
+            BrightnessScheduleRule *sr = &settings->schedules[settings->schedule_count];
+            memset(sr, 0, sizeof(*sr));
+
+            const char *sid = json_get_string_member(item, "Id", "");
+            if (*sid) safe_copy_str(sr->id, sizeof(sr->id), sid);
+            else settings_generate_guid(sr->id, sizeof(sr->id));
+            for (int k = 0; k < settings->schedule_count; k++) {
+                if (strcmp(settings->schedules[k].id, sr->id) == 0) {
+                    settings_generate_guid(sr->id, sizeof(sr->id));
+                    break;
+                }
+            }
+
+            sr->enabled = json_as_bool(json_object_get(item, "Enabled"), true);
+            sr->hour = json_as_int(json_object_get(item, "Hour"), 22);
+            if (sr->hour < 0) sr->hour = 0;
+            if (sr->hour > 23) sr->hour = 23;
+            sr->minute = json_as_int(json_object_get(item, "Minute"), 0);
+            if (sr->minute < 0) sr->minute = 0;
+            if (sr->minute > 59) sr->minute = 59;
+            sr->brightness = json_as_int(json_object_get(item, "Brightness"), 50);
+            if (sr->brightness < 0) sr->brightness = 0;
+            if (sr->brightness > 100) sr->brightness = 100;
+
+            safe_copy_str(sr->target_monitor_id, sizeof(sr->target_monitor_id),
+                          json_get_string_member(item, "TargetMonitorId", "ALL"));
+            if (!sr->target_monitor_id[0]) safe_copy_str(sr->target_monitor_id, sizeof(sr->target_monitor_id), "ALL");
+
+            JsonValue *vea = json_object_get(item, "EffectAction");
+            sr->effect_action = SCHED_EFFECT_NONE;
+            if (vea && vea->type == JSON_STRING) {
+                if (_stricmp(vea->u.str_val, "Off") == 0 || strcmp(vea->u.str_val, "1") == 0) sr->effect_action = SCHED_EFFECT_OFF;
+                else if (_stricmp(vea->u.str_val, "Set") == 0 || strcmp(vea->u.str_val, "2") == 0) sr->effect_action = SCHED_EFFECT_SET;
+            } else if (vea && vea->type == JSON_NUMBER) {
+                int ev = json_as_int(vea, 0);
+                if (ev >= 0 && ev <= 2) sr->effect_action = (ScheduleEffectAction)ev;
+            }
+
+            safe_copy_str(sr->effect_name, sizeof(sr->effect_name),
+                          json_get_string_member(item, "EffectName", ""));
+            if (sr->effect_action == SCHED_EFFECT_SET && !sr->effect_name[0]) {
+                safe_copy_str(sr->effect_name, sizeof(sr->effect_name), "Negative");
+            }
+            settings->schedule_count++;
+        }
+    }
 
     /* CustomColorMatrices */
     JsonValue *v_cm = json_object_get(root, "CustomColorMatrices");
@@ -587,9 +667,10 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
                 if (_stricmp(fs, "Contrast") == 0 || strcmp(fs, "1") == 0) r->feature = DDC_FEATURE_CONTRAST;
                 else if (_stricmp(fs, "Volume") == 0 || _stricmp(fs, "SpeakerVolume") == 0 || strcmp(fs, "2") == 0) r->feature = DDC_FEATURE_VOLUME;
                 else if (_stricmp(fs, "PowerMode") == 0 || _stricmp(fs, "Power") == 0 || strcmp(fs, "3") == 0) r->feature = DDC_FEATURE_POWER_MODE;
+                else if (_stricmp(fs, "InputSource") == 0 || _stricmp(fs, "Input") == 0 || strcmp(fs, "4") == 0) r->feature = DDC_FEATURE_INPUT_SOURCE;
             } else if (vf && vf->type == JSON_NUMBER) {
                 int fv = json_as_int(vf, -1);
-                if (fv >= 0 && fv <= 3) r->feature = (DdcFeatureType)fv;
+                if (fv >= 0 && fv <= 4) r->feature = (DdcFeatureType)fv;
             }
 
             JsonValue *va = json_object_get(item, "Action");
@@ -619,6 +700,26 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
                     r->value = json_as_int(vv, 4);
                 }
                 if (r->value < 1 || r->value > 5) r->value = 4;
+            } else if (r->feature == DDC_FEATURE_INPUT_SOURCE) {
+                r->action = SHORTCUT_SET_TO;
+                JsonValue *vv = json_object_get(item, "Value");
+                if (vv && vv->type == JSON_STRING && vv->u.str_val) {
+                    const char *is = vv->u.str_val;
+                    if (_stricmp(is, "VGA1") == 0) r->value = 0x01;
+                    else if (_stricmp(is, "VGA2") == 0) r->value = 0x02;
+                    else if (_stricmp(is, "DVI1") == 0) r->value = 0x03;
+                    else if (_stricmp(is, "DVI2") == 0) r->value = 0x04;
+                    else if (_stricmp(is, "DP1") == 0) r->value = 0x0F;
+                    else if (_stricmp(is, "DP2") == 0) r->value = 0x10;
+                    else if (_stricmp(is, "HDMI1") == 0) r->value = 0x11;
+                    else if (_stricmp(is, "HDMI2") == 0) r->value = 0x12;
+                    else if (_stricmp(is, "HDMI3") == 0) r->value = 0x13;
+                    else if (_stricmp(is, "USBC") == 0) r->value = 0x1B;
+                    else r->value = (int)strtol(is, NULL, 0);
+                } else {
+                    r->value = json_as_int(vv, 0x0F);
+                }
+                if (r->value < 1 || r->value > 255) r->value = 0x0F;
             } else {
                 if (r->action == SHORTCUT_TOGGLE) r->action = SHORTCUT_SET_TO;
                 r->value = json_as_int(json_object_get(item, "Value"), 5);
@@ -684,6 +785,15 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
             m->is_internal = json_as_bool(json_object_get(item, "IsInternal"), false);
             double cdiag = json_get_number_member(item, "CustomDiagonalInches", 0.0);
             m->custom_diagonal_inches = (isfinite(cdiag) && cdiag >= 1.0 && cdiag <= 200.0) ? cdiag : 0.0;
+            int cmin = json_as_int(json_object_get(item, "MinBrightness"), 0);
+            int cmax = json_as_int(json_object_get(item, "MaxBrightness"), 100);
+            if (cmin < 0) cmin = 0;
+            if (cmin > 100) cmin = 100;
+            if (cmax < 0) cmax = 0;
+            if (cmax > 100) cmax = 100;
+            if (cmin > cmax) { int tmp = cmin; cmin = cmax; cmax = tmp; }
+            m->clamp_min = cmin;
+            m->clamp_max = cmax;
             safe_copy_str(m->first_seen, sizeof(m->first_seen), json_get_string_member(item, "FirstSeen", ""));
             safe_copy_str(m->last_seen, sizeof(m->last_seen), json_get_string_member(item, "LastSeen", ""));
             const char *disp = json_get_string_member(item, "DisplayName", "");
@@ -720,6 +830,8 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
                 memset(m, 0, sizeof(KnownMonitorEntry));
                 safe_copy_str(m->hardware_id, sizeof(m->hardware_id), hw);
                 m->is_internal = (_strnicmp(hw, "WMI_", 4) == 0);
+                m->clamp_min = 0;
+                m->clamp_max = 100;
                 safe_copy_str(m->system_model_name, sizeof(m->system_model_name), nick);
                 safe_copy_str(m->nickname, sizeof(m->nickname), nick);
                 safe_copy_str(m->display_name, sizeof(m->display_name), nick);
@@ -772,6 +884,7 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
     ok = ok && json_set_owned(root, "LargeScreenDetectionMode",
                               json_new_string(settings->detection_mode == SCREEN_DETECTION_ANY ? "AnyMonitor" : "PrimaryOnly"));
     ok = ok && json_set_owned(root, "CheckForUpdates", json_new_bool(settings->check_for_updates));
+    ok = ok && json_set_owned(root, "IncludePrereleases", json_new_bool(settings->include_prereleases));
 
     const char *uf_str = "Day";
     switch (settings->update_frequency) {
@@ -854,10 +967,11 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
 
         const char *feat_s = "Brightness";
         switch (r->feature) {
-            case DDC_FEATURE_CONTRAST:   feat_s = "Contrast"; break;
-            case DDC_FEATURE_VOLUME:     feat_s = "Volume"; break;
-            case DDC_FEATURE_POWER_MODE: feat_s = "PowerMode"; break;
-            default:                     feat_s = "Brightness"; break;
+            case DDC_FEATURE_CONTRAST:     feat_s = "Contrast"; break;
+            case DDC_FEATURE_VOLUME:       feat_s = "Volume"; break;
+            case DDC_FEATURE_POWER_MODE:   feat_s = "PowerMode"; break;
+            case DDC_FEATURE_INPUT_SOURCE: feat_s = "InputSource"; break;
+            default:                       feat_s = "Brightness"; break;
         }
         const char *act_s = "Increase";
         if (r->action == SHORTCUT_DECREASE) act_s = "Decrease";
@@ -911,6 +1025,8 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
                    json_set_owned(mo, "Nickname", json_new_string(m->nickname)) &&
                    json_set_owned(mo, "IsInternal", json_new_bool(m->is_internal)) &&
                    json_set_owned(mo, "CustomDiagonalInches", json_new_number(m->custom_diagonal_inches)) &&
+                   json_set_owned(mo, "MinBrightness", json_new_number((double)m->clamp_min)) &&
+                   json_set_owned(mo, "MaxBrightness", json_new_number((double)m->clamp_max)) &&
                    json_set_owned(mo, "FirstSeen", json_new_string(m->first_seen)) &&
                    json_set_owned(mo, "LastSeen", json_new_string(m->last_seen)) &&
                    json_set_owned(mo, "DisplayName", json_new_string(m->nickname[0] ? m->nickname : m->system_model_name));
@@ -935,7 +1051,36 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
     }
     if (!json_set_owned(root, "KnownMonitors", arr_km)) { json_free(root); return NULL; }
 
-    if (!json_set_owned(root, "UsePointsForBrightness", json_new_bool(settings->use_points_for_brightness))) {
+    /* BrightnessSchedules */
+    JsonValue *arr_sched = json_new_array();
+    if (!arr_sched) { json_free(root); return NULL; }
+    for (int i = 0; i < settings->schedule_count && i < MAX_SCHEDULE_RULES; i++) {
+        const BrightnessScheduleRule *sr = &settings->schedules[i];
+        JsonValue *so = json_new_object();
+        if (!so) { json_free(arr_sched); json_free(root); return NULL; }
+        const char *ea_s = "None";
+        if (sr->effect_action == SCHED_EFFECT_OFF) ea_s = "Off";
+        else if (sr->effect_action == SCHED_EFFECT_SET) ea_s = "Set";
+        bool sok = json_set_owned(so, "Id", json_new_string(sr->id)) &&
+                   json_set_owned(so, "Enabled", json_new_bool(sr->enabled)) &&
+                   json_set_owned(so, "Hour", json_new_number((double)sr->hour)) &&
+                   json_set_owned(so, "Minute", json_new_number((double)sr->minute)) &&
+                   json_set_owned(so, "Brightness", json_new_number((double)sr->brightness)) &&
+                   json_set_owned(so, "TargetMonitorId", json_new_string(sr->target_monitor_id[0] ? sr->target_monitor_id : "ALL")) &&
+                   json_set_owned(so, "EffectAction", json_new_string(ea_s)) &&
+                   json_set_owned(so, "EffectName", json_new_string(sr->effect_name));
+        if (!sok) { json_free(so); json_free(arr_sched); json_free(root); return NULL; }
+        if (!json_append_owned(arr_sched, so)) { json_free(arr_sched); json_free(root); return NULL; }
+    }
+    if (!json_set_owned(root, "BrightnessSchedules", arr_sched)) { json_free(root); return NULL; }
+
+    if (!json_set_owned(root, "UsePointsForBrightness", json_new_bool(settings->use_points_for_brightness)) ||
+        !json_set_owned(root, "LinkBrightness", json_new_bool(settings->link_brightness)) ||
+        !json_set_owned(root, "ScaleClampedBrightness", json_new_bool(settings->scale_clamped_brightness)) ||
+        !json_set_owned(root, "IdleDimEnabled", json_new_bool(settings->idle_dim_enabled)) ||
+        !json_set_owned(root, "IdleDimTimeoutSec", json_new_number((double)settings->idle_dim_timeout_sec)) ||
+        !json_set_owned(root, "IdleDimLevel", json_new_number((double)settings->idle_dim_level)) ||
+        !json_set_owned(root, "SchedulesEnabled", json_new_bool(settings->schedules_enabled))) {
         json_free(root);
         return NULL;
     }

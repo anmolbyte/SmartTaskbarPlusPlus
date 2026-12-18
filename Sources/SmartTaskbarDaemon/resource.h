@@ -10,6 +10,13 @@
 #define IDM_EXIT                        2004
 #define IDM_ADJUST_BRIGHTNESS           2005
 #define IDM_SCREEN_EFFECTS_SUBMENU      2006
+#define IDM_LINK_BRIGHTNESS             2007
+
+// Per-monitor flyout submenu commands
+#define IDM_MON_INPUT_BASE              2300
+#define IDM_MON_POWER_OFF               2340
+#define IDM_MON_POWER_ON                2341
+#define IDM_MON_SETTINGS                2342
 
 // Screen effect toggle
 #define IDM_EFFECT_TOGGLE               2100
@@ -38,3 +45,4 @@
 #define WM_APP_UPDATE_RESULT            (WM_APP + 6)
 #define WM_APP_SYNC_TIMER               (WM_APP + 7)
 #define WM_APP_UPDATE_BALLOON_CLICK     (WM_APP + 8)
+#define WM_APP_SHOW_SETTINGS_TAB        (WM_APP + 9)
