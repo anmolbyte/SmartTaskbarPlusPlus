@@ -26,6 +26,8 @@
 #define MAX_KNOWN_MONITORS 32
 #define MAX_CUSTOM_MATRICES 16
 #define MAX_SCHEDULE_RULES 16
+#define MAX_PAUSE_APPS 32
+#define MAX_TASKBAR_FILTER_APPS 32
 
 typedef enum {
     AUTO_MODE_NONE = 0,
@@ -124,11 +126,33 @@ typedef struct {
     AutoModeType auto_mode;
     bool show_taskbar_when_exit;
     bool hide_taskbar_when_fullscreen;
+    bool per_monitor_autohide;
+    int taskbar_filter_mode;      /* 0 = Off, 1 = Blacklist (ignore), 2 = Whitelist (only react) */
+    char taskbar_filter_apps[MAX_TASKBAR_FILTER_APPS][64];
+    int taskbar_filter_count;
     bool start_on_login;
     double large_screen_threshold;
     bool disable_large_screen_override;
     bool is_negative_enabled;
     char active_color_effect[64];
+    bool color_temp_enabled;
+    int color_temp_kelvin;        /* 1900..6500, default 6500 */
+    bool smooth_transitions;      /* Animate color effect / temp changes */
+
+    char pause_apps[MAX_PAUSE_APPS][64];
+    int pause_app_count;
+
+    bool solar_enabled;
+    double solar_latitude;        /* -90..90 */
+    double solar_longitude;       /* -180..180 */
+    int solar_day_brightness;     /* 0..100 */
+    int solar_night_brightness;   /* 0..100 */
+    int solar_day_kelvin;         /* 1900..6500 */
+    int solar_night_kelvin;       /* 1900..6500 */
+    int solar_transition_min;     /* 0..180 */
+    bool solar_control_brightness;
+    bool solar_control_kelvin;
+
     TrayClickAction click_action;
     TrayClickAction right_click_action;
     LargeScreenDetectionMode detection_mode;

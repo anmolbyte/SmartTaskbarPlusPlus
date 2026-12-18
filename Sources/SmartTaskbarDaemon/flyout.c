@@ -645,8 +645,9 @@ static void execute_menu_command(UINT cmd) {
                 }
                 settings_unlock();
 
-                if (enabled) mag_apply_matrix(&eff);
-                else mag_restore_default();
+                if (g_hDaemonWnd) {
+                    PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
+                }
 
                 settings_save_locked(g_settings);
                 settings_ui_refresh();
@@ -687,7 +688,7 @@ static void execute_menu_command(UINT cmd) {
                 settings_unlock();
 
                 if (valid) {
-                    mag_apply_matrix(&eff);
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
                     settings_save_locked(g_settings);
                     settings_ui_refresh();
                 }
@@ -706,7 +707,7 @@ static void execute_menu_command(UINT cmd) {
                     mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &eff);
                     settings_unlock();
 
-                    mag_apply_matrix(&eff);
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
                     settings_save_locked(g_settings);
                     settings_ui_refresh();
                     break;

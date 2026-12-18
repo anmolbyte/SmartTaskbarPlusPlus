@@ -2645,3 +2645,90 @@ int brightness_collect_matching_schedules(const AppSettings *settings,
     }
     return count;
 }
+
+static int solar_day_of_year(int y, int m, int d) {
+    static const int mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    bool leap = ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0));
+    int doy = d;
+    for (int i = 0; i < m - 1 && i < 12; i++) {
+        doy += mdays[i];
+        if (i == 1 && leap) doy += 1;
+    }
+    return doy;
+}
+
+bool solar_calc_sunrise_sunset(int year, int month, int day,
+                               double lat_deg, double lon_deg,
+                               int tz_offset_min,
+                               int *out_sunrise_min, int *out_sunset_min) {
+    if (!out_sunrise_min || !out_sunset_min) return false;
+    if (!isfinite(lat_deg) || !isfinite(lon_deg)) return false;
+    if (lat_deg < -89.9) lat_deg = -89.9;
+    if (lat_deg > 89.9) lat_deg = 89.9;
+    if (lon_deg < -180.0 || lon_deg > 180.0) return false;
+
+    const double PI = 3.14159265358979323846;
+    const double DEG2RAD = PI / 180.0;
+    const double RAD2DEG = 180.0 / PI;
+    const double zenith = 90.833; /* Official sunrise/sunset including atmospheric refraction */
+
+    int doy = solar_day_of_year(year, month, day);
+    double gamma = (2.0 * PI / 365.0) * (double)(doy - 1);
+
+    /* Equation of time (minutes) and solar declination (radians) */
+    double eqtime = 229.18 * (0.000075
+                              + 0.001868 * cos(gamma)
+                              - 0.032077 * sin(gamma)
+                              - 0.014615 * cos(2.0 * gamma)
+                              - 0.040849 * sin(2.0 * gamma));
+    double decl = 0.006918
+                  - 0.399912 * cos(gamma)
+                  + 0.070257 * sin(gamma)
+                  - 0.006758 * cos(2.0 * gamma)
+                  + 0.000907 * sin(2.0 * gamma)
+                  - 0.002697 * cos(3.0 * gamma)
+                  + 0.001480 * sin(3.0 * gamma);
+
+    double lat_rad = lat_deg * DEG2RAD;
+    double cos_ha = (cos(zenith * DEG2RAD) / (cos(lat_rad) * cos(decl))) - (tan(lat_rad) * tan(decl));
+    if (cos_ha > 1.0 || cos_ha < -1.0) {
+        return false; /* Polar night or midnight sun */
+    }
+
+    double ha_deg = acos(cos_ha) * RAD2DEG;
+    double sunrise_utc = 720.0 - 4.0 * (lon_deg + ha_deg) - eqtime;
+    double sunset_utc  = 720.0 - 4.0 * (lon_deg - ha_deg) - eqtime;
+
+    int sr = (int)lround(sunrise_utc + (double)tz_offset_min);
+    int ss = (int)lround(sunset_utc  + (double)tz_offset_min);
+    while (sr < 0) sr += 1440;
+    while (sr >= 1440) sr -= 1440;
+    while (ss < 0) ss += 1440;
+    while (ss >= 1440) ss -= 1440;
+
+    *out_sunrise_min = sr;
+    *out_sunset_min = ss;
+    return true;
+}
+
+double solar_compute_night_factor(int cur_min, int sunrise_min, int sunset_min, int transition_min) {
+    if (transition_min < 0) transition_min = 0;
+    while (cur_min < 0) cur_min += 1440;
+    cur_min %= 1440;
+
+    int day_start = sunrise_min;
+    int day_full = sunrise_min + transition_min;
+    int night_start = sunset_min;
+    int night_full = sunset_min + transition_min;
+
+    if (cur_min >= day_full && cur_min < night_start) {
+        return 0.0; /* Full day */
+    }
+    if (transition_min > 0 && cur_min >= night_start && cur_min < night_full) {
+        return (double)(cur_min - night_start) / (double)transition_min;
+    }
+    if (transition_min > 0 && cur_min >= day_start && cur_min < day_full) {
+        return 1.0 - ((double)(cur_min - day_start) / (double)transition_min);
+    }
+    return 1.0; /* Full night */
+}

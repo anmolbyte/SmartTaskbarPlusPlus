@@ -4,7 +4,9 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <math.h>
+#include "json_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +35,8 @@ void daemon_log(const char *fmt, ...);
 #define IDT_MON_CLAMP_SAVE  105
 #define IDT_IDLE_SAVE       106
 #define IDT_SCHED_SAVE      107
+#define IDT_SOLAR_SAVE      108
+#define IDT_CLR_TEMP_SAVE   109
 
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER     0x1501
@@ -53,6 +57,12 @@ void daemon_log(const char *fmt, ...);
 #define IDC_GEN_DETECT_COMBO     1009
 #define IDC_GEN_THRESH_DETECTED  1010
 #define IDC_GEN_RIGHT_CLICK_COMBO 1011
+#define IDC_GEN_PER_MON           1012
+#define IDC_GEN_FILTER_MODE       1013
+#define IDC_GEN_FILTER_LIST       1014
+#define IDC_GEN_FILTER_EDIT       1015
+#define IDC_GEN_FILTER_ADD        1016
+#define IDC_GEN_FILTER_REMOVE     1017
 
 #define IDC_CLR_ENABLE           2001
 #define IDC_CLR_THEME_LIST       2002
@@ -62,7 +72,33 @@ void daemon_log(const char *fmt, ...);
 #define IDC_CLR_MAT_NAME         2006
 #define IDC_CLR_MAT_SAVE         2007
 #define IDC_CLR_MAT_RESET        2008
+#define IDC_CLR_TEMP_ENABLE      2009
+#define IDC_CLR_TEMP_SLIDER      2010
+#define IDC_CLR_TEMP_LABEL       2011
+#define IDC_CLR_SMOOTH           2012
+#define IDC_CLR_PAUSE_LIST       2013
+#define IDC_CLR_PAUSE_EDIT       2014
+#define IDC_CLR_PAUSE_ADD        2015
+#define IDC_CLR_PAUSE_REMOVE     2016
 #define IDC_CLR_CELL_BASE        2100
+
+#define IDC_SOL_ENABLE           8001
+#define IDC_SOL_LAT_EDIT         8002
+#define IDC_SOL_LON_EDIT         8003
+#define IDC_SOL_DETECT_BTN       8004
+#define IDC_SOL_TIMES_LABEL      8005
+#define IDC_SOL_CTRL_BRI         8006
+#define IDC_SOL_DAY_BRI_SLIDER   8007
+#define IDC_SOL_DAY_BRI_LABEL    8008
+#define IDC_SOL_NIGHT_BRI_SLIDER 8009
+#define IDC_SOL_NIGHT_BRI_LABEL  8010
+#define IDC_SOL_CTRL_K           8011
+#define IDC_SOL_DAY_K_SLIDER     8012
+#define IDC_SOL_DAY_K_LABEL      8013
+#define IDC_SOL_NIGHT_K_SLIDER   8014
+#define IDC_SOL_NIGHT_K_LABEL    8015
+#define IDC_SOL_TRANS_EDIT       8016
+#define IDC_SOL_TRANS_UD         8017
 
 #define IDC_BRI_UNIT_COMBO       3001
 #define IDC_BRI_ADD_HOTKEY       3002
@@ -121,7 +157,7 @@ void daemon_log(const char *fmt, ...);
 #define IDC_IMP_STATUS           6005
 #define IDC_IMP_PATH_EDIT        6006
 
-#define NUM_SETTINGS_TABS        5
+#define NUM_SETTINGS_TABS        6
 
 typedef struct {
     char hardware_id[128];
@@ -187,6 +223,7 @@ static const wchar_t * const g_tabTitles[NUM_SETTINGS_TABS] = {
     L"Color Effects",
     L"Displays",
     L"Schedules & Idle",
+    L"Location",
     L"Updates & Backup"
 };
 
@@ -212,6 +249,8 @@ static bool g_dirtyMonSize = false;
 static bool g_dirtyMonClamp = false;
 static bool g_dirtyIdle = false;
 static bool g_dirtySched = false;
+static bool g_dirtySolar = false;
+static bool g_dirtyClrTemp = false;
 
 /* GDI resources created when settings open and freed on close */
 static HFONT g_fRegular = NULL;
@@ -294,6 +333,12 @@ static HWND g_hFullscreenCheck = NULL;
 static HWND g_hShowExitCheck = NULL;
 static HWND g_hStartupCheck = NULL;
 static HWND g_hDisableLargeCheck = NULL;
+static HWND g_hPerMonCheck = NULL;
+static HWND g_hGenFilterModeCombo = NULL;
+static HWND g_hGenFilterList = NULL;
+static HWND g_hGenFilterEdit = NULL;
+static HWND g_hGenFilterAddBtn = NULL;
+static HWND g_hGenFilterRemoveBtn = NULL;
 static HWND g_hClickCombo = NULL;
 static HWND g_hRightClickCombo = NULL;
 static HWND g_hThreshLabel = NULL;
@@ -302,7 +347,31 @@ static int  g_threshStatusKind = 0; /* 0=disabled/neutral, 1=active keep shown, 
 static HWND g_hThreshSlider = NULL;
 static HWND g_hDetectCombo = NULL;
 static HWND g_hClrEnableCheck = NULL;
+static HWND g_hClrTempCheck = NULL;
+static HWND g_hClrTempSlider = NULL;
+static HWND g_hClrTempLabel = NULL;
+static HWND g_hClrSmoothCheck = NULL;
+static HWND g_hClrPauseList = NULL;
+static HWND g_hClrPauseEdit = NULL;
 static HWND g_hClrThemeList = NULL;
+static HWND g_hSolEnableCheck = NULL;
+static HWND g_hSolLatEdit = NULL;
+static HWND g_hSolLonEdit = NULL;
+static HWND g_hSolDetectBtn = NULL;
+static HWND g_hSolTimesLabel = NULL;
+static HWND g_hSolCtrlBriCheck = NULL;
+static HWND g_hSolDayBriSlider = NULL;
+static HWND g_hSolDayBriLabel = NULL;
+static HWND g_hSolNightBriSlider = NULL;
+static HWND g_hSolNightBriLabel = NULL;
+static HWND g_hSolCtrlKCheck = NULL;
+static HWND g_hSolDayKSlider = NULL;
+static HWND g_hSolDayKLabel = NULL;
+static HWND g_hSolNightKSlider = NULL;
+static HWND g_hSolNightKLabel = NULL;
+static HWND g_hSolTransEdit = NULL;
+static HWND g_hSolTransUd = NULL;
+static volatile LONG g_solDetecting = 0;
 static HWND g_hClrNewBtn = NULL;
 static HWND g_hClrCloneBtn = NULL;
 static HWND g_hClrDelBtn = NULL;
@@ -782,6 +851,7 @@ static void save_pending_monitor_clamps(bool normalize_ui);
 static void save_pending_nicknames_and_sync_combos(void);
 static void save_pending_idle_settings(bool normalize_ui);
 static void save_pending_schedule_edits(bool normalize_ui);
+static void save_pending_solar_settings(bool normalize_ui);
 
 static void flush_dirty_page_edits(void) {
     if (g_dirtyThreshold) {
@@ -863,6 +933,21 @@ static void flush_dirty_page_edits(void) {
             save_pending_schedule_edits(true);
         }
     }
+    if (g_dirtySolar) {
+        g_dirtySolar = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_SOLAR_SAVE);
+        if (g_hSolLatEdit && IsWindow(g_hSolLatEdit)) {
+            save_pending_solar_settings(true);
+        }
+    }
+    if (g_dirtyClrTemp) {
+        g_dirtyClrTemp = false;
+        if (g_hPageWnd) KillTimer(g_hPageWnd, IDT_CLR_TEMP_SAVE);
+        if (g_settings) {
+            settings_save_locked_snapshot();
+            if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 0);
+        }
+    }
 }
 
 static void destroy_all_page_children(void) {
@@ -873,6 +958,8 @@ static void destroy_all_page_children(void) {
     g_dirtyHkVal = false;
     g_dirtyIdle = false;
     g_dirtySched = false;
+    g_dirtySolar = false;
+    g_dirtyClrTemp = false;
 
     if (g_hPageWnd) {
         KillTimer(g_hPageWnd, IDT_THRESHOLD_SAVE);
@@ -882,6 +969,8 @@ static void destroy_all_page_children(void) {
         KillTimer(g_hPageWnd, IDT_MON_CLAMP_SAVE);
         KillTimer(g_hPageWnd, IDT_IDLE_SAVE);
         KillTimer(g_hPageWnd, IDT_SCHED_SAVE);
+        KillTimer(g_hPageWnd, IDT_SOLAR_SAVE);
+        KillTimer(g_hPageWnd, IDT_CLR_TEMP_SAVE);
     }
 
     bool prevSuppress = g_suppressEvents;
@@ -906,6 +995,12 @@ static void destroy_all_page_children(void) {
     g_hShowExitCheck = NULL;
     g_hStartupCheck = NULL;
     g_hDisableLargeCheck = NULL;
+    g_hPerMonCheck = NULL;
+    g_hGenFilterModeCombo = NULL;
+    g_hGenFilterList = NULL;
+    g_hGenFilterEdit = NULL;
+    g_hGenFilterAddBtn = NULL;
+    g_hGenFilterRemoveBtn = NULL;
     g_hClickCombo = NULL;
     g_hRightClickCombo = NULL;
     g_hThreshLabel = NULL;
@@ -914,7 +1009,30 @@ static void destroy_all_page_children(void) {
     g_hThreshSlider = NULL;
     g_hDetectCombo = NULL;
     g_hClrEnableCheck = NULL;
+    g_hClrTempCheck = NULL;
+    g_hClrTempSlider = NULL;
+    g_hClrTempLabel = NULL;
+    g_hClrSmoothCheck = NULL;
+    g_hClrPauseList = NULL;
+    g_hClrPauseEdit = NULL;
     g_hClrThemeList = NULL;
+    g_hSolEnableCheck = NULL;
+    g_hSolLatEdit = NULL;
+    g_hSolLonEdit = NULL;
+    g_hSolDetectBtn = NULL;
+    g_hSolTimesLabel = NULL;
+    g_hSolCtrlBriCheck = NULL;
+    g_hSolDayBriSlider = NULL;
+    g_hSolDayBriLabel = NULL;
+    g_hSolNightBriSlider = NULL;
+    g_hSolNightBriLabel = NULL;
+    g_hSolCtrlKCheck = NULL;
+    g_hSolDayKSlider = NULL;
+    g_hSolDayKLabel = NULL;
+    g_hSolNightKSlider = NULL;
+    g_hSolNightKLabel = NULL;
+    g_hSolTransEdit = NULL;
+    g_hSolTransUd = NULL;
     g_hClrNewBtn = NULL;
     g_hClrCloneBtn = NULL;
     g_hClrDelBtn = NULL;
@@ -1127,6 +1245,11 @@ static void build_general_page(int pageW) {
                                      ps->auto_mode == AUTO_MODE_AUTO);
     y += ui_dip(28, g_dpi);
 
+    g_hPerMonCheck = make_checkbox(g_hPageWnd, L"Per-monitor taskbar auto-hide (hide only on monitors with intersecting windows)",
+                                   padX + ui_dip(18, g_dpi), y, colW - ui_dip(18, g_dpi), ui_dip(24, g_dpi), IDC_GEN_PER_MON,
+                                   ps->per_monitor_autohide);
+    y += ui_dip(28, g_dpi);
+
     g_hFullscreenCheck = make_checkbox(g_hPageWnd, L"Hide taskbar when fullscreen",
                                        padX, y, colW, ui_dip(24, g_dpi), IDC_GEN_FULLSCREEN,
                                        ps->hide_taskbar_when_fullscreen);
@@ -1216,7 +1339,57 @@ static void build_general_page(int pageW) {
     SendMessageW(g_hDetectCombo, CB_ADDSTRING, 0, (LPARAM)L"Primary Monitor Only");
     SendMessageW(g_hDetectCombo, CB_ADDSTRING, 0, (LPARAM)L"Any Monitor (Highest)");
     SendMessageW(g_hDetectCombo, CB_SETCURSEL, (WPARAM)(ps->detection_mode == SCREEN_DETECTION_ANY ? 1 : 0), 0);
-    y += ui_dip(52, g_dpi);
+    y += ui_dip(48, g_dpi);
+
+    make_label(g_hPageWnd, L"Taskbar Window Filter (Auto Mode)", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(28, g_dpi);
+    make_label(g_hPageWnd,
+               L"Filter by executable name (e.g. rainmeter.exe) or Win32 class name (e.g. RainmeterMeterWindow).",
+               padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(24, g_dpi);
+
+    g_hGenFilterModeCombo = make_combo(g_hPageWnd, padX, y, ui_dip(300, g_dpi), ui_dip(140, g_dpi),
+                                       IDC_GEN_FILTER_MODE, g_fRegular, WS_VSCROLL);
+    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Disabled (all windows)");
+    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Blacklist (ignore listed)");
+    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Whitelist (only react to listed)");
+    SendMessageW(g_hGenFilterModeCombo, CB_SETCURSEL, (WPARAM)ps->taskbar_filter_mode, 0);
+    y += ui_dip(34, g_dpi);
+
+    int fListW = ui_dip(300, g_dpi);
+    g_hGenFilterList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                                       padX, y, fListW, ui_dip(82, g_dpi),
+                                       g_hPageWnd, (HMENU)IDC_GEN_FILTER_LIST, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterList, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
+    for (int i = 0; i < ps->taskbar_filter_count && i < MAX_TASKBAR_FILTER_APPS; i++) {
+        if (!ps->taskbar_filter_apps[i][0]) continue;
+        wchar_t wname[64] = L"";
+        utf8_to_wide(ps->taskbar_filter_apps[i], wname, 64);
+        SendMessageW(g_hGenFilterList, LB_ADDSTRING, 0, (LPARAM)wname);
+    }
+    int fCtrlX = padX + fListW + ui_dip(10, g_dpi);
+    g_hGenFilterEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                       fCtrlX, y, ui_dip(170, g_dpi), ui_dip(26, g_dpi),
+                                       g_hPageWnd, (HMENU)IDC_GEN_FILTER_EDIT, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterEdit, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
+    g_hGenFilterAddBtn = CreateWindowExW(0, L"BUTTON", L"Add",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                         fCtrlX, y + ui_dip(32, g_dpi), ui_dip(80, g_dpi), ui_dip(26, g_dpi),
+                                         g_hPageWnd, (HMENU)IDC_GEN_FILTER_ADD, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterAddBtn, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
+    g_hGenFilterRemoveBtn = CreateWindowExW(0, L"BUTTON", L"Remove",
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                            fCtrlX + ui_dip(88, g_dpi), y + ui_dip(32, g_dpi), ui_dip(82, g_dpi), ui_dip(26, g_dpi),
+                                            g_hPageWnd, (HMENU)IDC_GEN_FILTER_REMOVE, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterRemoveBtn, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
+    BOOL fEn = (ps->taskbar_filter_mode != 0) ? TRUE : FALSE;
+    EnableWindow(g_hGenFilterList, fEn);
+    EnableWindow(g_hGenFilterEdit, fEn);
+    EnableWindow(g_hGenFilterAddBtn, fEn);
+    EnableWindow(g_hGenFilterRemoveBtn, fEn);
+    y += ui_dip(100, g_dpi);
 
     sync_large_screen_ui_controls(ps->disable_large_screen_override, tVal, ps->detection_mode);
     free(ps);
@@ -1271,8 +1444,28 @@ static void build_color_page(int pageW) {
     y += ui_dip(30, g_dpi);
 
     g_hClrEnableCheck = make_checkbox(g_hPageWnd, L"Enable Color Transformation",
-                                      padX, y, colW, ui_dip(24, g_dpi), IDC_CLR_ENABLE, ps->is_negative_enabled);
-    y += ui_dip(34, g_dpi);
+                                      padX, y, ui_dip(240, g_dpi), ui_dip(24, g_dpi), IDC_CLR_ENABLE, ps->is_negative_enabled);
+    g_hClrSmoothCheck = make_checkbox(g_hPageWnd, L"Smooth color transitions",
+                                      padX + ui_dip(256, g_dpi), y, ui_dip(240, g_dpi), ui_dip(24, g_dpi), IDC_CLR_SMOOTH, ps->smooth_transitions);
+    y += ui_dip(28, g_dpi);
+
+    g_hClrTempCheck = make_checkbox(g_hPageWnd, L"Color Temperature (Kelvin):",
+                                    padX, y + ui_dip(2, g_dpi), ui_dip(200, g_dpi), ui_dip(24, g_dpi),
+                                    IDC_CLR_TEMP_ENABLE, ps->color_temp_enabled);
+    g_hClrTempSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                       padX + ui_dip(204, g_dpi), y, ui_dip(190, g_dpi), ui_dip(28, g_dpi),
+                                       g_hPageWnd, (HMENU)IDC_CLR_TEMP_SLIDER, g_hInstance, NULL);
+    SendMessageW(g_hClrTempSlider, TBM_SETRANGE, TRUE, MAKELPARAM(1900, 6500));
+    SendMessageW(g_hClrTempSlider, TBM_SETPOS, TRUE, ps->color_temp_kelvin);
+    SendMessageW(g_hClrTempSlider, TBM_SETPAGESIZE, 0, 200);
+    EnableWindow(g_hClrTempSlider, ps->color_temp_enabled ? TRUE : FALSE);
+    ui_attach_jump_slider(g_hClrTempSlider);
+    wchar_t kbuf[24];
+    swprintf(kbuf, 24, L"%dK", ps->color_temp_kelvin);
+    g_hClrTempLabel = make_label(g_hPageWnd, kbuf, padX + ui_dip(400, g_dpi), y + ui_dip(4, g_dpi),
+                                 ui_dip(64, g_dpi), ui_dip(20, g_dpi), g_fBold, IDC_CLR_TEMP_LABEL, 0);
+    y += ui_dip(36, g_dpi);
 
     make_label(g_hPageWnd, L"Active Theme & Custom Matrices", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(28, g_dpi);
@@ -1392,8 +1585,48 @@ static void build_color_page(int pageW) {
 
     y += ui_dip(4, g_dpi);
     make_label(g_hPageWnd, L"Output [R',G',B',A',1] = [R,G,B,A,1] * M. Offset row shifts RGB brightness/inversion.",
-               padX, y, colW, ui_dip(32, g_dpi), g_fSmall, 0, 0);
-    y += ui_dip(38, g_dpi);
+               padX, y, colW, ui_dip(24, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(32, g_dpi);
+
+    make_label(g_hPageWnd, L"Pause List (Auto-Disable for Specific Apps)", padX, y, colW, ui_dip(24, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(26, g_dpi);
+    make_label(g_hPageWnd, L"Temporarily disables color effects & temperature when a listed app is focused (e.g. photoshop.exe).",
+               padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(24, g_dpi);
+
+    g_hClrPauseList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | WS_VSCROLL | LBS_NOINTEGRALHEIGHT,
+                                      padX, y, ui_dip(260, g_dpi), ui_dip(92, g_dpi),
+                                      g_hPageWnd, (HMENU)IDC_CLR_PAUSE_LIST, g_hInstance, NULL);
+    SendMessageW(g_hClrPauseList, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    for (int i = 0; i < ps->pause_app_count && i < MAX_PAUSE_APPS; i++) {
+        wchar_t pw[64];
+        utf8_to_wide(ps->pause_apps[i], pw, 64);
+        SendMessageW(g_hClrPauseList, LB_ADDSTRING, 0, (LPARAM)pw);
+    }
+
+    int px = padX + ui_dip(274, g_dpi);
+    g_hClrPauseEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                      px, y, ui_dip(180, g_dpi), ui_dip(25, g_dpi),
+                                      g_hPageWnd, (HMENU)IDC_CLR_PAUSE_EDIT, g_hInstance, NULL);
+    SendMessageW(g_hClrPauseEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    SendMessageW(g_hClrPauseEdit, EM_LIMITTEXT, 60, 0);
+    SendMessageW(g_hClrPauseEdit, EM_SETCUEBANNER, FALSE, (LPARAM)L"e.g. vlc.exe");
+    ui_disable_wheel_scroll(g_hClrPauseEdit, false);
+
+    HWND hPauseAdd = CreateWindowExW(0, L"BUTTON", L"Add",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     px, y + ui_dip(32, g_dpi), ui_dip(86, g_dpi), ui_dip(27, g_dpi),
+                                     g_hPageWnd, (HMENU)IDC_CLR_PAUSE_ADD, g_hInstance, NULL);
+    SendMessageW(hPauseAdd, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+
+    HWND hPauseRem = CreateWindowExW(0, L"BUTTON", L"Remove",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     px + ui_dip(94, g_dpi), y + ui_dip(32, g_dpi), ui_dip(86, g_dpi), ui_dip(27, g_dpi),
+                                     g_hPageWnd, (HMENU)IDC_CLR_PAUSE_REMOVE, g_hInstance, NULL);
+    SendMessageW(hPauseRem, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    y += ui_dip(110, g_dpi);
 
     const char *initEff = (selCustomIdx >= 0) ? ps->custom_matrices[selCustomIdx].name : mag_get_builtin_name(selIdx);
     MAGCOLOREFFECT initFx;
@@ -2313,6 +2546,356 @@ static void build_updates_backup_page(int pageW) {
     g_contentHeight = y + g_scrollY;
 }
 
+static int ui_local_tz_offset_min(void) {
+    TIME_ZONE_INFORMATION tzi;
+    DWORD id = GetTimeZoneInformation(&tzi);
+    long bias = tzi.Bias;
+    if (id == TIME_ZONE_ID_DAYLIGHT) bias += tzi.DaylightBias;
+    else if (id == TIME_ZONE_ID_STANDARD) bias += tzi.StandardBias;
+    return (int)(-bias);
+}
+
+static void update_solar_times_label(double lat, double lon) {
+    if (!g_hSolTimesLabel || !IsWindow(g_hSolTimesLabel)) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int sr = 0, ss = 0;
+    wchar_t buf[160];
+    if (solar_calc_sunrise_sunset((int)st.wYear, (int)st.wMonth, (int)st.wDay,
+                                  lat, lon, ui_local_tz_offset_min(), &sr, &ss)) {
+        swprintf(buf, 160, L"Today: Sunrise %02d:%02d   \x2022   Sunset %02d:%02d   (Local Time)",
+                 sr / 60, sr % 60, ss / 60, ss % 60);
+    } else {
+        wcscpy(buf, L"Today: Polar day/night (no sunrise or sunset at this latitude).");
+    }
+    SetWindowTextW(g_hSolTimesLabel, buf);
+}
+
+static void sync_solar_ui_enabled(bool enabled, bool ctrl_bri, bool ctrl_k) {
+    BOOL en = enabled ? TRUE : FALSE;
+    if (g_hSolLatEdit && IsWindow(g_hSolLatEdit)) EnableWindow(g_hSolLatEdit, en);
+    if (g_hSolLonEdit && IsWindow(g_hSolLonEdit)) EnableWindow(g_hSolLonEdit, en);
+    if (g_hSolDetectBtn && IsWindow(g_hSolDetectBtn)) EnableWindow(g_hSolDetectBtn, (en && InterlockedCompareExchange(&g_solDetecting, 0, 0) == 0) ? TRUE : FALSE);
+    if (g_hSolCtrlBriCheck && IsWindow(g_hSolCtrlBriCheck)) EnableWindow(g_hSolCtrlBriCheck, en);
+    if (g_hSolDayBriSlider && IsWindow(g_hSolDayBriSlider)) EnableWindow(g_hSolDayBriSlider, (en && ctrl_bri) ? TRUE : FALSE);
+    if (g_hSolNightBriSlider && IsWindow(g_hSolNightBriSlider)) EnableWindow(g_hSolNightBriSlider, (en && ctrl_bri) ? TRUE : FALSE);
+    if (g_hSolCtrlKCheck && IsWindow(g_hSolCtrlKCheck)) EnableWindow(g_hSolCtrlKCheck, en);
+    if (g_hSolDayKSlider && IsWindow(g_hSolDayKSlider)) EnableWindow(g_hSolDayKSlider, (en && ctrl_k) ? TRUE : FALSE);
+    if (g_hSolNightKSlider && IsWindow(g_hSolNightKSlider)) EnableWindow(g_hSolNightKSlider, (en && ctrl_k) ? TRUE : FALSE);
+    if (g_hSolTransEdit && IsWindow(g_hSolTransEdit)) EnableWindow(g_hSolTransEdit, en);
+    if (g_hSolTransUd && IsWindow(g_hSolTransUd)) EnableWindow(g_hSolTransUd, en);
+}
+
+typedef HINTERNET (WINAPI *pfnSolWinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+typedef BOOL      (WINAPI *pfnSolWinHttpSetTimeouts)(HINTERNET, int, int, int, int);
+typedef HINTERNET (WINAPI *pfnSolWinHttpConnect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
+typedef HINTERNET (WINAPI *pfnSolWinHttpOpenRequest)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+typedef BOOL      (WINAPI *pfnSolWinHttpSendRequest)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+typedef BOOL      (WINAPI *pfnSolWinHttpReceiveResponse)(HINTERNET, LPVOID);
+typedef BOOL      (WINAPI *pfnSolWinHttpQueryDataAvailable)(HINTERNET, LPDWORD);
+typedef BOOL      (WINAPI *pfnSolWinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
+typedef BOOL      (WINAPI *pfnSolWinHttpCloseHandle)(HINTERNET);
+
+static DWORD WINAPI detect_location_thread(LPVOID lpParam) {
+    (void)lpParam;
+    double det_lat = 0.0, det_lon = 0.0;
+    bool ok = false;
+
+    HMODULE hHttp = LoadLibraryW(L"winhttp.dll");
+    if (hHttp) {
+        pfnSolWinHttpOpen fnOpen = (pfnSolWinHttpOpen)(void *)GetProcAddress(hHttp, "WinHttpOpen");
+        pfnSolWinHttpSetTimeouts fnTo = (pfnSolWinHttpSetTimeouts)(void *)GetProcAddress(hHttp, "WinHttpSetTimeouts");
+        pfnSolWinHttpConnect fnConn = (pfnSolWinHttpConnect)(void *)GetProcAddress(hHttp, "WinHttpConnect");
+        pfnSolWinHttpOpenRequest fnReq = (pfnSolWinHttpOpenRequest)(void *)GetProcAddress(hHttp, "WinHttpOpenRequest");
+        pfnSolWinHttpSendRequest fnSend = (pfnSolWinHttpSendRequest)(void *)GetProcAddress(hHttp, "WinHttpSendRequest");
+        pfnSolWinHttpReceiveResponse fnRecv = (pfnSolWinHttpReceiveResponse)(void *)GetProcAddress(hHttp, "WinHttpReceiveResponse");
+        pfnSolWinHttpQueryDataAvailable fnAvail = (pfnSolWinHttpQueryDataAvailable)(void *)GetProcAddress(hHttp, "WinHttpQueryDataAvailable");
+        pfnSolWinHttpReadData fnRead = (pfnSolWinHttpReadData)(void *)GetProcAddress(hHttp, "WinHttpReadData");
+        pfnSolWinHttpCloseHandle fnClose = (pfnSolWinHttpCloseHandle)(void *)GetProcAddress(hHttp, "WinHttpCloseHandle");
+
+        if (fnOpen && fnTo && fnConn && fnReq && fnSend && fnRecv && fnAvail && fnRead && fnClose) {
+            HINTERNET hSes = fnOpen(L"SmartTaskbar-App", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+            if (hSes) {
+                fnTo(hSes, 3000, 3000, 3000, 4000);
+                HINTERNET hCon = fnConn(hSes, L"ip-api.com", INTERNET_DEFAULT_HTTP_PORT, 0);
+                if (hCon) {
+                    HINTERNET hR = fnReq(hCon, L"GET", L"/json/?fields=lat,lon", NULL, NULL, NULL, 0);
+                    if (hR) {
+                        if (fnSend(hR, NULL, 0, NULL, 0, 0, 0) && fnRecv(hR, NULL)) {
+                            char buf[1024];
+                            size_t total = 0;
+                            DWORD avail = 0;
+                            while (total < sizeof(buf) - 1 && fnAvail(hR, &avail) && avail > 0) {
+                                DWORD want = (avail < (DWORD)(sizeof(buf) - 1 - total)) ? avail : (DWORD)(sizeof(buf) - 1 - total);
+                                DWORD rd = 0;
+                                if (!fnRead(hR, buf + total, want, &rd) || rd == 0) break;
+                                total += rd;
+                            }
+                            buf[total] = '\0';
+                            if (total > 0) {
+                                JsonValue *root = json_parse(buf);
+                                if (root && root->type == JSON_OBJECT) {
+                                    JsonValue *vlat = json_object_get(root, "lat");
+                                    JsonValue *vlon = json_object_get(root, "lon");
+                                    if (vlat && vlat->type == JSON_NUMBER && vlon && vlon->type == JSON_NUMBER &&
+                                        isfinite(vlat->u.num_val) && isfinite(vlon->u.num_val)) {
+                                        det_lat = vlat->u.num_val;
+                                        det_lon = vlon->u.num_val;
+                                        ok = (det_lat >= -90.0 && det_lat <= 90.0 && det_lon >= -180.0 && det_lon <= 180.0);
+                                    }
+                                }
+                                json_free(root);
+                            }
+                        }
+                        fnClose(hR);
+                    }
+                    fnClose(hCon);
+                }
+                fnClose(hSes);
+            }
+        }
+        FreeLibrary(hHttp);
+    }
+
+    if (ok && g_settings) {
+        settings_lock();
+        g_settings->solar_latitude = det_lat;
+        g_settings->solar_longitude = det_lon;
+        settings_unlock();
+        settings_save_locked_snapshot();
+        if (g_hDaemonWnd && IsWindow(g_hDaemonWnd)) {
+            PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 1, 1);
+        }
+    }
+
+    InterlockedExchange(&g_solDetecting, 0);
+    if (g_hSettingsWnd && IsWindow(g_hSettingsWnd) && g_activeTab == 4) {
+        PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+    }
+    return 0;
+}
+
+static void save_pending_solar_settings(bool normalize_ui) {
+    g_dirtySolar = false;
+    if (!g_settings) return;
+    bool changed = false;
+
+    double lat = 37.7749, lon = -122.4194;
+    int tmin = 30;
+    settings_lock();
+    lat = g_settings->solar_latitude;
+    lon = g_settings->solar_longitude;
+    tmin = g_settings->solar_transition_min;
+    settings_unlock();
+
+    if (g_hSolLatEdit && IsWindow(g_hSolLatEdit)) {
+        wchar_t buf[32] = L"";
+        GetWindowTextW(g_hSolLatEdit, buf, 32);
+        if (buf[0]) {
+            wchar_t *end = NULL;
+            double v = wcstod(buf, &end);
+            if (end != buf && isfinite(v) && v >= -90.0 && v <= 90.0) {
+                if (fabs(v - lat) > 0.0001) { lat = v; changed = true; }
+            }
+        }
+        if (normalize_ui) {
+            wchar_t nb[32];
+            swprintf(nb, 32, L"%.4f", lat);
+            bool prev = g_suppressEvents;
+            g_suppressEvents = true;
+            SetWindowTextW(g_hSolLatEdit, nb);
+            g_suppressEvents = prev;
+        }
+    }
+    if (g_hSolLonEdit && IsWindow(g_hSolLonEdit)) {
+        wchar_t buf[32] = L"";
+        GetWindowTextW(g_hSolLonEdit, buf, 32);
+        if (buf[0]) {
+            wchar_t *end = NULL;
+            double v = wcstod(buf, &end);
+            if (end != buf && isfinite(v) && v >= -180.0 && v <= 180.0) {
+                if (fabs(v - lon) > 0.0001) { lon = v; changed = true; }
+            }
+        }
+        if (normalize_ui) {
+            wchar_t nb[32];
+            swprintf(nb, 32, L"%.4f", lon);
+            bool prev = g_suppressEvents;
+            g_suppressEvents = true;
+            SetWindowTextW(g_hSolLonEdit, nb);
+            g_suppressEvents = prev;
+        }
+    }
+    if (g_hSolTransEdit && IsWindow(g_hSolTransEdit)) {
+        wchar_t buf[16] = L"";
+        GetWindowTextW(g_hSolTransEdit, buf, 16);
+        if (buf[0]) {
+            int v = _wtoi(buf);
+            if (v < 0) v = 0;
+            if (v > 180) v = 180;
+            if (v != tmin) { tmin = v; changed = true; }
+        }
+        if (normalize_ui) {
+            wchar_t nb[16];
+            swprintf(nb, 16, L"%d", tmin);
+            bool prev = g_suppressEvents;
+            g_suppressEvents = true;
+            SetWindowTextW(g_hSolTransEdit, nb);
+            g_suppressEvents = prev;
+        }
+    }
+
+    if (changed) {
+        settings_lock();
+        g_settings->solar_latitude = lat;
+        g_settings->solar_longitude = lon;
+        g_settings->solar_transition_min = tmin;
+        settings_unlock();
+        settings_save_locked_snapshot();
+        update_solar_times_label(lat, lon);
+        if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 1, 1);
+    }
+}
+
+static void build_location_page(int pageW) {
+    int padX = ui_dip(24, g_dpi);
+    int y = ui_dip(18, g_dpi) - g_scrollY;
+    int colW = pageW - padX * 2;
+    if (colW < ui_dip(520, g_dpi)) colW = ui_dip(520, g_dpi);
+
+    AppSettings *ps = (AppSettings *)malloc(sizeof(AppSettings));
+    if (!ps) return;
+    settings_lock();
+    *ps = *g_settings;
+    settings_unlock();
+
+    make_label(g_hPageWnd, L"Location-Based Sunrise & Sunset (Solar)", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(30, g_dpi);
+
+    g_hSolEnableCheck = make_checkbox(g_hPageWnd, L"Enable solar brightness & color temperature",
+                                      padX, y, colW, ui_dip(24, g_dpi), IDC_SOL_ENABLE, ps->solar_enabled);
+    y += ui_dip(26, g_dpi);
+
+    make_label(g_hPageWnd,
+               L"Calculates local sunrise and sunset completely offline using the NOAA solar equation. Zero background network usage.",
+               padX, y, colW, ui_dip(22, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(28, g_dpi);
+
+    make_label(g_hPageWnd, L"Latitude:", padX, y + ui_dip(4, g_dpi), ui_dip(62, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    wchar_t latBuf[32], lonBuf[32];
+    swprintf(latBuf, 32, L"%.4f", ps->solar_latitude);
+    swprintf(lonBuf, 32, L"%.4f", ps->solar_longitude);
+    g_hSolLatEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", latBuf,
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_CENTER,
+                                    padX + ui_dip(64, g_dpi), y, ui_dip(92, g_dpi), ui_dip(25, g_dpi),
+                                    g_hPageWnd, (HMENU)IDC_SOL_LAT_EDIT, g_hInstance, NULL);
+    SendMessageW(g_hSolLatEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    ui_disable_wheel_scroll(g_hSolLatEdit, false);
+
+    make_label(g_hPageWnd, L"Longitude:", padX + ui_dip(174, g_dpi), y + ui_dip(4, g_dpi), ui_dip(74, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hSolLonEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", lonBuf,
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_CENTER,
+                                    padX + ui_dip(250, g_dpi), y, ui_dip(92, g_dpi), ui_dip(25, g_dpi),
+                                    g_hPageWnd, (HMENU)IDC_SOL_LON_EDIT, g_hInstance, NULL);
+    SendMessageW(g_hSolLonEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    ui_disable_wheel_scroll(g_hSolLonEdit, false);
+
+    bool busy = (InterlockedCompareExchange(&g_solDetecting, 0, 0) != 0);
+    g_hSolDetectBtn = CreateWindowExW(0, L"BUTTON", busy ? L"Detecting..." : L"Detect via IP",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                      padX + ui_dip(360, g_dpi), y - ui_dip(1, g_dpi), ui_dip(126, g_dpi), ui_dip(27, g_dpi),
+                                      g_hPageWnd, (HMENU)IDC_SOL_DETECT_BTN, g_hInstance, NULL);
+    SendMessageW(g_hSolDetectBtn, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    y += ui_dip(36, g_dpi);
+
+    g_hSolTimesLabel = make_label(g_hPageWnd, L"", padX, y, colW, ui_dip(22, g_dpi), g_fBold, IDC_SOL_TIMES_LABEL, 0);
+    update_solar_times_label(ps->solar_latitude, ps->solar_longitude);
+    y += ui_dip(34, g_dpi);
+
+    /* Brightness targets */
+    g_hSolCtrlBriCheck = make_checkbox(g_hPageWnd, L"Adjust display brightness automatically",
+                                       padX, y, colW, ui_dip(24, g_dpi), IDC_SOL_CTRL_BRI, ps->solar_control_brightness);
+    y += ui_dip(28, g_dpi);
+
+    make_label(g_hPageWnd, L"Day Brightness:", padX + ui_dip(18, g_dpi), y + ui_dip(4, g_dpi), ui_dip(116, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hSolDayBriSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                         padX + ui_dip(138, g_dpi), y, ui_dip(210, g_dpi), ui_dip(28, g_dpi),
+                                         g_hPageWnd, (HMENU)IDC_SOL_DAY_BRI_SLIDER, g_hInstance, NULL);
+    SendMessageW(g_hSolDayBriSlider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_hSolDayBriSlider, TBM_SETPOS, TRUE, ps->solar_day_brightness);
+    ui_attach_jump_slider(g_hSolDayBriSlider);
+    wchar_t vbuf[24];
+    swprintf(vbuf, 24, L"%d%%", ps->solar_day_brightness);
+    g_hSolDayBriLabel = make_label(g_hPageWnd, vbuf, padX + ui_dip(356, g_dpi), y + ui_dip(4, g_dpi), ui_dip(52, g_dpi), ui_dip(20, g_dpi), g_fBold, IDC_SOL_DAY_BRI_LABEL, 0);
+    y += ui_dip(32, g_dpi);
+
+    make_label(g_hPageWnd, L"Night Brightness:", padX + ui_dip(18, g_dpi), y + ui_dip(4, g_dpi), ui_dip(116, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hSolNightBriSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                           padX + ui_dip(138, g_dpi), y, ui_dip(210, g_dpi), ui_dip(28, g_dpi),
+                                           g_hPageWnd, (HMENU)IDC_SOL_NIGHT_BRI_SLIDER, g_hInstance, NULL);
+    SendMessageW(g_hSolNightBriSlider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_hSolNightBriSlider, TBM_SETPOS, TRUE, ps->solar_night_brightness);
+    ui_attach_jump_slider(g_hSolNightBriSlider);
+    swprintf(vbuf, 24, L"%d%%", ps->solar_night_brightness);
+    g_hSolNightBriLabel = make_label(g_hPageWnd, vbuf, padX + ui_dip(356, g_dpi), y + ui_dip(4, g_dpi), ui_dip(52, g_dpi), ui_dip(20, g_dpi), g_fBold, IDC_SOL_NIGHT_BRI_LABEL, 0);
+    y += ui_dip(38, g_dpi);
+
+    /* Color temp targets */
+    g_hSolCtrlKCheck = make_checkbox(g_hPageWnd, L"Adjust color temperature (Kelvin) automatically",
+                                     padX, y, colW, ui_dip(24, g_dpi), IDC_SOL_CTRL_K, ps->solar_control_kelvin);
+    y += ui_dip(28, g_dpi);
+
+    make_label(g_hPageWnd, L"Day Temp:", padX + ui_dip(18, g_dpi), y + ui_dip(4, g_dpi), ui_dip(116, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hSolDayKSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                       padX + ui_dip(138, g_dpi), y, ui_dip(210, g_dpi), ui_dip(28, g_dpi),
+                                       g_hPageWnd, (HMENU)IDC_SOL_DAY_K_SLIDER, g_hInstance, NULL);
+    SendMessageW(g_hSolDayKSlider, TBM_SETRANGE, TRUE, MAKELPARAM(1900, 6500));
+    SendMessageW(g_hSolDayKSlider, TBM_SETPOS, TRUE, ps->solar_day_kelvin);
+    SendMessageW(g_hSolDayKSlider, TBM_SETPAGESIZE, 0, 200);
+    ui_attach_jump_slider(g_hSolDayKSlider);
+    swprintf(vbuf, 24, L"%dK", ps->solar_day_kelvin);
+    g_hSolDayKLabel = make_label(g_hPageWnd, vbuf, padX + ui_dip(356, g_dpi), y + ui_dip(4, g_dpi), ui_dip(64, g_dpi), ui_dip(20, g_dpi), g_fBold, IDC_SOL_DAY_K_LABEL, 0);
+    y += ui_dip(32, g_dpi);
+
+    make_label(g_hPageWnd, L"Night Temp:", padX + ui_dip(18, g_dpi), y + ui_dip(4, g_dpi), ui_dip(116, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hSolNightKSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                         padX + ui_dip(138, g_dpi), y, ui_dip(210, g_dpi), ui_dip(28, g_dpi),
+                                         g_hPageWnd, (HMENU)IDC_SOL_NIGHT_K_SLIDER, g_hInstance, NULL);
+    SendMessageW(g_hSolNightKSlider, TBM_SETRANGE, TRUE, MAKELPARAM(1900, 6500));
+    SendMessageW(g_hSolNightKSlider, TBM_SETPOS, TRUE, ps->solar_night_kelvin);
+    SendMessageW(g_hSolNightKSlider, TBM_SETPAGESIZE, 0, 200);
+    ui_attach_jump_slider(g_hSolNightKSlider);
+    swprintf(vbuf, 24, L"%dK", ps->solar_night_kelvin);
+    g_hSolNightKLabel = make_label(g_hPageWnd, vbuf, padX + ui_dip(356, g_dpi), y + ui_dip(4, g_dpi), ui_dip(64, g_dpi), ui_dip(20, g_dpi), g_fBold, IDC_SOL_NIGHT_K_LABEL, 0);
+    y += ui_dip(38, g_dpi);
+
+    make_label(g_hPageWnd, L"Transition duration (min):", padX, y + ui_dip(4, g_dpi), ui_dip(172, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
+    g_hSolTransEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
+                                      padX + ui_dip(176, g_dpi), y, ui_dip(60, g_dpi), ui_dip(25, g_dpi),
+                                      g_hPageWnd, (HMENU)IDC_SOL_TRANS_EDIT, g_hInstance, NULL);
+    SendMessageW(g_hSolTransEdit, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+    g_hSolTransUd = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                    WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                                    0, 0, 0, 0,
+                                    g_hPageWnd, (HMENU)IDC_SOL_TRANS_UD, g_hInstance, NULL);
+    SendMessageW(g_hSolTransUd, UDM_SETBUDDY, (WPARAM)g_hSolTransEdit, 0);
+    SendMessageW(g_hSolTransUd, UDM_SETRANGE32, 0, 180);
+    SendMessageW(g_hSolTransUd, UDM_SETPOS32, 0, ps->solar_transition_min);
+    ui_disable_wheel_scroll(g_hSolTransEdit, false);
+    ui_disable_wheel_scroll(g_hSolTransUd, false);
+    make_label(g_hPageWnd, L"(0 = instant switch at sunrise/sunset)", padX + ui_dip(246, g_dpi), y + ui_dip(4, g_dpi), ui_dip(280, g_dpi), ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(44, g_dpi);
+
+    sync_solar_ui_enabled(ps->solar_enabled, ps->solar_control_brightness, ps->solar_control_kelvin);
+    free(ps);
+    g_contentHeight = y + g_scrollY;
+}
+
 static void rebuild_current_page(bool reset_scroll) {
     if (!g_hPageWnd || !IsWindow(g_hPageWnd)) return;
 
@@ -2331,7 +2914,8 @@ static void rebuild_current_page(bool reset_scroll) {
         case 1: build_color_page(pageW); break;
         case 2: build_brightness_page(pageW); break;
         case 3: build_schedule_idle_page(pageW); break;
-        case 4: build_updates_backup_page(pageW); break;
+        case 4: build_location_page(pageW); break;
+        case 5: build_updates_backup_page(pageW); break;
         default: build_general_page(pageW); break;
     }
 
@@ -2784,10 +3368,8 @@ static void apply_full_settings_snapshot(const AppSettings *snap) {
     if (!snap) return;
     startup_set(snap->start_on_login);
 
-    if (snap->is_negative_enabled) {
-        mag_apply_effect_with_settings(snap->active_color_effect, snap);
-    } else {
-        mag_restore_default();
+    if (g_hDaemonWnd) {
+        PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 1, 1);
     }
 
     if (snap->auto_mode == AUTO_MODE_NONE) {
@@ -2912,6 +3494,19 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 save_pending_schedule_edits(false);
                 return 0;
             }
+            if (wParam == IDT_SOLAR_SAVE) {
+                KillTimer(hwnd, IDT_SOLAR_SAVE);
+                g_dirtySolar = false;
+                save_pending_solar_settings(false);
+                return 0;
+            }
+            if (wParam == IDT_CLR_TEMP_SAVE) {
+                KillTimer(hwnd, IDT_CLR_TEMP_SAVE);
+                g_dirtyClrTemp = false;
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 0);
+                return 0;
+            }
             break;
 
         case WM_CTLCOLORSTATIC: {
@@ -3011,6 +3606,57 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 return 0;
             }
 
+            if (id == IDC_CLR_TEMP_SLIDER) {
+                int pos = (int)SendMessageW(hCtrl, TBM_GETPOS, 0, 0);
+                if (g_hClrTempLabel) {
+                    wchar_t buf[24];
+                    swprintf(buf, 24, L"%dK", pos);
+                    SetWindowTextW(g_hClrTempLabel, buf);
+                }
+                if (g_settings) {
+                    settings_lock();
+                    g_settings->color_temp_kelvin = pos;
+                    settings_unlock();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 0);
+                    g_dirtyClrTemp = true;
+                    SetTimer(hwnd, IDT_CLR_TEMP_SAVE, 250, NULL);
+                }
+                return 0;
+            }
+
+            if (id == IDC_SOL_DAY_BRI_SLIDER || id == IDC_SOL_NIGHT_BRI_SLIDER ||
+                id == IDC_SOL_DAY_K_SLIDER || id == IDC_SOL_NIGHT_K_SLIDER) {
+                int pos = (int)SendMessageW(hCtrl, TBM_GETPOS, 0, 0);
+                wchar_t buf[24];
+                settings_lock();
+                if (id == IDC_SOL_DAY_BRI_SLIDER) {
+                    g_settings->solar_day_brightness = pos;
+                    swprintf(buf, 24, L"%d%%", pos);
+                    if (g_hSolDayBriLabel) SetWindowTextW(g_hSolDayBriLabel, buf);
+                } else if (id == IDC_SOL_NIGHT_BRI_SLIDER) {
+                    g_settings->solar_night_brightness = pos;
+                    swprintf(buf, 24, L"%d%%", pos);
+                    if (g_hSolNightBriLabel) SetWindowTextW(g_hSolNightBriLabel, buf);
+                } else if (id == IDC_SOL_DAY_K_SLIDER) {
+                    g_settings->solar_day_kelvin = pos;
+                    swprintf(buf, 24, L"%dK", pos);
+                    if (g_hSolDayKLabel) SetWindowTextW(g_hSolDayKLabel, buf);
+                } else {
+                    g_settings->solar_night_kelvin = pos;
+                    swprintf(buf, 24, L"%dK", pos);
+                    if (g_hSolNightKLabel) SetWindowTextW(g_hSolNightKLabel, buf);
+                }
+                settings_unlock();
+                if (LOWORD(wParam) != TB_THUMBTRACK) {
+                    settings_save_locked_snapshot();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 1, 0);
+                } else {
+                    g_dirtySolar = true;
+                    SetTimer(hwnd, IDT_SOLAR_SAVE, 250, NULL);
+                }
+                return 0;
+            }
+
             if (id == IDC_IDLE_LEVEL_SLIDER) {
                 int pos = (int)SendMessageW(hCtrl, TBM_GETPOS, 0, 0);
                 if (g_hIdleLevelLabel) {
@@ -3060,6 +3706,77 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 if (!chk) taskbar_engine_restore(true);
                 settings_save_locked_snapshot();
                 if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                return 0;
+            }
+            if (id == IDC_GEN_PER_MON && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->per_monitor_autohide = chk;
+                settings_unlock();
+                taskbar_engine_restore(true);
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
+                return 0;
+            }
+            if (id == IDC_GEN_FILTER_MODE && code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(hCtrl, CB_GETCURSEL, 0, 0);
+                if (sel < 0 || sel > 2) sel = 0;
+                settings_lock();
+                g_settings->taskbar_filter_mode = sel;
+                settings_unlock();
+                BOOL fEn = (sel != 0) ? TRUE : FALSE;
+                if (g_hGenFilterList) EnableWindow(g_hGenFilterList, fEn);
+                if (g_hGenFilterEdit) EnableWindow(g_hGenFilterEdit, fEn);
+                if (g_hGenFilterAddBtn) EnableWindow(g_hGenFilterAddBtn, fEn);
+                if (g_hGenFilterRemoveBtn) EnableWindow(g_hGenFilterRemoveBtn, fEn);
+                settings_save_locked_snapshot();
+                return 0;
+            }
+            if (id == IDC_GEN_FILTER_ADD && code == BN_CLICKED) {
+                if (g_hGenFilterEdit) {
+                    wchar_t wname[64] = L"";
+                    GetWindowTextW(g_hGenFilterEdit, wname, 64);
+                    trim_wide_inplace(wname);
+                    if (wname[0]) {
+                        char nameA[64] = "";
+                        wide_to_utf8(wname, nameA, sizeof(nameA));
+                        bool added = false;
+                        settings_lock();
+                        if (g_settings->taskbar_filter_count < MAX_TASKBAR_FILTER_APPS) {
+                            bool dup = false;
+                            for (int i = 0; i < g_settings->taskbar_filter_count; i++) {
+                                if (_stricmp(g_settings->taskbar_filter_apps[i], nameA) == 0) { dup = true; break; }
+                            }
+                            if (!dup) {
+                                settings_copy_str(g_settings->taskbar_filter_apps[g_settings->taskbar_filter_count++], 64, nameA);
+                                added = true;
+                            }
+                        }
+                        settings_unlock();
+                        if (added) {
+                            if (g_hGenFilterList) SendMessageW(g_hGenFilterList, LB_ADDSTRING, 0, (LPARAM)wname);
+                            SetWindowTextW(g_hGenFilterEdit, L"");
+                            settings_save_locked_snapshot();
+                        }
+                    }
+                }
+                return 0;
+            }
+            if (id == IDC_GEN_FILTER_REMOVE && code == BN_CLICKED) {
+                if (g_hGenFilterList) {
+                    int sel = (int)SendMessageW(g_hGenFilterList, LB_GETCURSEL, 0, 0);
+                    if (sel >= 0) {
+                        settings_lock();
+                        if (sel < g_settings->taskbar_filter_count) {
+                            memmove(g_settings->taskbar_filter_apps[sel], g_settings->taskbar_filter_apps[sel + 1],
+                                    sizeof(g_settings->taskbar_filter_apps[0]) * (size_t)(g_settings->taskbar_filter_count - sel - 1));
+                            g_settings->taskbar_filter_count--;
+                        }
+                        settings_unlock();
+                        SendMessageW(g_hGenFilterList, LB_DELETESTRING, (WPARAM)sel, 0);
+                        settings_save_locked_snapshot();
+                    }
+                }
                 return 0;
             }
             if (id == IDC_GEN_FULLSCREEN && code == BN_CLICKED) {
@@ -3138,14 +3855,128 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             /* Color Tab */
             if (id == IDC_CLR_ENABLE && code == BN_CLICKED) {
                 bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                MAGCOLOREFFECT fx;
                 settings_lock();
                 g_settings->is_negative_enabled = chk;
-                if (chk) mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &fx);
                 settings_unlock();
-                if (chk) mag_apply_matrix(&fx);
-                else mag_restore_default();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
                 settings_save_locked_snapshot();
+                return 0;
+            }
+            if (id == IDC_CLR_SMOOTH && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->smooth_transitions = chk;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                return 0;
+            }
+            if (id == IDC_CLR_TEMP_ENABLE && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->color_temp_enabled = chk;
+                settings_unlock();
+                if (g_hClrTempSlider) EnableWindow(g_hClrTempSlider, chk ? TRUE : FALSE);
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
+                settings_save_locked_snapshot();
+                return 0;
+            }
+            if (id == IDC_CLR_PAUSE_ADD && code == BN_CLICKED) {
+                if (g_hClrPauseEdit) {
+                    wchar_t wname[64] = L"";
+                    GetWindowTextW(g_hClrPauseEdit, wname, 64);
+                    trim_wide_inplace(wname);
+                    if (wname[0]) {
+                        char nameA[64] = "";
+                        wide_to_utf8(wname, nameA, sizeof(nameA));
+                        bool added = false;
+                        settings_lock();
+                        if (g_settings->pause_app_count < MAX_PAUSE_APPS) {
+                            bool dup = false;
+                            for (int i = 0; i < g_settings->pause_app_count; i++) {
+                                if (_stricmp(g_settings->pause_apps[i], nameA) == 0) { dup = true; break; }
+                            }
+                            if (!dup) {
+                                settings_copy_str(g_settings->pause_apps[g_settings->pause_app_count++], 64, nameA);
+                                added = true;
+                            }
+                        }
+                        settings_unlock();
+                        if (added) {
+                            if (g_hClrPauseList) SendMessageW(g_hClrPauseList, LB_ADDSTRING, 0, (LPARAM)wname);
+                            SetWindowTextW(g_hClrPauseEdit, L"");
+                            settings_save_locked_snapshot();
+                            if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
+                        }
+                    }
+                }
+                return 0;
+            }
+            if (id == IDC_CLR_PAUSE_REMOVE && code == BN_CLICKED) {
+                if (g_hClrPauseList) {
+                    int sel = (int)SendMessageW(g_hClrPauseList, LB_GETCURSEL, 0, 0);
+                    if (sel >= 0) {
+                        settings_lock();
+                        if (sel < g_settings->pause_app_count) {
+                            memmove(g_settings->pause_apps[sel], g_settings->pause_apps[sel + 1],
+                                    sizeof(g_settings->pause_apps[0]) * (size_t)(g_settings->pause_app_count - sel - 1));
+                            g_settings->pause_app_count--;
+                        }
+                        settings_unlock();
+                        SendMessageW(g_hClrPauseList, LB_DELETESTRING, (WPARAM)sel, 0);
+                        settings_save_locked_snapshot();
+                        if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
+                    }
+                }
+                return 0;
+            }
+            /* Location Tab */
+            if (id == IDC_SOL_ENABLE && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->solar_enabled = chk;
+                bool cb = g_settings->solar_control_brightness;
+                bool ck = g_settings->solar_control_kelvin;
+                settings_unlock();
+                sync_solar_ui_enabled(chk, cb, ck);
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 1, 1);
+                return 0;
+            }
+            if ((id == IDC_SOL_CTRL_BRI || id == IDC_SOL_CTRL_K) && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                if (id == IDC_SOL_CTRL_BRI) g_settings->solar_control_brightness = chk;
+                else g_settings->solar_control_kelvin = chk;
+                bool en = g_settings->solar_enabled;
+                bool cb = g_settings->solar_control_brightness;
+                bool ck = g_settings->solar_control_kelvin;
+                settings_unlock();
+                sync_solar_ui_enabled(en, cb, ck);
+                settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 1, 1);
+                return 0;
+            }
+            if (id == IDC_SOL_DETECT_BTN && code == BN_CLICKED) {
+                if (InterlockedCompareExchange(&g_solDetecting, 1, 0) == 0) {
+                    if (g_hSolDetectBtn) {
+                        EnableWindow(g_hSolDetectBtn, FALSE);
+                        SetWindowTextW(g_hSolDetectBtn, L"Detecting...");
+                    }
+                    HANDLE hTh = CreateThread(NULL, 0, detect_location_thread, NULL, 0, NULL);
+                    if (hTh) CloseHandle(hTh);
+                    else InterlockedExchange(&g_solDetecting, 0);
+                }
+                return 0;
+            }
+            if ((id == IDC_SOL_LAT_EDIT || id == IDC_SOL_LON_EDIT || id == IDC_SOL_TRANS_EDIT) && code == EN_CHANGE) {
+                g_dirtySolar = true;
+                SetTimer(hwnd, IDT_SOLAR_SAVE, 400, NULL);
+                return 0;
+            }
+            if ((id == IDC_SOL_LAT_EDIT || id == IDC_SOL_LON_EDIT || id == IDC_SOL_TRANS_EDIT) && code == EN_KILLFOCUS) {
+                KillTimer(hwnd, IDT_SOLAR_SAVE);
+                g_dirtySolar = false;
+                save_pending_solar_settings(true);
                 return 0;
             }
             if (id == IDC_CLR_THEME_LIST && code == LBN_SELCHANGE) {
@@ -3182,8 +4013,8 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     g_suppressEvents = true;
                     populate_matrix_editor(effName, customIdx, &fx);
                     g_suppressEvents = false;
-                    if (negEnabled) {
-                        mag_apply_matrix(&fx);
+                    if (negEnabled && g_hDaemonWnd) {
+                        PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
                     }
                     settings_save_locked_snapshot();
                 }
@@ -3220,8 +4051,8 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 if (negEnabled) mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &fx);
                 settings_unlock();
 
-                if (negEnabled) {
-                    mag_apply_matrix(&fx);
+                if (negEnabled && g_hDaemonWnd) {
+                    PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
                 }
                 settings_save_locked_snapshot();
                 PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
@@ -3250,8 +4081,8 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
 
                 if (deleted) {
                     g_clrListCustomIdx = -1;
-                    if (negEnabled) {
-                        mag_apply_matrix(&fx);
+                    if (negEnabled && g_hDaemonWnd) {
+                        PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
                     }
                     settings_save_locked_snapshot();
                     PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
@@ -3323,8 +4154,8 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 if (negEnabled) mag_get_matrix_for_settings(g_settings->active_color_effect, g_settings, &fx);
                 settings_unlock();
 
-                if (negEnabled) {
-                    mag_apply_matrix(&fx);
+                if (negEnabled && g_hDaemonWnd) {
+                    PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
                 }
                 settings_save_locked_snapshot();
                 PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
@@ -4289,13 +5120,15 @@ static int hit_test_tab_bar(HWND hwnd, POINT pt) {
     if (pt.y < 0 || pt.y >= barH) return -1;
     RECT rc;
     GetClientRect(hwnd, &rc);
-    int padL = ui_dip(16, g_dpi);
-    int tabW = ui_dip(122, g_dpi);
+    int w = rc.right - rc.left;
+    int padL = ui_dip(12, g_dpi);
+    int tabW = (w - padL * 2) / NUM_SETTINGS_TABS;
+    if (tabW < ui_dip(86, g_dpi)) tabW = ui_dip(86, g_dpi);
+    if (tabW > ui_dip(132, g_dpi)) tabW = ui_dip(132, g_dpi);
     int idx = (pt.x - padL) / tabW;
     if (pt.x >= padL && idx >= 0 && idx < NUM_SETTINGS_TABS) {
         return idx;
     }
-    (void)rc;
     return -1;
 }
 
@@ -4318,8 +5151,10 @@ static void draw_tab_bar(HWND hwnd, HDC targetDC) {
     RECT barRect = { 0, 0, w, barH };
     FillRect(hdc, &barRect, g_brTabBar);
 
-    int padL = ui_dip(16, g_dpi);
-    int tabW = ui_dip(122, g_dpi);
+    int padL = ui_dip(12, g_dpi);
+    int tabW = (w - padL * 2) / NUM_SETTINGS_TABS;
+    if (tabW < ui_dip(86, g_dpi)) tabW = ui_dip(86, g_dpi);
+    if (tabW > ui_dip(132, g_dpi)) tabW = ui_dip(132, g_dpi);
     int indH = ui_dip(3, g_dpi);
 
     SetBkMode(hdc, TRANSPARENT);
@@ -4692,6 +5527,22 @@ void settings_ui_refresh(void) {
 
     if (g_activeTab == 0) {
         if (g_hAutoModeCheck) SendMessageW(g_hAutoModeCheck, BM_SETCHECK, s->auto_mode == AUTO_MODE_AUTO ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hPerMonCheck) SendMessageW(g_hPerMonCheck, BM_SETCHECK, s->per_monitor_autohide ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hGenFilterModeCombo) SendMessageW(g_hGenFilterModeCombo, CB_SETCURSEL, (WPARAM)s->taskbar_filter_mode, 0);
+        BOOL fEn = (s->taskbar_filter_mode != 0) ? TRUE : FALSE;
+        if (g_hGenFilterList) {
+            SendMessageW(g_hGenFilterList, LB_RESETCONTENT, 0, 0);
+            for (int i = 0; i < s->taskbar_filter_count && i < MAX_TASKBAR_FILTER_APPS; i++) {
+                if (!s->taskbar_filter_apps[i][0]) continue;
+                wchar_t wname[64] = L"";
+                utf8_to_wide(s->taskbar_filter_apps[i], wname, 64);
+                SendMessageW(g_hGenFilterList, LB_ADDSTRING, 0, (LPARAM)wname);
+            }
+            EnableWindow(g_hGenFilterList, fEn);
+        }
+        if (g_hGenFilterEdit) EnableWindow(g_hGenFilterEdit, fEn);
+        if (g_hGenFilterAddBtn) EnableWindow(g_hGenFilterAddBtn, fEn);
+        if (g_hGenFilterRemoveBtn) EnableWindow(g_hGenFilterRemoveBtn, fEn);
         if (g_hFullscreenCheck) SendMessageW(g_hFullscreenCheck, BM_SETCHECK, s->hide_taskbar_when_fullscreen ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hShowExitCheck) SendMessageW(g_hShowExitCheck, BM_SETCHECK, s->show_taskbar_when_exit ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hStartupCheck) SendMessageW(g_hStartupCheck, BM_SETCHECK, s->start_on_login ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -4711,6 +5562,17 @@ void settings_ui_refresh(void) {
         sync_large_screen_ui_controls(s->disable_large_screen_override, tVal, s->detection_mode);
     } else if (g_activeTab == 1) {
         if (g_hClrEnableCheck) SendMessageW(g_hClrEnableCheck, BM_SETCHECK, s->is_negative_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hClrSmoothCheck) SendMessageW(g_hClrSmoothCheck, BM_SETCHECK, s->smooth_transitions ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hClrTempCheck) SendMessageW(g_hClrTempCheck, BM_SETCHECK, s->color_temp_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hClrTempSlider) {
+            SendMessageW(g_hClrTempSlider, TBM_SETPOS, TRUE, s->color_temp_kelvin);
+            EnableWindow(g_hClrTempSlider, s->color_temp_enabled ? TRUE : FALSE);
+        }
+        if (g_hClrTempLabel) {
+            wchar_t kbuf[24];
+            swprintf(kbuf, 24, L"%dK", s->color_temp_kelvin);
+            SetWindowTextW(g_hClrTempLabel, kbuf);
+        }
         if (s->custom_matrix_count != g_clrCachedCustomCount) {
             PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
         } else if (g_hClrThemeList) {
@@ -4818,6 +5680,12 @@ void settings_ui_refresh(void) {
             if (g_hSchedEnableCheck) SendMessageW(g_hSchedEnableCheck, BM_SETCHECK, s->schedules_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
         }
     } else if (g_activeTab == 4) {
+        if (g_hSolEnableCheck) SendMessageW(g_hSolEnableCheck, BM_SETCHECK, s->solar_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hSolCtrlBriCheck) SendMessageW(g_hSolCtrlBriCheck, BM_SETCHECK, s->solar_control_brightness ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hSolCtrlKCheck) SendMessageW(g_hSolCtrlKCheck, BM_SETCHECK, s->solar_control_kelvin ? BST_CHECKED : BST_UNCHECKED, 0);
+        sync_solar_ui_enabled(s->solar_enabled, s->solar_control_brightness, s->solar_control_kelvin);
+        update_solar_times_label(s->solar_latitude, s->solar_longitude);
+    } else if (g_activeTab == 5) {
         if (g_hUpdAutoCheck) SendMessageW(g_hUpdAutoCheck, BM_SETCHECK, s->check_for_updates ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hUpdPreCheck) SendMessageW(g_hUpdPreCheck, BM_SETCHECK, s->include_prereleases ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hUpdFreqCombo) {

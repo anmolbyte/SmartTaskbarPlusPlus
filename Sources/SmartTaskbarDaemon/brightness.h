@@ -71,6 +71,12 @@ int brightness_collect_matching_schedules(const AppSettings *settings,
                                           int cur_year, int cur_month, int cur_day, int cur_min,
                                           int *out_indices, int max_out);
 
+bool solar_calc_sunrise_sunset(int year, int month, int day,
+                               double lat_deg, double lon_deg,
+                               int tz_offset_min,
+                               int *out_sunrise_min, int *out_sunset_min);
+double solar_compute_night_factor(int cur_min, int sunrise_min, int sunset_min, int transition_min);
+
 int ddc_scale_from_raw(DWORD raw_cur, DWORD raw_max);
 DWORD ddc_scale_to_raw(int pct, DWORD raw_max);
 int ddc_compute_next_value(int current_val, int action, int value, int min_val, int max_val);

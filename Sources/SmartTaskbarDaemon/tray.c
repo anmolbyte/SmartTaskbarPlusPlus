@@ -181,10 +181,8 @@ static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right) {
     }
     settings_unlock();
 
-    if (apply_color) {
-        mag_apply_matrix(&eff);
-    } else if (restore_color) {
-        mag_restore_default();
+    if (apply_color || restore_color) {
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
     }
     if (restore_tb) {
         taskbar_engine_restore(true);

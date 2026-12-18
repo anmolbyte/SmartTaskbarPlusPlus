@@ -1,5 +1,6 @@
 #include "magnification_effect.h"
 #include <string.h>
+#include <math.h>
 
 typedef BOOL (WINAPI *pfnMagInitialize)(void);
 typedef BOOL (WINAPI *pfnMagUninitialize)(void);
@@ -10,6 +11,8 @@ static pfnMagInitialize g_pfnMagInit = NULL;
 static pfnMagUninitialize g_pfnMagUninit = NULL;
 static pfnMagSetFullscreenColorEffect g_pfnMagSetColorEffect = NULL;
 static bool g_isInitialized = false;
+static MAGCOLOREFFECT g_currentMatrix;
+static bool g_hasCurrentMatrix = false;
 
 static void matrix_multiply(const float a[5][5], const float b[5][5], float out[5][5]) {
     for (int i = 0; i < 5; i++) {
@@ -254,7 +257,12 @@ bool mag_apply_matrix(const MAGCOLOREFFECT *effect) {
     if (!effect) return false;
     if (!mag_init()) return false;
     MAGCOLOREFFECT copy = *effect;
-    return g_pfnMagSetColorEffect(&copy) != FALSE;
+    bool ok = (g_pfnMagSetColorEffect(&copy) != FALSE);
+    if (ok) {
+        g_currentMatrix = copy;
+        g_hasCurrentMatrix = true;
+    }
+    return ok;
 }
 
 bool mag_apply_effect_with_settings(const char *effect_name, const AppSettings *settings) {
@@ -268,11 +276,132 @@ bool mag_apply_effect(const char *effect_name) {
 }
 
 bool mag_restore_default(void) {
+    memcpy(g_currentMatrix.transform, MAT_IDENTITY, sizeof(MAT_IDENTITY));
+    g_hasCurrentMatrix = true;
     if (!g_isInitialized) return true;
     if (g_pfnMagSetColorEffect) {
         MAGCOLOREFFECT effect;
         memcpy(effect.transform, MAT_IDENTITY, sizeof(MAT_IDENTITY));
-        return g_pfnMagSetColorEffect(&effect);
+        return g_pfnMagSetColorEffect(&effect) != FALSE;
     }
     return false;
+}
+
+void mag_get_current_matrix(MAGCOLOREFFECT *out_effect) {
+    if (!out_effect) return;
+    if (g_hasCurrentMatrix) {
+        *out_effect = g_currentMatrix;
+    } else {
+        memcpy(out_effect->transform, MAT_IDENTITY, sizeof(MAT_IDENTITY));
+    }
+}
+
+void mag_kelvin_to_rgb(int kelvin, float *out_r, float *out_g, float *out_b) {
+    if (kelvin < 1000) kelvin = 1000;
+    if (kelvin > 6500) kelvin = 6500;
+    if (kelvin >= 6500) {
+        if (out_r) *out_r = 1.0f;
+        if (out_g) *out_g = 1.0f;
+        if (out_b) *out_b = 1.0f;
+        return;
+    }
+
+    double temp = (double)kelvin / 100.0;
+    double r = 255.0;
+    double g = 0.0;
+    double b = 0.0;
+
+    if (temp <= 66.0) {
+        r = 255.0;
+        g = 99.4708025861 * log(temp) - 161.1195681661;
+        if (temp <= 19.0) {
+            b = 0.0;
+        } else {
+            b = 138.5177312231 * log(temp - 10.0) - 305.0447927307;
+        }
+    } else {
+        r = 329.698727446 * pow(temp - 60.0, -0.1332047592);
+        g = 288.1221695283 * pow(temp - 60.0, -0.0755148492);
+        b = 255.0;
+    }
+
+    if (r < 0.0) r = 0.0;
+    if (r > 255.0) r = 255.0;
+    if (g < 0.0) g = 0.0;
+    if (g > 255.0) g = 255.0;
+    if (b < 0.0) b = 0.0;
+    if (b > 255.0) b = 255.0;
+
+    if (out_r) *out_r = (float)(r / 255.0);
+    if (out_g) *out_g = (float)(g / 255.0);
+    if (out_b) *out_b = (float)(b / 255.0);
+}
+
+void mag_apply_kelvin_to_matrix(MAGCOLOREFFECT *io_effect, int kelvin) {
+    if (!io_effect || kelvin >= 6500) return;
+    float rm = 1.0f, gm = 1.0f, bm = 1.0f;
+    mag_kelvin_to_rgb(kelvin, &rm, &gm, &bm);
+    for (int r = 0; r < 5; r++) {
+        io_effect->transform[r][0] *= rm;
+        io_effect->transform[r][1] *= gm;
+        io_effect->transform[r][2] *= bm;
+    }
+}
+
+void mag_compute_effective_matrix(const AppSettings *settings, bool is_paused, int override_kelvin, MAGCOLOREFFECT *out_effect) {
+    if (!out_effect) return;
+    if (!settings || is_paused) {
+        memcpy(out_effect->transform, MAT_IDENTITY, sizeof(MAT_IDENTITY));
+        return;
+    }
+
+    if (settings->is_negative_enabled) {
+        mag_get_matrix_for_settings(settings->active_color_effect, settings, out_effect);
+    } else {
+        memcpy(out_effect->transform, MAT_IDENTITY, sizeof(MAT_IDENTITY));
+    }
+
+    int eff_kelvin = 6500;
+    if (override_kelvin > 0) {
+        eff_kelvin = override_kelvin;
+    } else if (settings->color_temp_enabled) {
+        eff_kelvin = settings->color_temp_kelvin;
+    }
+
+    if (eff_kelvin < 6500) {
+        mag_apply_kelvin_to_matrix(out_effect, eff_kelvin);
+    }
+}
+
+void mag_lerp_matrix(const MAGCOLOREFFECT *a, const MAGCOLOREFFECT *b, float t, MAGCOLOREFFECT *out_effect) {
+    if (!a || !b || !out_effect) return;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float inv = 1.0f - t;
+    for (int r = 0; r < 5; r++) {
+        for (int c = 0; c < 5; c++) {
+            out_effect->transform[r][c] = a->transform[r][c] * inv + b->transform[r][c] * t;
+        }
+    }
+}
+
+bool mag_matrices_equal(const MAGCOLOREFFECT *a, const MAGCOLOREFFECT *b) {
+    if (!a || !b) return false;
+    for (int r = 0; r < 5; r++) {
+        for (int c = 0; c < 5; c++) {
+            if (fabsf(a->transform[r][c] - b->transform[r][c]) > 0.0005f) return false;
+        }
+    }
+    return true;
+}
+
+bool mag_is_identity_matrix(const MAGCOLOREFFECT *effect) {
+    if (!effect) return true;
+    for (int r = 0; r < 5; r++) {
+        for (int c = 0; c < 5; c++) {
+            float want = (r == c) ? 1.0f : 0.0f;
+            if (fabsf(effect->transform[r][c] - want) > 0.0005f) return false;
+        }
+    }
+    return true;
 }

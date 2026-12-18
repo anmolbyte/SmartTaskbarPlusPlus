@@ -76,3 +76,4 @@ Win11AppBarAction taskbar_decide_win11_appbar_action(const bool *want_show, cons
                                                    bool is_currently_autohide, bool grace_active);
 bool taskbar_rect_or_zoom_obscures_taskbar(const TaskbarInfo *tb, const RECT *win_rect,
                                           HMONITOR win_mon, bool is_zoomed);
+bool taskbar_window_passes_filter(const AppSettings *settings, const char *exe_name, const wchar_t *class_name);

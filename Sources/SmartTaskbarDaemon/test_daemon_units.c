@@ -1093,6 +1093,157 @@ int test_twinkle_monitorian_features(void) {
     return 0;
 }
 
+static int test_part2_flux_solar_features(void) {
+    printf("[TEST] Part 2 f.lux / CareUEyes & Solar Location features...\n");
+
+    /* 1. Kelvin to RGB */
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    mag_kelvin_to_rgb(6500, &r, &g, &b);
+    ASSERT_TRUE(fabs(r - 1.0f) < 0.01f && fabs(g - 1.0f) < 0.01f && fabs(b - 1.0f) < 0.01f);
+    mag_kelvin_to_rgb(2700, &r, &g, &b);
+    ASSERT_TRUE(r > g && g > b && b > 0.0f && r <= 1.0f);
+
+    /* 2. Effective matrix composition + pause override */
+    AppSettings s;
+    settings_get_default(&s);
+    s.is_negative_enabled = false;
+    s.color_temp_enabled = true;
+    s.color_temp_kelvin = 3000;
+    MAGCOLOREFFECT fx;
+    mag_compute_effective_matrix(&s, true, -1, &fx);
+    ASSERT_TRUE(mag_is_identity_matrix(&fx));
+
+    mag_compute_effective_matrix(&s, false, -1, &fx);
+    ASSERT_TRUE(!mag_is_identity_matrix(&fx));
+    ASSERT_TRUE(fx.transform[0][0] > fx.transform[2][2]);
+
+    /* Negative + Kelvin composition */
+    s.is_negative_enabled = true;
+    settings_copy_str(s.active_color_effect, sizeof(s.active_color_effect), "Negative");
+    MAGCOLOREFFECT negFx;
+    mag_compute_effective_matrix(&s, false, 3000, &negFx);
+    ASSERT_TRUE(negFx.transform[0][0] < 0.0f);
+    ASSERT_TRUE(fabs(negFx.transform[0][0]) > fabs(negFx.transform[2][2]));
+
+    /* Override kelvin applies even if color_temp_enabled is false */
+    s.is_negative_enabled = false;
+    s.color_temp_enabled = false;
+    MAGCOLOREFFECT ovFx;
+    mag_compute_effective_matrix(&s, false, 2700, &ovFx);
+    ASSERT_TRUE(!mag_is_identity_matrix(&ovFx));
+
+    /* 3. Matrix lerp & equality */
+    MAGCOLOREFFECT idFx, midFx;
+    memset(&idFx, 0, sizeof(idFx));
+    for (int i = 0; i < 5; i++) idFx.transform[i][i] = 1.0f;
+    mag_lerp_matrix(&idFx, &fx, 0.5f, &midFx);
+    ASSERT_TRUE(fabs(midFx.transform[2][2] - (0.5f + 0.5f * fx.transform[2][2])) < 0.001f);
+    ASSERT_TRUE(mag_matrices_equal(&idFx, &idFx));
+    ASSERT_TRUE(!mag_matrices_equal(&idFx, &fx));
+
+    /* 4. NOAA solar sunrise/sunset + night factor */
+    int sr = 0, ss = 0;
+    /* San Francisco (37.77, -122.42) on 2026-06-21, PDT (UTC-7 = -420 min) */
+    bool ok = solar_calc_sunrise_sunset(2026, 6, 21, 37.77, -122.42, -420, &sr, &ss);
+    ASSERT_TRUE(ok);
+    ASSERT_TRUE(sr > 300 && sr < 420);   /* ~05:48 */
+    ASSERT_TRUE(ss > 1170 && ss < 1290); /* ~20:35 */
+
+    /* Polar night should return false */
+    ASSERT_TRUE(!solar_calc_sunrise_sunset(2026, 12, 21, 80.0, 0.0, 0, &sr, &ss));
+
+    /* Night factor: day = 0, night = 1, midpoint of transition = 0.5 */
+    ASSERT_TRUE(fabs(solar_compute_night_factor(720, 360, 1200, 60) - 0.0) < 0.001);
+    ASSERT_TRUE(fabs(solar_compute_night_factor(100, 360, 1200, 60) - 1.0) < 0.001);
+    ASSERT_TRUE(fabs(solar_compute_night_factor(1230, 360, 1200, 60) - 0.5) < 0.001);
+    ASSERT_TRUE(fabs(solar_compute_night_factor(390, 360, 1200, 60) - 0.5) < 0.001);
+
+    /* 5. Settings JSON roundtrip */
+    s.color_temp_enabled = true;
+    s.color_temp_kelvin = 3400;
+    s.smooth_transitions = true;
+    s.pause_app_count = 2;
+    settings_copy_str(s.pause_apps[0], sizeof(s.pause_apps[0]), "photoshop.exe");
+    settings_copy_str(s.pause_apps[1], sizeof(s.pause_apps[1]), "vlc.exe");
+    s.solar_enabled = true;
+    s.solar_latitude = 37.7749;
+    s.solar_longitude = -122.4194;
+    s.solar_day_brightness = 85;
+    s.solar_night_brightness = 25;
+    s.solar_day_kelvin = 6200;
+    s.solar_night_kelvin = 2700;
+    s.solar_transition_min = 45;
+    s.solar_control_brightness = true;
+    s.solar_control_kelvin = false;
+
+    ASSERT_TRUE(settings_save(&s));
+    AppSettings loaded;
+    settings_get_default(&loaded);
+    ASSERT_TRUE(settings_load(&loaded));
+    ASSERT_TRUE(loaded.color_temp_enabled == true);
+    ASSERT_TRUE(loaded.color_temp_kelvin == 3400);
+    ASSERT_TRUE(loaded.smooth_transitions == true);
+    ASSERT_TRUE(loaded.pause_app_count == 2);
+    ASSERT_TRUE(strcmp(loaded.pause_apps[0], "photoshop.exe") == 0);
+    ASSERT_TRUE(strcmp(loaded.pause_apps[1], "vlc.exe") == 0);
+    ASSERT_TRUE(loaded.solar_enabled == true);
+    ASSERT_TRUE(fabs(loaded.solar_latitude - 37.7749) < 0.001);
+    ASSERT_TRUE(fabs(loaded.solar_longitude - (-122.4194)) < 0.001);
+    ASSERT_TRUE(loaded.solar_day_brightness == 85);
+    ASSERT_TRUE(loaded.solar_night_brightness == 25);
+    ASSERT_TRUE(loaded.solar_day_kelvin == 6200);
+    ASSERT_TRUE(loaded.solar_night_kelvin == 2700);
+    ASSERT_TRUE(loaded.solar_transition_min == 45);
+    ASSERT_TRUE(loaded.solar_control_brightness == true);
+    ASSERT_TRUE(loaded.solar_control_kelvin == false);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
+static int test_part3_taskbar_filter_and_per_mon(void) {
+    printf("[TEST] Part 3 Per-monitor auto-hide & Taskbar window filter...\n");
+
+    AppSettings s;
+    settings_get_default(&s);
+    ASSERT_TRUE(s.per_monitor_autohide == false);
+    ASSERT_TRUE(s.taskbar_filter_mode == 0);
+    ASSERT_TRUE(s.taskbar_filter_count == 0);
+
+    /* Disabled mode always passes */
+    ASSERT_TRUE(taskbar_window_passes_filter(&s, "rainmeter.exe", L"RainmeterMeterWindow"));
+
+    /* Blacklist mode ignores matching exe or class name (case-insensitive) */
+    s.taskbar_filter_mode = 1;
+    s.taskbar_filter_count = 2;
+    settings_copy_str(s.taskbar_filter_apps[0], 64, "rainmeter.exe");
+    settings_copy_str(s.taskbar_filter_apps[1], 64, "FloatingWidgetClass");
+    ASSERT_TRUE(!taskbar_window_passes_filter(&s, "Rainmeter.EXE", L"AnyClass"));
+    ASSERT_TRUE(!taskbar_window_passes_filter(&s, "other.exe", L"floatingwidgetclass"));
+    ASSERT_TRUE(taskbar_window_passes_filter(&s, "chrome.exe", L"Chrome_WidgetWin_1"));
+
+    /* Whitelist mode only passes matching exe or class name */
+    s.taskbar_filter_mode = 2;
+    ASSERT_TRUE(taskbar_window_passes_filter(&s, "rainmeter.exe", L"AnyClass"));
+    ASSERT_TRUE(taskbar_window_passes_filter(&s, "other.exe", L"FloatingWidgetClass"));
+    ASSERT_TRUE(!taskbar_window_passes_filter(&s, "chrome.exe", L"Chrome_WidgetWin_1"));
+
+    /* Settings JSON roundtrip */
+    s.per_monitor_autohide = true;
+    ASSERT_TRUE(settings_save(&s));
+    AppSettings loaded;
+    settings_get_default(&loaded);
+    ASSERT_TRUE(settings_load(&loaded));
+    ASSERT_TRUE(loaded.per_monitor_autohide == true);
+    ASSERT_TRUE(loaded.taskbar_filter_mode == 2);
+    ASSERT_TRUE(loaded.taskbar_filter_count == 2);
+    ASSERT_TRUE(strcmp(loaded.taskbar_filter_apps[0], "rainmeter.exe") == 0);
+    ASSERT_TRUE(strcmp(loaded.taskbar_filter_apps[1], "FloatingWidgetClass") == 0);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
 int main(void) {
     printf("===========================================\n");
     printf("SmartTaskbar++ Unit Tests\n");
@@ -1119,6 +1270,8 @@ int main(void) {
     res |= test_preferences_export_import();
     res |= test_audit_regression_fixes();
     res |= test_twinkle_monitorian_features();
+    res |= test_part2_flux_solar_features();
+    res |= test_part3_taskbar_filter_and_per_mon();
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);

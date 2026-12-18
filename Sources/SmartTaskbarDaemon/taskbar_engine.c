@@ -1227,12 +1227,94 @@ static bool area_compare(const RECT *winRect, HMONITOR mon) {
     return true;
 }
 
-static bool check_if_window_should_hide_taskbar(const TaskbarInfo *tb, HWND hwnd) {
+bool taskbar_window_passes_filter(const AppSettings *settings, const char *exe_name, const wchar_t *class_name) {
+    if (!settings || settings->taskbar_filter_mode == 0 || settings->taskbar_filter_count <= 0) {
+        return true;
+    }
+    char cls_utf8[128];
+    cls_utf8[0] = '\0';
+    if (class_name && class_name[0]) {
+        WideCharToMultiByte(CP_UTF8, 0, class_name, -1, cls_utf8, (int)sizeof(cls_utf8), NULL, NULL);
+    }
+    bool matched = false;
+    for (int i = 0; i < settings->taskbar_filter_count && i < MAX_TASKBAR_FILTER_APPS; i++) {
+        const char *entry = settings->taskbar_filter_apps[i];
+        if (!entry[0]) continue;
+        if (exe_name && exe_name[0] && _stricmp(entry, exe_name) == 0) {
+            matched = true;
+            break;
+        }
+        if (cls_utf8[0] && _stricmp(entry, cls_utf8) == 0) {
+            matched = true;
+            break;
+        }
+    }
+    /* mode 1 = Blacklist (ignore matched), mode 2 = Whitelist (only react to matched) */
+    return (settings->taskbar_filter_mode == 1) ? !matched : matched;
+}
+
+static bool window_passes_taskbar_filter(const AppSettings *settings, HWND hwnd, const wchar_t *cls) {
+    if (!settings || settings->taskbar_filter_mode == 0 || settings->taskbar_filter_count <= 0) {
+        return true;
+    }
+    char exe_utf8[128];
+    exe_utf8[0] = '\0';
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != 0) {
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hProc) {
+            wchar_t path[MAX_PATH];
+            DWORD sz = MAX_PATH;
+            if (QueryFullProcessImageNameW(hProc, 0, path, &sz)) {
+                const wchar_t *base = wcsrchr(path, L'\\');
+                base = base ? (base + 1) : path;
+                WideCharToMultiByte(CP_UTF8, 0, base, -1, exe_utf8, (int)sizeof(exe_utf8), NULL, NULL);
+            }
+            CloseHandle(hProc);
+        }
+    }
+    return taskbar_window_passes_filter(settings, exe_utf8, cls);
+}
+
+static HWND g_perMonHidden[MAX_TASKBARS];
+static int g_perMonHiddenCount = 0;
+
+static void per_mon_set_hidden(HWND h, bool hide) {
+    if (!h || !IsWindow(h)) return;
+    int idx = -1;
+    for (int i = 0; i < g_perMonHiddenCount; i++) {
+        if (g_perMonHidden[i] == h) { idx = i; break; }
+    }
+    if (hide) {
+        if (idx < 0 && g_perMonHiddenCount < MAX_TASKBARS) {
+            g_perMonHidden[g_perMonHiddenCount++] = h;
+        }
+        if (IsWindowVisible(h)) {
+            ShowWindow(h, SW_HIDE);
+        }
+    } else if (idx >= 0) {
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        g_perMonHidden[idx] = g_perMonHidden[--g_perMonHiddenCount];
+    }
+}
+
+static void restore_all_per_mon_hidden(void) {
+    for (int i = 0; i < g_perMonHiddenCount; i++) {
+        if (g_perMonHidden[i] && IsWindow(g_perMonHidden[i])) {
+            ShowWindow(g_perMonHidden[i], SW_SHOWNOACTIVATE);
+        }
+    }
+    g_perMonHiddenCount = 0;
+}
+
+static bool check_if_window_should_hide_taskbar(const TaskbarInfo *tb, HWND hwnd, const AppSettings *settings) {
     if (!hwnd || hwnd == tb->handle || is_window_invisible(hwnd) || IsIconic(hwnd)) return false;
 
     wchar_t cls[128];
     if (GetClassNameW(hwnd, cls, 128) > 0 && is_ignored_shell_class(cls)) return false;
     if (is_overlay_or_tool_window(hwnd)) return false;
+    if (!window_passes_taskbar_filter(settings, hwnd, cls)) return false;
 
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     bool is_zoomed = (IsZoomed(hwnd) != FALSE);
@@ -1257,6 +1339,7 @@ typedef struct {
     VisibleWinInfo items[MAX_ENUM_WINDOWS];
     int count;
     HWND fg;
+    const AppSettings *settings;
 } VisibleWinList;
 
 static BOOL CALLBACK enum_visible_windows_proc(HWND hwnd, LPARAM lParam) {
@@ -1269,6 +1352,7 @@ static BOOL CALLBACK enum_visible_windows_proc(HWND hwnd, LPARAM lParam) {
     if (is_ignored_shell_class(cls)) return TRUE;
 
     if (is_overlay_or_tool_window(hwnd)) return TRUE;
+    if (!window_passes_taskbar_filter(list->settings, hwnd, cls)) return TRUE;
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -1304,11 +1388,11 @@ static BOOL CALLBACK enum_visible_windows_proc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-static bool has_live_stack_obscurer(TaskbarState *st) {
+static bool has_live_stack_obscurer(TaskbarState *st, const AppSettings *settings) {
     int writeIdx = 0;
     for (int i = 0; i < st->hiding_windows.count; i++) {
         HWND h = st->hiding_windows.items[i];
-        if (IsWindow(h) && check_if_window_should_hide_taskbar(&st->info, h)) {
+        if (IsWindow(h) && check_if_window_should_hide_taskbar(&st->info, h, settings)) {
             st->hiding_windows.items[writeIdx++] = h;
         }
     }
@@ -1317,7 +1401,7 @@ static bool has_live_stack_obscurer(TaskbarState *st) {
 }
 
 /* Fast O(1) obscurer check before resorting to EnumWindows */
-static bool evaluate_fast_obscured(TaskbarState *st, HWND fg) {
+static bool evaluate_fast_obscured(TaskbarState *st, HWND fg, const AppSettings *settings) {
     const TaskbarInfo *tb = &st->info;
 
     if (fg && fg != tb->handle && !is_window_invisible(fg) && !IsIconic(fg) && !is_overlay_or_tool_window(fg)) {
@@ -1331,7 +1415,8 @@ static bool evaluate_fast_obscured(TaskbarState *st, HWND fg) {
                 GetWindowThreadProcessId(fg, &pid);
                 if (pid != 0) {
                     wchar_t cls[128];
-                    if (GetClassNameW(fg, cls, 128) > 0 && !is_ignored_shell_class(cls)) {
+                    if (GetClassNameW(fg, cls, 128) > 0 && !is_ignored_shell_class(cls) &&
+                        window_passes_taskbar_filter(settings, fg, cls)) {
                         if (!stack_contains(&st->hiding_windows, fg) &&
                             (is_zoomed || area_compare(&fgRect, fgMon))) {
                             stack_push(&st->hiding_windows, fg);
@@ -1347,7 +1432,7 @@ static bool evaluate_fast_obscured(TaskbarState *st, HWND fg) {
         st->last_fg = fg;
     }
 
-    return has_live_stack_obscurer(st);
+    return has_live_stack_obscurer(st, settings);
 }
 
 static bool evaluate_enum_obscured(TaskbarState *st, const VisibleWinList *wins) {
@@ -1702,7 +1787,7 @@ void taskbar_engine_tick(const AppSettings *settings) {
                 want_show[i] = true;
                 decided[i] = true;
                 any_hover = true;
-            } else if (evaluate_fast_obscured(&g_taskbars[i], fg)) {
+            } else if (evaluate_fast_obscured(&g_taskbars[i], fg, settings)) {
                 want_show[i] = false;
                 decided[i] = true;
             } else {
@@ -1719,6 +1804,7 @@ void taskbar_engine_tick(const AppSettings *settings) {
             VisibleWinList *wins = (VisibleWinList *)calloc(1, sizeof(VisibleWinList));
             if (wins) {
                 wins->fg = fg;
+                wins->settings = settings;
                 EnumWindows(enum_visible_windows_proc, (LPARAM)wins);
 
                 for (int i = 0; i < g_taskbarCount; i++) {
@@ -1734,6 +1820,22 @@ void taskbar_engine_tick(const AppSettings *settings) {
         bool is_win11 = detect_is_windows_11();
         HWND hMain = get_main_taskbar_handle();
         bool grace_active = (g_lastHoverOrMenuTick != 0 && (now - g_lastHoverOrMenuTick) < HIDE_GRACE_MS);
+
+        if (settings->per_monitor_autohide) {
+            for (int i = 0; i < g_taskbarCount; i++) {
+                bool show_tb = want_show[i] || mouse_hover[i];
+                if (!show_tb && grace_active) {
+                    g_fastTickRequested = true;
+                    continue;
+                }
+                per_mon_set_hidden(infos[i].handle, !show_tb);
+            }
+            g_timerCount = (g_timerCount + 1) % 7200;
+            return;
+        }
+        if (g_perMonHiddenCount > 0) {
+            restore_all_per_mon_hidden();
+        }
 
         if (is_win11 && hMain) {
             /* Use official ABM_SETSTATE on Win11 so all monitor taskbars show/hide reliably */
@@ -1825,6 +1927,7 @@ void taskbar_engine_tick(const AppSettings *settings) {
 }
 
 void taskbar_engine_restore(bool show_taskbar) {
+    restore_all_per_mon_hidden();
     HWND h = get_main_taskbar_handle();
     if (h) {
         if (show_taskbar) {

@@ -231,6 +231,23 @@ void settings_get_default(AppSettings *settings) {
     settings->disable_large_screen_override = true;
     settings->is_negative_enabled = false;
     strncpy(settings->active_color_effect, "Negative", sizeof(settings->active_color_effect) - 1);
+    settings->color_temp_enabled = false;
+    settings->color_temp_kelvin = 6500;
+    settings->smooth_transitions = true;
+    settings->pause_app_count = 0;
+    settings->per_monitor_autohide = false;
+    settings->taskbar_filter_mode = 0;
+    settings->taskbar_filter_count = 0;
+    settings->solar_enabled = false;
+    settings->solar_latitude = 37.7749;
+    settings->solar_longitude = -122.4194;
+    settings->solar_day_brightness = 80;
+    settings->solar_night_brightness = 25;
+    settings->solar_day_kelvin = 6500;
+    settings->solar_night_kelvin = 3400;
+    settings->solar_transition_min = 30;
+    settings->solar_control_brightness = true;
+    settings->solar_control_kelvin = true;
     settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
     settings->right_click_action = CLICK_ACTION_OPEN_MENU;
     settings->detection_mode = SCREEN_DETECTION_PRIMARY;
@@ -378,6 +395,23 @@ static bool has_any_known_settings_key(const JsonValue *root) {
         "DisableLargeScreenOverride",
         "IsNegativeModeEnabled",
         "ActiveColorEffect",
+        "ColorTempEnabled",
+        "ColorTempKelvin",
+        "SmoothTransitions",
+        "PauseApps",
+        "PerMonitorAutoHide",
+        "TaskbarFilterMode",
+        "TaskbarFilterApps",
+        "SolarEnabled",
+        "SolarLatitude",
+        "SolarLongitude",
+        "SolarDayBrightness",
+        "SolarNightBrightness",
+        "SolarDayKelvin",
+        "SolarNightKelvin",
+        "SolarTransitionMin",
+        "SolarControlBrightness",
+        "SolarControlKelvin",
         "ClickAction",
         "RightClickAction",
         "LargeScreenDetectionMode",
@@ -499,6 +533,60 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
     const char *eff = json_get_string_member(root, "ActiveColorEffect", "Negative");
     safe_copy_str(settings->active_color_effect, sizeof(settings->active_color_effect),
                   (eff && *eff) ? eff : "Negative");
+
+    settings->color_temp_enabled = json_get_bool_member(root, "ColorTempEnabled", false);
+    settings->color_temp_kelvin = json_as_int(json_object_get(root, "ColorTempKelvin"), 6500);
+    if (settings->color_temp_kelvin < 1900) settings->color_temp_kelvin = 1900;
+    if (settings->color_temp_kelvin > 6500) settings->color_temp_kelvin = 6500;
+    settings->smooth_transitions = json_get_bool_member(root, "SmoothTransitions", true);
+    settings->per_monitor_autohide = json_get_bool_member(root, "PerMonitorAutoHide", false);
+    settings->taskbar_filter_mode = json_as_int(json_object_get(root, "TaskbarFilterMode"), 0);
+    if (settings->taskbar_filter_mode < 0 || settings->taskbar_filter_mode > 2) settings->taskbar_filter_mode = 0;
+
+    JsonValue *v_tf = json_object_get(root, "TaskbarFilterApps");
+    if (v_tf && v_tf->type == JSON_ARRAY) {
+        for (size_t i = 0; i < v_tf->u.arr.count && settings->taskbar_filter_count < MAX_TASKBAR_FILTER_APPS; i++) {
+            JsonValue *item = v_tf->u.arr.items[i];
+            if (!item || item->type != JSON_STRING || !item->u.str_val || !*item->u.str_val) continue;
+            safe_copy_str(settings->taskbar_filter_apps[settings->taskbar_filter_count++], 64, item->u.str_val);
+        }
+    }
+
+    JsonValue *v_pa = json_object_get(root, "PauseApps");
+    if (v_pa && v_pa->type == JSON_ARRAY) {
+        for (size_t i = 0; i < v_pa->u.arr.count && settings->pause_app_count < MAX_PAUSE_APPS; i++) {
+            JsonValue *item = v_pa->u.arr.items[i];
+            if (!item || item->type != JSON_STRING || !item->u.str_val || !*item->u.str_val) continue;
+            safe_copy_str(settings->pause_apps[settings->pause_app_count++], 64, item->u.str_val);
+        }
+    }
+
+    settings->solar_enabled = json_get_bool_member(root, "SolarEnabled", false);
+    settings->solar_latitude = json_get_number_member(root, "SolarLatitude", 37.7749);
+    if (!isfinite(settings->solar_latitude) || settings->solar_latitude < -90.0 || settings->solar_latitude > 90.0) {
+        settings->solar_latitude = 37.7749;
+    }
+    settings->solar_longitude = json_get_number_member(root, "SolarLongitude", -122.4194);
+    if (!isfinite(settings->solar_longitude) || settings->solar_longitude < -180.0 || settings->solar_longitude > 180.0) {
+        settings->solar_longitude = -122.4194;
+    }
+    settings->solar_day_brightness = json_as_int(json_object_get(root, "SolarDayBrightness"), 80);
+    if (settings->solar_day_brightness < 0) settings->solar_day_brightness = 0;
+    if (settings->solar_day_brightness > 100) settings->solar_day_brightness = 100;
+    settings->solar_night_brightness = json_as_int(json_object_get(root, "SolarNightBrightness"), 25);
+    if (settings->solar_night_brightness < 0) settings->solar_night_brightness = 0;
+    if (settings->solar_night_brightness > 100) settings->solar_night_brightness = 100;
+    settings->solar_day_kelvin = json_as_int(json_object_get(root, "SolarDayKelvin"), 6500);
+    if (settings->solar_day_kelvin < 1900) settings->solar_day_kelvin = 1900;
+    if (settings->solar_day_kelvin > 6500) settings->solar_day_kelvin = 6500;
+    settings->solar_night_kelvin = json_as_int(json_object_get(root, "SolarNightKelvin"), 3400);
+    if (settings->solar_night_kelvin < 1900) settings->solar_night_kelvin = 1900;
+    if (settings->solar_night_kelvin > 6500) settings->solar_night_kelvin = 6500;
+    settings->solar_transition_min = json_as_int(json_object_get(root, "SolarTransitionMin"), 30);
+    if (settings->solar_transition_min < 0) settings->solar_transition_min = 0;
+    if (settings->solar_transition_min > 180) settings->solar_transition_min = 180;
+    settings->solar_control_brightness = json_get_bool_member(root, "SolarControlBrightness", true);
+    settings->solar_control_kelvin = json_get_bool_member(root, "SolarControlKelvin", true);
 
     /* ClickAction (Left Click) & RightClickAction (Right Click) */
     settings->click_action = parse_click_action(json_object_get(root, "ClickAction"), CLICK_ACTION_TOGGLE_INVERSION);
@@ -877,7 +965,46 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
     ok = ok && json_set_owned(root, "DisableLargeScreenOverride", json_new_bool(settings->disable_large_screen_override));
     ok = ok && json_set_owned(root, "IsNegativeModeEnabled", json_new_bool(settings->is_negative_enabled));
     ok = ok && json_set_owned(root, "ActiveColorEffect", json_new_string(settings->active_color_effect));
+    ok = ok && json_set_owned(root, "ColorTempEnabled", json_new_bool(settings->color_temp_enabled));
+    ok = ok && json_set_owned(root, "ColorTempKelvin", json_new_number((double)settings->color_temp_kelvin));
+    ok = ok && json_set_owned(root, "SmoothTransitions", json_new_bool(settings->smooth_transitions));
+    ok = ok && json_set_owned(root, "PerMonitorAutoHide", json_new_bool(settings->per_monitor_autohide));
+    ok = ok && json_set_owned(root, "TaskbarFilterMode", json_new_number((double)settings->taskbar_filter_mode));
+    ok = ok && json_set_owned(root, "SolarEnabled", json_new_bool(settings->solar_enabled));
+    ok = ok && json_set_owned(root, "SolarLatitude", json_new_number(settings->solar_latitude));
+    ok = ok && json_set_owned(root, "SolarLongitude", json_new_number(settings->solar_longitude));
+    ok = ok && json_set_owned(root, "SolarDayBrightness", json_new_number((double)settings->solar_day_brightness));
+    ok = ok && json_set_owned(root, "SolarNightBrightness", json_new_number((double)settings->solar_night_brightness));
+    ok = ok && json_set_owned(root, "SolarDayKelvin", json_new_number((double)settings->solar_day_kelvin));
+    ok = ok && json_set_owned(root, "SolarNightKelvin", json_new_number((double)settings->solar_night_kelvin));
+    ok = ok && json_set_owned(root, "SolarTransitionMin", json_new_number((double)settings->solar_transition_min));
+    ok = ok && json_set_owned(root, "SolarControlBrightness", json_new_bool(settings->solar_control_brightness));
+    ok = ok && json_set_owned(root, "SolarControlKelvin", json_new_bool(settings->solar_control_kelvin));
     if (!ok) { json_free(root); return NULL; }
+
+    JsonValue *arr_pa = json_new_array();
+    if (!arr_pa) { json_free(root); return NULL; }
+    for (int i = 0; i < settings->pause_app_count && i < MAX_PAUSE_APPS; i++) {
+        if (!settings->pause_apps[i][0]) continue;
+        if (!json_append_owned(arr_pa, json_new_string(settings->pause_apps[i]))) {
+            json_free(arr_pa);
+            json_free(root);
+            return NULL;
+        }
+    }
+    if (!json_set_owned(root, "PauseApps", arr_pa)) { json_free(root); return NULL; }
+
+    JsonValue *arr_tf = json_new_array();
+    if (!arr_tf) { json_free(root); return NULL; }
+    for (int i = 0; i < settings->taskbar_filter_count && i < MAX_TASKBAR_FILTER_APPS; i++) {
+        if (!settings->taskbar_filter_apps[i][0]) continue;
+        if (!json_append_owned(arr_tf, json_new_string(settings->taskbar_filter_apps[i]))) {
+            json_free(arr_tf);
+            json_free(root);
+            return NULL;
+        }
+    }
+    if (!json_set_owned(root, "TaskbarFilterApps", arr_tf)) { json_free(root); return NULL; }
 
     ok = ok && json_set_owned(root, "ClickAction", json_new_string(click_action_to_str(settings->click_action)));
     ok = ok && json_set_owned(root, "RightClickAction", json_new_string(click_action_to_str(settings->right_click_action)));

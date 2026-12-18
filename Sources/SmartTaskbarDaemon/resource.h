@@ -46,3 +46,4 @@
 #define WM_APP_SYNC_TIMER               (WM_APP + 7)
 #define WM_APP_UPDATE_BALLOON_CLICK     (WM_APP + 8)
 #define WM_APP_SHOW_SETTINGS_TAB        (WM_APP + 9)
+#define WM_APP_APPLY_COLOR_EFFECT       (WM_APP + 10)
