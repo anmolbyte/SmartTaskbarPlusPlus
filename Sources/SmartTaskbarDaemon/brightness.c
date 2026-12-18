@@ -523,6 +523,8 @@ static void init_external_monitor_entry(MonitorInfo *m, const DetectEnumCtx *ctx
     }
     wcsncpy(m->display_name, m->model_name, 127);
     m->current_brightness = 50;
+    m->current_contrast = -1;
+    m->current_volume = -1;
     m->min_brightness = 0;
     m->max_brightness = 100;
     m->clamp_min = 0;
@@ -624,6 +626,14 @@ static BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC hdc, LPRECT lpRect, LPA
             m->min_brightness = 0;
             m->max_brightness = 100;
             m->use_high_level_bri = false;
+        }
+        m->current_contrast = -1;
+        m->current_volume = -1;
+        if (GetVCPFeatureAndVCPFeatureReply(pPhys[i].hPhysicalMonitor, 0x12, &pvct, &vcpCur, &vcpMax) && vcpMax > 0) {
+            m->current_contrast = ddc_scale_from_raw(vcpCur, vcpMax);
+        }
+        if (GetVCPFeatureAndVCPFeatureReply(pPhys[i].hPhysicalMonitor, 0x62, &pvct, &vcpCur, &vcpMax) && vcpMax > 0) {
+            m->current_volume = ddc_scale_from_raw(vcpCur, vcpMax);
         }
 
         daemon_log("EnumMonitorsProc: slot=%d dev='%ls' model='%ls' pPhys[%lu]=%p cur=%d",
@@ -1626,8 +1636,10 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                             g_extra[i].cached_contrast = new_con;
                             g_extra[i].contrast_max = new_max;
                             g_extra[i].last_contrast_ms = GetTickCount64();
+                            g_monitors[i].current_contrast = new_con;
                         }
                         LeaveCriticalSection(&g_cs);
+                        if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_SYNC_TIMER, 0, 0);
                     }
                 }
 
@@ -1649,8 +1661,10 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
                             g_extra[i].cached_volume = new_vol;
                             g_extra[i].volume_max = new_max;
                             g_extra[i].last_volume_ms = GetTickCount64();
+                            g_monitors[i].current_volume = new_vol;
                         }
                         LeaveCriticalSection(&g_cs);
+                        if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_SYNC_TIMER, 0, 0);
                     }
                 }
 

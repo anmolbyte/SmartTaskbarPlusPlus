@@ -20,6 +20,8 @@ typedef struct {
     bool use_high_level_bri;      /* true if GetMonitorBrightness was needed instead of VCP 0x10 */
     HANDLE physical_handle;
     int current_brightness;       /* 0 to 100 */
+    int current_contrast;         /* 0 to 100, -1 if unavailable */
+    int current_volume;           /* 0 to 100, -1 if unavailable */
     int min_brightness;
     int max_brightness;
     int clamp_min;                /* User-configured min % (0..100) */

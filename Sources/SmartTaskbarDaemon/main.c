@@ -25,7 +25,8 @@
 #define IDT_UPDATE_PENDING_TIMER  4
 #define IDT_AUTOMATION_TIMER      5
 #define IDT_TRANSITION_TIMER      6
-#define TRANS_TOTAL_STEPS         12
+#define TRANS_TIMER_MS            33
+#define TRANS_DEFAULT_STEPS       12
 
 #define ENGINE_FAST_MS            100
 #define ENGINE_STEADY_MS          250
@@ -183,14 +184,18 @@ static bool is_foreground_app_paused(void) {
     return paused;
 }
 
+static int g_transTotalSteps = TRANS_DEFAULT_STEPS;
+
 static void apply_effective_color_effect(HWND hwnd, bool allow_smooth) {
     if (g_cleanedUp || !hwnd || !IsWindow(hwnd)) return;
 
     MAGCOLOREFFECT target;
     bool smooth = false;
+    int transMs = 400;
     settings_lock();
     mag_compute_effective_matrix(&g_settings, g_fxPausedByApp, g_solarCurrentKelvin, &target);
     smooth = (allow_smooth && g_settings.smooth_transitions);
+    transMs = g_settings.smooth_transition_ms;
     settings_unlock();
 
     MAGCOLOREFFECT cur;
@@ -220,8 +225,10 @@ static void apply_effective_color_effect(HWND hwnd, bool allow_smooth) {
     g_transStartMat = cur;
     g_transTargetMat = target;
     g_transStep = 0;
+    g_transTotalSteps = transMs / TRANS_TIMER_MS;
+    if (g_transTotalSteps < 1) g_transTotalSteps = 1;
     g_transActive = true;
-    SetTimer(hwnd, IDT_TRANSITION_TIMER, 33, NULL);
+    SetTimer(hwnd, IDT_TRANSITION_TIMER, TRANS_TIMER_MS, NULL);
 }
 
 static void update_solar_state(HWND hwnd) {
@@ -315,6 +322,9 @@ static void reset_schedule_cursor(void) {
     g_schedPrevMin = -1;
 }
 
+static int g_solarSchedPrevYmd = 0;
+static int g_solarSchedPrevMin = -1;
+
 static void sync_automation_timer(HWND hwnd) {
     if (g_cleanedUp || !hwnd || !IsWindow(hwnd)) return;
 
@@ -323,11 +333,21 @@ static void sync_automation_timer(HWND hwnd) {
     int idle_sec = g_settings.idle_dim_timeout_sec;
     bool sched_on = g_settings.schedules_enabled;
     bool solar_on = g_settings.solar_enabled;
+    bool solar_sched_on = g_settings.solar_schedules_enabled;
     bool any_sched = false;
     if (sched_on) {
         for (int i = 0; i < g_settings.schedule_count && i < MAX_SCHEDULE_RULES; i++) {
             if (g_settings.schedules[i].enabled) {
                 any_sched = true;
+                break;
+            }
+        }
+    }
+    bool any_solar_sched = false;
+    if (solar_sched_on) {
+        for (int i = 0; i < g_settings.solar_schedule_count && i < MAX_SOLAR_SCHEDULE_RULES; i++) {
+            if (g_settings.solar_schedules[i].enabled) {
+                any_solar_sched = true;
                 break;
             }
         }
@@ -339,6 +359,10 @@ static void sync_automation_timer(HWND hwnd) {
     }
     if (!sched_on || !any_sched) {
         reset_schedule_cursor();
+    }
+    if (!solar_sched_on || !any_solar_sched) {
+        g_solarSchedPrevYmd = 0;
+        g_solarSchedPrevMin = -1;
     }
     if (!solar_on && (g_solarCurrentKelvin != 0 || g_solarLastBri != -1 || g_solarCachedYmd != 0)) {
         g_solarCurrentKelvin = 0;
@@ -358,7 +382,7 @@ static void sync_automation_timer(HWND hwnd) {
                 if (half > 5000UL) half = 5000UL;
                 desired = (UINT)half;
             }
-        } else if ((sched_on && any_sched) || solar_on) {
+        } else if ((sched_on && any_sched) || solar_on || (solar_sched_on && any_solar_sched)) {
             desired = 15000;
         }
     }
@@ -536,6 +560,13 @@ static void run_automation_tick(HWND hwnd) {
         if (sc > MAX_SCHEDULE_RULES) sc = MAX_SCHEDULE_RULES;
         memcpy(g_tickSnap.schedules, g_settings.schedules, sizeof(BrightnessScheduleRule) * (size_t)sc);
     }
+    g_tickSnap.solar_schedules_enabled = g_settings.solar_schedules_enabled;
+    g_tickSnap.solar_schedule_count = g_settings.solar_schedule_count;
+    if (g_tickSnap.solar_schedules_enabled && g_tickSnap.solar_schedule_count > 0) {
+        int ssc = g_tickSnap.solar_schedule_count;
+        if (ssc > MAX_SOLAR_SCHEDULE_RULES) ssc = MAX_SOLAR_SCHEDULE_RULES;
+        memcpy(g_tickSnap.solar_schedules, g_settings.solar_schedules, sizeof(SolarScheduleRule) * (size_t)ssc);
+    }
     settings_unlock();
 
     if (g_tickSnap.schedules_enabled && g_tickSnap.schedule_count > 0) {
@@ -590,6 +621,45 @@ static void run_automation_tick(HWND hwnd) {
     }
 
     update_solar_state(hwnd);
+
+    if (g_tickSnap.solar_schedules_enabled && g_tickSnap.solar_schedule_count > 0) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        int cur_ymd = (int)st.wYear * 10000 + (int)st.wMonth * 100 + (int)st.wDay;
+        int cur_min = (int)st.wHour * 60 + (int)st.wMinute;
+        if (g_solarSchedPrevYmd == 0) {
+            g_solarSchedPrevYmd = cur_ymd;
+            g_solarSchedPrevMin = cur_min - 1;
+        }
+        bool applied_solar_sched = false;
+        int sc = g_tickSnap.solar_schedule_count;
+        if (sc > MAX_SOLAR_SCHEDULE_RULES) sc = MAX_SOLAR_SCHEDULE_RULES;
+        for (int k = 0; k < sc; k++) {
+            const SolarScheduleRule *sr = &g_tickSnap.solar_schedules[k];
+            if (!sr->enabled) continue;
+            int rmin = sr->hour * 60 + sr->minute;
+            bool match = false;
+            if (cur_ymd == g_solarSchedPrevYmd) {
+                match = (rmin > g_solarSchedPrevMin && rmin <= cur_min);
+            } else {
+                match = (rmin > g_solarSchedPrevMin || rmin <= cur_min);
+            }
+            if (match) {
+                settings_lock();
+                g_settings.color_temp_enabled = true;
+                g_settings.color_temp_kelvin = sr->kelvin;
+                settings_unlock();
+                applied_solar_sched = true;
+            }
+        }
+        g_solarSchedPrevYmd = cur_ymd;
+        g_solarSchedPrevMin = cur_min;
+        if (applied_solar_sched) {
+            apply_effective_color_effect(hwnd, true);
+            settings_save_locked(&g_settings);
+            settings_ui_refresh();
+        }
+    }
 
     if (g_tickSnap.idle_dim_enabled) {
         LASTINPUTINFO lii;
@@ -659,7 +729,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     KillTimer(hwnd, IDT_TRANSITION_TIMER);
                 } else {
                     g_transStep++;
-                    if (g_transStep >= TRANS_TOTAL_STEPS) {
+                    if (g_transStep >= g_transTotalSteps) {
                         KillTimer(hwnd, IDT_TRANSITION_TIMER);
                         g_transActive = false;
                         if (mag_is_identity_matrix(&g_transTargetMat)) {
@@ -668,7 +738,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                             mag_apply_matrix(&g_transTargetMat);
                         }
                     } else {
-                        float t = (float)g_transStep / (float)TRANS_TOTAL_STEPS;
+                        float t = (float)g_transStep / (float)g_transTotalSteps;
                         t = t * t * (3.0f - 2.0f * t);
                         MAGCOLOREFFECT step;
                         mag_lerp_matrix(&g_transStartMat, &g_transTargetMat, t, &step);
@@ -689,6 +759,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             }
             apply_effective_color_effect(hwnd, lParam != 0);
             sync_automation_timer(hwnd);
+            tray_sync_icons(&g_settings);
             return 0;
 
         case WM_APP_SYNC_TIMER:
@@ -696,6 +767,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             taskbar_engine_on_shell_event();
             sync_engine_timer(hwnd);
             sync_automation_timer(hwnd);
+            tray_sync_icons(&g_settings);
             return 0;
 
         case WM_WTSSESSION_CHANGE:
@@ -1066,6 +1138,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     sync_automation_timer(hwnd);
     if (g_settings.solar_enabled) update_solar_state(hwnd);
     apply_effective_color_effect(hwnd, false);
+    tray_sync_icons(&g_settings);
 
     /* Open Settings on cold start unless launched silently, or if --settings is explicitly passed */
     if (!is_silent || cmdline_has_flag(lpCmdLine, L"--settings")) {

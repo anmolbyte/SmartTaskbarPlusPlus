@@ -233,7 +233,8 @@ void settings_get_default(AppSettings *settings) {
     strncpy(settings->active_color_effect, "Negative", sizeof(settings->active_color_effect) - 1);
     settings->color_temp_enabled = false;
     settings->color_temp_kelvin = 6500;
-    settings->smooth_transitions = true;
+    settings->smooth_transitions = false;
+    settings->smooth_transition_ms = 400;
     settings->pause_app_count = 0;
     settings->per_monitor_autohide = false;
     settings->taskbar_filter_mode = 0;
@@ -248,6 +249,9 @@ void settings_get_default(AppSettings *settings) {
     settings->solar_transition_min = 30;
     settings->solar_control_brightness = true;
     settings->solar_control_kelvin = true;
+    settings->solar_schedules_enabled = false;
+    settings->solar_schedule_count = 0;
+    settings->tray_icon_count = 0;
     settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
     settings->right_click_action = CLICK_ACTION_OPEN_MENU;
     settings->detection_mode = SCREEN_DETECTION_PRIMARY;
@@ -398,6 +402,7 @@ static bool has_any_known_settings_key(const JsonValue *root) {
         "ColorTempEnabled",
         "ColorTempKelvin",
         "SmoothTransitions",
+        "SmoothTransitionMs",
         "PauseApps",
         "PerMonitorAutoHide",
         "TaskbarFilterMode",
@@ -412,6 +417,9 @@ static bool has_any_known_settings_key(const JsonValue *root) {
         "SolarTransitionMin",
         "SolarControlBrightness",
         "SolarControlKelvin",
+        "SolarSchedulesEnabled",
+        "SolarSchedules",
+        "TrayIcons",
         "ClickAction",
         "RightClickAction",
         "LargeScreenDetectionMode",
@@ -538,7 +546,10 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
     settings->color_temp_kelvin = json_as_int(json_object_get(root, "ColorTempKelvin"), 6500);
     if (settings->color_temp_kelvin < 1900) settings->color_temp_kelvin = 1900;
     if (settings->color_temp_kelvin > 6500) settings->color_temp_kelvin = 6500;
-    settings->smooth_transitions = json_get_bool_member(root, "SmoothTransitions", true);
+    settings->smooth_transitions = json_get_bool_member(root, "SmoothTransitions", false);
+    settings->smooth_transition_ms = json_as_int(json_object_get(root, "SmoothTransitionMs"), 400);
+    if (settings->smooth_transition_ms < 100) settings->smooth_transition_ms = 100;
+    if (settings->smooth_transition_ms > 3000) settings->smooth_transition_ms = 3000;
     settings->per_monitor_autohide = json_get_bool_member(root, "PerMonitorAutoHide", false);
     settings->taskbar_filter_mode = json_as_int(json_object_get(root, "TaskbarFilterMode"), 0);
     if (settings->taskbar_filter_mode < 0 || settings->taskbar_filter_mode > 2) settings->taskbar_filter_mode = 0;
@@ -587,6 +598,47 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
     if (settings->solar_transition_min > 180) settings->solar_transition_min = 180;
     settings->solar_control_brightness = json_get_bool_member(root, "SolarControlBrightness", true);
     settings->solar_control_kelvin = json_get_bool_member(root, "SolarControlKelvin", true);
+    settings->solar_schedules_enabled = json_get_bool_member(root, "SolarSchedulesEnabled", false);
+    JsonValue *v_ss = json_object_get(root, "SolarSchedules");
+    if (v_ss && v_ss->type == JSON_ARRAY) {
+        for (size_t i = 0; i < v_ss->u.arr.count && settings->solar_schedule_count < MAX_SOLAR_SCHEDULE_RULES; i++) {
+            JsonValue *item = v_ss->u.arr.items[i];
+            if (!item || item->type != JSON_OBJECT) continue;
+            SolarScheduleRule *sr = &settings->solar_schedules[settings->solar_schedule_count++];
+            memset(sr, 0, sizeof(*sr));
+            const char *id = json_get_string_member(item, "Id", "");
+            if (id && id[0]) safe_copy_str(sr->id, sizeof(sr->id), id);
+            else snprintf(sr->id, sizeof(sr->id), "solar_%d", settings->solar_schedule_count);
+            sr->enabled = json_get_bool_member(item, "Enabled", true);
+            sr->hour = json_as_int(json_object_get(item, "Hour"), 20);
+            if (sr->hour < 0) sr->hour = 0;
+            if (sr->hour > 23) sr->hour = 23;
+            sr->minute = json_as_int(json_object_get(item, "Minute"), 0);
+            if (sr->minute < 0) sr->minute = 0;
+            if (sr->minute > 59) sr->minute = 59;
+            sr->kelvin = json_as_int(json_object_get(item, "Kelvin"), 3400);
+            if (sr->kelvin < 1900) sr->kelvin = 1900;
+            if (sr->kelvin > 6500) sr->kelvin = 6500;
+        }
+    }
+
+    JsonValue *v_ti = json_object_get(root, "TrayIcons");
+    if (v_ti && v_ti->type == JSON_ARRAY) {
+        for (size_t i = 0; i < v_ti->u.arr.count && settings->tray_icon_count < MAX_TRAY_ICONS; i++) {
+            JsonValue *item = v_ti->u.arr.items[i];
+            if (!item || item->type != JSON_OBJECT) continue;
+            TrayIconConfig *ti = &settings->tray_icons[settings->tray_icon_count++];
+            memset(ti, 0, sizeof(*ti));
+            int m = json_as_int(json_object_get(item, "Metric"), 0);
+            if (m < 0 || m > 4) m = 0;
+            ti->metric = (TrayIconMetric)m;
+            const char *tid = json_get_string_member(item, "TargetMonitorId", "PRIMARY");
+            safe_copy_str(ti->target_monitor_id, sizeof(ti->target_monitor_id), (tid && tid[0]) ? tid : "PRIMARY");
+            ti->text_color = (DWORD)json_as_int(json_object_get(item, "TextColor"), (int)RGB(255, 255, 255));
+            const char *fn = json_get_string_member(item, "FontName", "Segoe UI");
+            safe_copy_str(ti->font_name, sizeof(ti->font_name), (fn && fn[0]) ? fn : "Segoe UI");
+        }
+    }
 
     /* ClickAction (Left Click) & RightClickAction (Right Click) */
     settings->click_action = parse_click_action(json_object_get(root, "ClickAction"), CLICK_ACTION_TOGGLE_INVERSION);
@@ -968,6 +1020,7 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
     ok = ok && json_set_owned(root, "ColorTempEnabled", json_new_bool(settings->color_temp_enabled));
     ok = ok && json_set_owned(root, "ColorTempKelvin", json_new_number((double)settings->color_temp_kelvin));
     ok = ok && json_set_owned(root, "SmoothTransitions", json_new_bool(settings->smooth_transitions));
+    ok = ok && json_set_owned(root, "SmoothTransitionMs", json_new_number((double)settings->smooth_transition_ms));
     ok = ok && json_set_owned(root, "PerMonitorAutoHide", json_new_bool(settings->per_monitor_autohide));
     ok = ok && json_set_owned(root, "TaskbarFilterMode", json_new_number((double)settings->taskbar_filter_mode));
     ok = ok && json_set_owned(root, "SolarEnabled", json_new_bool(settings->solar_enabled));
@@ -980,6 +1033,49 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
     ok = ok && json_set_owned(root, "SolarTransitionMin", json_new_number((double)settings->solar_transition_min));
     ok = ok && json_set_owned(root, "SolarControlBrightness", json_new_bool(settings->solar_control_brightness));
     ok = ok && json_set_owned(root, "SolarControlKelvin", json_new_bool(settings->solar_control_kelvin));
+    ok = ok && json_set_owned(root, "SolarSchedulesEnabled", json_new_bool(settings->solar_schedules_enabled));
+    if (!ok) { json_free(root); return NULL; }
+
+    JsonValue *arr_ss = json_new_array();
+    if (!arr_ss) { json_free(root); return NULL; }
+    for (int i = 0; i < settings->solar_schedule_count && i < MAX_SOLAR_SCHEDULE_RULES; i++) {
+        const SolarScheduleRule *sr = &settings->solar_schedules[i];
+        JsonValue *obj = json_new_object();
+        if (!obj) { json_free(arr_ss); json_free(root); return NULL; }
+        bool sok = true;
+        sok = sok && json_set_owned(obj, "Id", json_new_string(sr->id));
+        sok = sok && json_set_owned(obj, "Enabled", json_new_bool(sr->enabled));
+        sok = sok && json_set_owned(obj, "Hour", json_new_number((double)sr->hour));
+        sok = sok && json_set_owned(obj, "Minute", json_new_number((double)sr->minute));
+        sok = sok && json_set_owned(obj, "Kelvin", json_new_number((double)sr->kelvin));
+        if (!sok || !json_append_owned(arr_ss, obj)) {
+            if (!sok) json_free(obj);
+            json_free(arr_ss);
+            json_free(root);
+            return NULL;
+        }
+    }
+    if (!json_set_owned(root, "SolarSchedules", arr_ss)) { json_free(root); return NULL; }
+
+    JsonValue *arr_ti = json_new_array();
+    if (!arr_ti) { json_free(root); return NULL; }
+    for (int i = 0; i < settings->tray_icon_count && i < MAX_TRAY_ICONS; i++) {
+        const TrayIconConfig *ti = &settings->tray_icons[i];
+        JsonValue *obj = json_new_object();
+        if (!obj) { json_free(arr_ti); json_free(root); return NULL; }
+        bool tok = true;
+        tok = tok && json_set_owned(obj, "Metric", json_new_number((double)ti->metric));
+        tok = tok && json_set_owned(obj, "TargetMonitorId", json_new_string(ti->target_monitor_id));
+        tok = tok && json_set_owned(obj, "TextColor", json_new_number((double)ti->text_color));
+        tok = tok && json_set_owned(obj, "FontName", json_new_string(ti->font_name));
+        if (!tok || !json_append_owned(arr_ti, obj)) {
+            if (!tok) json_free(obj);
+            json_free(arr_ti);
+            json_free(root);
+            return NULL;
+        }
+    }
+    if (!json_set_owned(root, "TrayIcons", arr_ti)) { json_free(root); return NULL; }
     if (!ok) { json_free(root); return NULL; }
 
     JsonValue *arr_pa = json_new_array();

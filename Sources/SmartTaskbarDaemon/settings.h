@@ -28,6 +28,8 @@
 #define MAX_SCHEDULE_RULES 16
 #define MAX_PAUSE_APPS 32
 #define MAX_TASKBAR_FILTER_APPS 32
+#define MAX_SOLAR_SCHEDULE_RULES 16
+#define MAX_TRAY_ICONS 16
 
 typedef enum {
     AUTO_MODE_NONE = 0,
@@ -79,6 +81,29 @@ typedef struct {
     ScheduleEffectAction effect_action;
     char effect_name[64];
 } BrightnessScheduleRule;
+
+typedef struct {
+    char id[64];
+    bool enabled;
+    int hour;                    /* 0..23 */
+    int minute;                  /* 0..59 */
+    int kelvin;                  /* 1900..6500 */
+} SolarScheduleRule;
+
+typedef enum {
+    TRAY_METRIC_ICON       = 0,
+    TRAY_METRIC_BRIGHTNESS = 1,
+    TRAY_METRIC_CONTRAST   = 2,
+    TRAY_METRIC_VOLUME     = 3,
+    TRAY_METRIC_KELVIN     = 4
+} TrayIconMetric;
+
+typedef struct {
+    TrayIconMetric metric;
+    char target_monitor_id[128]; /* "PRIMARY", "ALL", or hardware_id */
+    DWORD text_color;            /* COLORREF RGB(r,g,b) */
+    char font_name[32];          /* e.g. "Segoe UI" */
+} TrayIconConfig;
 
 typedef enum {
     SHORTCUT_INCREASE = 0,
@@ -138,6 +163,7 @@ typedef struct {
     bool color_temp_enabled;
     int color_temp_kelvin;        /* 1900..6500, default 6500 */
     bool smooth_transitions;      /* Animate color effect / temp changes */
+    int smooth_transition_ms;     /* Transition duration in ms (100..3000) */
 
     char pause_apps[MAX_PAUSE_APPS][64];
     int pause_app_count;
@@ -152,6 +178,13 @@ typedef struct {
     int solar_transition_min;     /* 0..180 */
     bool solar_control_brightness;
     bool solar_control_kelvin;
+
+    bool solar_schedules_enabled;
+    SolarScheduleRule solar_schedules[MAX_SOLAR_SCHEDULE_RULES];
+    int solar_schedule_count;
+
+    TrayIconConfig tray_icons[MAX_TRAY_ICONS];
+    int tray_icon_count;
 
     TrayClickAction click_action;
     TrayClickAction right_click_action;

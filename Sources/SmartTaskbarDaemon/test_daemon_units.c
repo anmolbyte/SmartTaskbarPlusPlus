@@ -39,6 +39,8 @@ int test_settings_defaults(void) {
     printf("[TEST] Settings defaults...\n");
     AppSettings s;
     settings_get_default(&s);
+    ASSERT_TRUE(s.smooth_transitions == false);
+    ASSERT_TRUE(s.smooth_transition_ms == 400);
     ASSERT_TRUE(s.auto_mode == AUTO_MODE_AUTO);
     ASSERT_TRUE(s.show_taskbar_when_exit == true);
     ASSERT_TRUE(s.hide_taskbar_when_fullscreen == true);
@@ -259,6 +261,8 @@ int test_empty_json_handling(void) {
 
     AppSettings s;
     settings_get_default(&s);
+    ASSERT_TRUE(s.smooth_transitions == false);
+    ASSERT_TRUE(s.smooth_transition_ms == 400);
     s.auto_mode = AUTO_MODE_AUTO;
     s.is_negative_enabled = true;
     ASSERT_TRUE(settings_save(&s));
@@ -568,6 +572,8 @@ int test_custom_color_matrices(void) {
     printf("[TEST] Custom 5x5 color matrices (JSON, lookup, validation, edge cases)...\n");
     AppSettings s;
     settings_get_default(&s);
+    ASSERT_TRUE(s.smooth_transitions == false);
+    ASSERT_TRUE(s.smooth_transition_ms == 400);
     s.custom_matrix_count = 1;
     settings_copy_str(s.custom_matrices[0].name, 64, "WarmAmber");
     memset(s.custom_matrices[0].matrix, 0, sizeof(s.custom_matrices[0].matrix));
@@ -976,6 +982,8 @@ int test_twinkle_monitorian_features(void) {
     /* 2. Full JSON save/load for new fields, InputSource shortcut, KnownMonitor clamps, Schedules */
     AppSettings s;
     settings_get_default(&s);
+    ASSERT_TRUE(s.smooth_transitions == false);
+    ASSERT_TRUE(s.smooth_transition_ms == 400);
     s.link_brightness = true;
     s.scale_clamped_brightness = true;
     s.idle_dim_enabled = true;
@@ -1106,6 +1114,8 @@ static int test_part2_flux_solar_features(void) {
     /* 2. Effective matrix composition + pause override */
     AppSettings s;
     settings_get_default(&s);
+    ASSERT_TRUE(s.smooth_transitions == false);
+    ASSERT_TRUE(s.smooth_transition_ms == 400);
     s.is_negative_enabled = false;
     s.color_temp_enabled = true;
     s.color_temp_kelvin = 3000;
@@ -1162,6 +1172,7 @@ static int test_part2_flux_solar_features(void) {
     s.color_temp_enabled = true;
     s.color_temp_kelvin = 3400;
     s.smooth_transitions = true;
+    s.smooth_transition_ms = 750;
     s.pause_app_count = 2;
     settings_copy_str(s.pause_apps[0], sizeof(s.pause_apps[0]), "photoshop.exe");
     settings_copy_str(s.pause_apps[1], sizeof(s.pause_apps[1]), "vlc.exe");
@@ -1175,6 +1186,22 @@ static int test_part2_flux_solar_features(void) {
     s.solar_transition_min = 45;
     s.solar_control_brightness = true;
     s.solar_control_kelvin = false;
+    s.solar_schedules_enabled = true;
+    s.solar_schedule_count = 1;
+    settings_copy_str(s.solar_schedules[0].id, sizeof(s.solar_schedules[0].id), "sol_1");
+    s.solar_schedules[0].enabled = true;
+    s.solar_schedules[0].hour = 21;
+    s.solar_schedules[0].minute = 30;
+    s.solar_schedules[0].kelvin = 2900;
+    s.tray_icon_count = 2;
+    s.tray_icons[0].metric = TRAY_METRIC_ICON;
+    settings_copy_str(s.tray_icons[0].target_monitor_id, sizeof(s.tray_icons[0].target_monitor_id), "PRIMARY");
+    s.tray_icons[0].text_color = RGB(255, 255, 255);
+    settings_copy_str(s.tray_icons[0].font_name, sizeof(s.tray_icons[0].font_name), "Segoe UI");
+    s.tray_icons[1].metric = TRAY_METRIC_BRIGHTNESS;
+    settings_copy_str(s.tray_icons[1].target_monitor_id, sizeof(s.tray_icons[1].target_monitor_id), "ALL");
+    s.tray_icons[1].text_color = RGB(255, 200, 0);
+    settings_copy_str(s.tray_icons[1].font_name, sizeof(s.tray_icons[1].font_name), "Consolas");
 
     ASSERT_TRUE(settings_save(&s));
     AppSettings loaded;
@@ -1183,6 +1210,7 @@ static int test_part2_flux_solar_features(void) {
     ASSERT_TRUE(loaded.color_temp_enabled == true);
     ASSERT_TRUE(loaded.color_temp_kelvin == 3400);
     ASSERT_TRUE(loaded.smooth_transitions == true);
+    ASSERT_TRUE(loaded.smooth_transition_ms == 750);
     ASSERT_TRUE(loaded.pause_app_count == 2);
     ASSERT_TRUE(strcmp(loaded.pause_apps[0], "photoshop.exe") == 0);
     ASSERT_TRUE(strcmp(loaded.pause_apps[1], "vlc.exe") == 0);
@@ -1196,6 +1224,19 @@ static int test_part2_flux_solar_features(void) {
     ASSERT_TRUE(loaded.solar_transition_min == 45);
     ASSERT_TRUE(loaded.solar_control_brightness == true);
     ASSERT_TRUE(loaded.solar_control_kelvin == false);
+    ASSERT_TRUE(loaded.solar_schedules_enabled == true);
+    ASSERT_TRUE(loaded.solar_schedule_count == 1);
+    ASSERT_TRUE(strcmp(loaded.solar_schedules[0].id, "sol_1") == 0);
+    ASSERT_TRUE(loaded.solar_schedules[0].enabled == true);
+    ASSERT_TRUE(loaded.solar_schedules[0].hour == 21);
+    ASSERT_TRUE(loaded.solar_schedules[0].minute == 30);
+    ASSERT_TRUE(loaded.solar_schedules[0].kelvin == 2900);
+    ASSERT_TRUE(loaded.tray_icon_count == 2);
+    ASSERT_TRUE(loaded.tray_icons[0].metric == TRAY_METRIC_ICON);
+    ASSERT_TRUE(loaded.tray_icons[1].metric == TRAY_METRIC_BRIGHTNESS);
+    ASSERT_TRUE(strcmp(loaded.tray_icons[1].target_monitor_id, "ALL") == 0);
+    ASSERT_TRUE(loaded.tray_icons[1].text_color == (DWORD)RGB(255, 200, 0));
+    ASSERT_TRUE(strcmp(loaded.tray_icons[1].font_name, "Consolas") == 0);
 
     printf("  -> PASS\n");
     return 0;
@@ -1206,6 +1247,8 @@ static int test_part3_taskbar_filter_and_per_mon(void) {
 
     AppSettings s;
     settings_get_default(&s);
+    ASSERT_TRUE(s.smooth_transitions == false);
+    ASSERT_TRUE(s.smooth_transition_ms == 400);
     ASSERT_TRUE(s.per_monitor_autohide == false);
     ASSERT_TRUE(s.taskbar_filter_mode == 0);
     ASSERT_TRUE(s.taskbar_filter_count == 0);

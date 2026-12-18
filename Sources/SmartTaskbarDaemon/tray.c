@@ -13,6 +13,8 @@
 void daemon_log(const char *fmt, ...);
 
 static NOTIFYICONDATAW g_nid;
+static NOTIFYICONDATAW g_extraNids[MAX_TRAY_ICONS];
+static int g_activeExtraCount = 0;
 static HWND g_hwnd = NULL;
 static HINSTANCE g_hInstance = NULL;
 static UINT g_uTaskbarRestartMsg = 0;
@@ -30,6 +32,246 @@ static HICON get_tray_icon(void) {
 
 static ULONGLONG g_lbuttonSuppressTick = 0;
 static ULONGLONG g_rbuttonSuppressTick = 0;
+
+static HICON render_text_tray_icon(const wchar_t *text, COLORREF color, const char *font_name) {
+    int sz = GetSystemMetrics(SM_CXSMICON);
+    if (sz < 16) sz = 16;
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = sz;
+    bmi.bmiHeader.biHeight = -sz; /* top-down */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC hdcScreen = GetDC(NULL);
+    if (!hdcScreen) return NULL;
+    HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    if (!hdcMem) { ReleaseDC(NULL, hdcScreen); return NULL; }
+
+    DWORD *bits = NULL;
+    HBITMAP hColor = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (!hColor || !bits) {
+        if (hColor) DeleteObject(hColor);
+        DeleteDC(hdcMem);
+        ReleaseDC(NULL, hdcScreen);
+        return NULL;
+    }
+    memset(bits, 0, (size_t)(sz * sz * 4));
+
+    HBITMAP hOldBmp = (HBITMAP)SelectObject(hdcMem, hColor);
+    int len = (int)wcslen(text);
+    int fontH = (len >= 3) ? (sz * 58) / 100 : (sz * 78) / 100;
+    if (fontH < 9) fontH = 9;
+
+    wchar_t fontW[32] = L"Segoe UI";
+    if (font_name && font_name[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, font_name, -1, fontW, 32);
+    }
+
+    HFONT hFont = CreateFontW(-fontH, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, fontW);
+    HFONT hOldFont = (HFONT)SelectObject(hdcMem, hFont ? hFont : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(hdcMem, TRANSPARENT);
+    SetTextColor(hdcMem, RGB(255, 255, 255));
+
+    RECT rc = { 0, 0, sz, sz };
+    DrawTextW(hdcMem, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    GdiFlush();
+
+    BYTE tr = GetRValue(color);
+    BYTE tg = GetGValue(color);
+    BYTE tb = GetBValue(color);
+    for (int i = 0; i < sz * sz; i++) {
+        DWORD px = bits[i];
+        DWORD lum = ((px & 0xFF) + ((px >> 8) & 0xFF) + ((px >> 16) & 0xFF)) / 3;
+        if (lum == 0) {
+            bits[i] = 0;
+        } else {
+            DWORD a = lum;
+            if (a > 255) a = 255;
+            DWORD r = (tr * a) / 255;
+            DWORD g = (tg * a) / 255;
+            DWORD b = (tb * a) / 255;
+            bits[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    SelectObject(hdcMem, hOldFont);
+    if (hFont) DeleteObject(hFont);
+    SelectObject(hdcMem, hOldBmp);
+    DeleteDC(hdcMem);
+
+    HBITMAP hMask = CreateBitmap(sz, sz, 1, 1, NULL);
+    ReleaseDC(NULL, hdcScreen);
+
+    ICONINFO ii;
+    memset(&ii, 0, sizeof(ii));
+    ii.fIcon = TRUE;
+    ii.hbmMask = hMask;
+    ii.hbmColor = hColor;
+    HICON hIcon = CreateIconIndirect(&ii);
+
+    if (hMask) DeleteObject(hMask);
+    DeleteObject(hColor);
+    return hIcon;
+}
+
+static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *settings,
+                                wchar_t *outText, size_t outTextLen,
+                                wchar_t *outTip, size_t outTipLen) {
+    if (!cfg || cfg->metric == TRAY_METRIC_ICON) {
+        wcsncpy(outTip, L"SmartTaskbar++", outTipLen - 1);
+        outTip[outTipLen - 1] = L'\0';
+        return false;
+    }
+
+    if (cfg->metric == TRAY_METRIC_KELVIN) {
+        int k = settings ? settings->color_temp_kelvin : 6500;
+        swprintf(outText, outTextLen, L"%d", k / 100);
+        swprintf(outTip, outTipLen, L"SmartTaskbar++: Color Temp %dK", k);
+        return true;
+    }
+
+    int count = brightness_get_count();
+    int matchedVal = -1;
+    wchar_t monLabel[64] = L"Display";
+
+    if (cfg->metric == TRAY_METRIC_BRIGHTNESS) {
+        if (_stricmp(cfg->target_monitor_id, "ALL") == 0) {
+            int sum = 0, n = 0;
+            for (int i = 0; i < count; i++) {
+                MonitorInfo mi;
+                if (brightness_get_info(i, &mi) && mi.supports_brightness) {
+                    sum += mi.current_brightness;
+                    n++;
+                }
+            }
+            if (n > 0) matchedVal = sum / n;
+            wcsncpy(monLabel, L"All Displays", 63);
+        } else {
+            for (int i = 0; i < count; i++) {
+                MonitorInfo mi;
+                if (!brightness_get_info(i, &mi) || !mi.supports_brightness) continue;
+                bool isMatch = (_stricmp(cfg->target_monitor_id, "PRIMARY") == 0) ? (i == 0) :
+                               (_stricmp(cfg->target_monitor_id, mi.hardware_id) == 0);
+                if (isMatch) {
+                    matchedVal = mi.current_brightness;
+                    wcsncpy(monLabel, mi.display_name[0] ? mi.display_name : mi.model_name, 63);
+                    monLabel[63] = L'\0';
+                    break;
+                }
+            }
+        }
+        if (matchedVal >= 0) {
+            swprintf(outText, outTextLen, L"%d", matchedVal);
+            swprintf(outTip, outTipLen, L"%ls: Brightness %d%%", monLabel, matchedVal);
+        } else {
+            wcsncpy(outText, L"--", outTextLen - 1);
+            swprintf(outTip, outTipLen, L"%ls: Brightness N/A", monLabel);
+        }
+        return true;
+    }
+
+    /* Contrast / Volume: read from cached MonitorInfo values */
+    const wchar_t *mName = (cfg->metric == TRAY_METRIC_CONTRAST) ? L"Contrast" : L"Volume";
+    if (_stricmp(cfg->target_monitor_id, "ALL") == 0) {
+        int sum = 0, n = 0;
+        for (int i = 0; i < count; i++) {
+            MonitorInfo mi;
+            if (!brightness_get_info(i, &mi)) continue;
+            int val = (cfg->metric == TRAY_METRIC_CONTRAST) ? mi.current_contrast : mi.current_volume;
+            if (val >= 0) { sum += val; n++; }
+        }
+        if (n > 0) matchedVal = sum / n;
+        wcsncpy(monLabel, L"All Displays", 63);
+    } else {
+        for (int i = 0; i < count; i++) {
+            MonitorInfo mi;
+            if (!brightness_get_info(i, &mi)) continue;
+            bool isMatch = (_stricmp(cfg->target_monitor_id, "PRIMARY") == 0) ? (i == 0) :
+                           (_stricmp(cfg->target_monitor_id, mi.hardware_id) == 0);
+            if (isMatch) {
+                matchedVal = (cfg->metric == TRAY_METRIC_CONTRAST) ? mi.current_contrast : mi.current_volume;
+                wcsncpy(monLabel, mi.display_name[0] ? mi.display_name : mi.model_name, 63);
+                monLabel[63] = L'\0';
+                break;
+            }
+        }
+    }
+    if (matchedVal >= 0) {
+        swprintf(outText, outTextLen, L"%d", matchedVal);
+        swprintf(outTip, outTipLen, L"%ls: %ls %d%%", monLabel, mName, matchedVal);
+    } else {
+        wcsncpy(outText, L"--", outTextLen - 1);
+        outText[outTextLen - 1] = L'\0';
+        swprintf(outTip, outTipLen, L"%ls: %ls N/A", monLabel, mName);
+    }
+    return true;
+}
+
+void tray_sync_icons(const AppSettings *settings) {
+    if (!g_hwnd) return;
+    int desired = (settings && settings->tray_icon_count > 0) ? settings->tray_icon_count : 0;
+    if (desired > MAX_TRAY_ICONS) desired = MAX_TRAY_ICONS;
+
+    if (desired == 0) {
+        /* Remove any extra icons and ensure default primary icon is active */
+        for (int i = 0; i < g_activeExtraCount; i++) {
+            if (g_extraNids[i].hWnd) {
+                Shell_NotifyIconW(NIM_DELETE, &g_extraNids[i]);
+                if (g_extraNids[i].hIcon) DestroyIcon(g_extraNids[i].hIcon);
+                memset(&g_extraNids[i], 0, sizeof(NOTIFYICONDATAW));
+            }
+        }
+        g_activeExtraCount = 0;
+        if (!g_nid.hWnd) {
+            tray_init(g_hwnd, g_hInstance);
+        } else {
+            tray_update_icon();
+        }
+        return;
+    }
+
+    /* Slot 0 uses g_nid (uID=1); slots 1..desired-1 use g_extraNids[i-1] (uID=i+1) */
+    for (int i = 0; i < desired; i++) {
+        const TrayIconConfig *cfg = &settings->tray_icons[i];
+        wchar_t txt[16] = L"";
+        wchar_t tip[128] = L"SmartTaskbar++";
+        bool isText = resolve_metric_text(cfg, settings, txt, 16, tip, 128);
+        HICON hIcon = isText ? render_text_tray_icon(txt, (COLORREF)cfg->text_color, cfg->font_name) : get_tray_icon();
+        if (!hIcon) hIcon = get_tray_icon();
+
+        NOTIFYICONDATAW *nid = (i == 0) ? &g_nid : &g_extraNids[i - 1];
+        bool isNew = (nid->hWnd == NULL);
+        HICON hOld = nid->hIcon;
+
+        memset(nid, 0, sizeof(*nid));
+        nid->cbSize = sizeof(*nid);
+        nid->hWnd = g_hwnd;
+        nid->uID = (UINT)(i + 1);
+        nid->uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid->uCallbackMessage = WM_APP_TRAYMSG;
+        nid->hIcon = hIcon;
+        wcsncpy(nid->szTip, tip, (sizeof(nid->szTip) / sizeof(wchar_t)) - 1);
+
+        Shell_NotifyIconW(isNew ? NIM_ADD : NIM_MODIFY, nid);
+        if (hOld) DestroyIcon(hOld);
+    }
+
+    int newExtra = desired - 1;
+    for (int i = newExtra; i < g_activeExtraCount; i++) {
+        if (g_extraNids[i].hWnd) {
+            Shell_NotifyIconW(NIM_DELETE, &g_extraNids[i]);
+            if (g_extraNids[i].hIcon) DestroyIcon(g_extraNids[i].hIcon);
+            memset(&g_extraNids[i], 0, sizeof(NOTIFYICONDATAW));
+        }
+    }
+    g_activeExtraCount = newExtra;
+}
 
 void tray_update_icon(void) {
     if (!g_hwnd || !g_nid.hWnd) return;
@@ -73,6 +315,14 @@ void tray_init(HWND hwnd, HINSTANCE hInstance) {
 }
 
 void tray_cleanup(void) {
+    for (int i = 0; i < g_activeExtraCount; i++) {
+        if (g_extraNids[i].hWnd) {
+            Shell_NotifyIconW(NIM_DELETE, &g_extraNids[i]);
+            if (g_extraNids[i].hIcon) DestroyIcon(g_extraNids[i].hIcon);
+            memset(&g_extraNids[i], 0, sizeof(NOTIFYICONDATAW));
+        }
+    }
+    g_activeExtraCount = 0;
     if (g_nid.hWnd) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         if (g_nid.hIcon) {
