@@ -55,7 +55,7 @@ if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Resource compilation failed.
     exit /b 1
 )
-cl.exe /nologo /Os /GL /DNDEBUG /W3 /D_CRT_SECURE_NO_WARNINGS /D_WIN32_WINNT=0x0A00 %VER_DEFINES% /Fe:"%OUTPUT_DIR%\SmartTaskbarDaemon.exe" %C_SRCS% daemon.res user32.lib shell32.lib gdi32.lib advapi32.lib dwmapi.lib dxva2.lib comctl32.lib ole32.lib oleaut32.lib wbemuuid.lib uuid.lib /link /LTCG /OPT:REF /OPT:ICF /STACK:2097152 /SUBSYSTEM:WINDOWS
+cl.exe /nologo /Os /GL /DNDEBUG /W3 /D_CRT_SECURE_NO_WARNINGS /D_WIN32_WINNT=0x0A00 %VER_DEFINES% /Fe:"%OUTPUT_DIR%\SmartTaskbarDaemon.exe" %C_SRCS% daemon.res user32.lib shell32.lib gdi32.lib advapi32.lib dwmapi.lib dxva2.lib comctl32.lib comdlg32.lib ole32.lib oleaut32.lib wbemuuid.lib uuid.lib /link /LTCG /OPT:REF /OPT:ICF /STACK:2097152 /SUBSYSTEM:WINDOWS
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] MSVC build failed.
     exit /b 1
