@@ -1,2 +1,4 @@
-- Fixed WMI built-in display brightness writes (VT_I4 Timeout parameter)
-- Cached WMI brightness COM proxy in BrightnessWorkerProc with automatic generation/error recovery
+- Added Browse... and Running... pickers to the Taskbar Window Filter and the Pause List, so you can pick an app instead of typing its name
+- Moved Taskbar Window Filter from the General tab to the Pause List tab
+- Sharper text tray icons: text is cropped to its visible pixels and scaled to fill the icon
+- Settings window now refreshes after brightness changes (manual, idle dim, and schedules)

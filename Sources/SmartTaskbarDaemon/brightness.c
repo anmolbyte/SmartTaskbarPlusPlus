@@ -1958,6 +1958,7 @@ static bool set_brightness_from_ui_internal(int direct_idx, const char *hardware
 
     if (found) {
         flyout_update_values();
+        if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_SYNC_TIMER, 0, 0);
         for (int u = 0; u < updated_count; u++) {
             settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
         }
@@ -2125,6 +2126,7 @@ void brightness_adjust_feature(const char *target_id, int feature, int action, i
 
     if (updated_count > 0) {
         flyout_update_values();
+        if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_SYNC_TIMER, 0, 0);
         for (int u = 0; u < updated_count; u++) {
             settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
         }
@@ -2529,6 +2531,7 @@ void brightness_idle_dim(int dim_level) {
 
     if (updated_count > 0) {
         flyout_update_values();
+        if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_SYNC_TIMER, 0, 0);
         for (int u = 0; u < updated_count; u++) {
             settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
         }
@@ -2573,6 +2576,7 @@ void brightness_idle_restore(void) {
 
     if (updated_count > 0) {
         flyout_update_values();
+        if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_SYNC_TIMER, 0, 0);
         for (int u = 0; u < updated_count; u++) {
             settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
         }
@@ -2617,6 +2621,7 @@ void brightness_apply_schedule_target(const char *target_id, int brightness_pct)
 
     if (updated_count > 0) {
         flyout_update_values();
+        if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_SYNC_TIMER, 0, 0);
         for (int u = 0; u < updated_count; u++) {
             settings_ui_on_brightness_changed(updated[u].hw_id, updated[u].val);
         }

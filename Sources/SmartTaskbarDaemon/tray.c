@@ -37,6 +37,73 @@ static HICON render_text_tray_icon(const wchar_t *text, COLORREF color, const ch
     int sz = GetSystemMetrics(SM_CXSMICON);
     if (sz < 16) sz = 16;
 
+    HDC hdcScreen = GetDC(NULL);
+    if (!hdcScreen) return NULL;
+    HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    if (!hdcMem) { ReleaseDC(NULL, hdcScreen); return NULL; }
+
+    /* Render large on a scratch canvas so we can crop tightly to the ink bbox
+       and eliminate font ascender/descender/internal-leading waste. */
+    int srcW = sz * 6;
+    int srcH = sz * 4;
+    BITMAPINFO srcBmi;
+    memset(&srcBmi, 0, sizeof(srcBmi));
+    srcBmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    srcBmi.bmiHeader.biWidth = srcW;
+    srcBmi.bmiHeader.biHeight = -srcH; /* top-down */
+    srcBmi.bmiHeader.biPlanes = 1;
+    srcBmi.bmiHeader.biBitCount = 32;
+    srcBmi.bmiHeader.biCompression = BI_RGB;
+
+    DWORD *srcBits = NULL;
+    HBITMAP hSrc = CreateDIBSection(hdcScreen, &srcBmi, DIB_RGB_COLORS, (void **)&srcBits, NULL, 0);
+    if (!hSrc || !srcBits) {
+        if (hSrc) DeleteObject(hSrc);
+        DeleteDC(hdcMem);
+        ReleaseDC(NULL, hdcScreen);
+        return NULL;
+    }
+    memset(srcBits, 0, (size_t)(srcW * srcH * 4));
+
+    HBITMAP hOldBmp = (HBITMAP)SelectObject(hdcMem, hSrc);
+    int fontH = (sz * 32) / 10;
+
+    wchar_t fontW[32] = L"Segoe UI";
+    if (font_name && font_name[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, font_name, -1, fontW, 32);
+    }
+
+    HFONT hFont = CreateFontW(-fontH, 0, 0, 0, FW_EXTRABOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, fontW);
+    HFONT hOldFont = (HFONT)SelectObject(hdcMem, hFont ? hFont : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(hdcMem, TRANSPARENT);
+    SetTextColor(hdcMem, RGB(255, 255, 255));
+
+    RECT rcSrc = { 0, 0, srcW, srcH };
+    DrawTextW(hdcMem, text, -1, &rcSrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    GdiFlush();
+
+    SelectObject(hdcMem, hOldFont);
+    if (hFont) DeleteObject(hFont);
+    SelectObject(hdcMem, hOldBmp);
+    DeleteDC(hdcMem);
+
+    /* Find tight ink bounding box */
+    int minX = srcW, minY = srcH, maxX = -1, maxY = -1;
+    for (int y = 0; y < srcH; y++) {
+        const DWORD *row = srcBits + y * srcW;
+        for (int x = 0; x < srcW; x++) {
+            DWORD px = row[x];
+            if ((px & 0x00FFFFFF) != 0) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+
     BITMAPINFO bmi;
     memset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -46,64 +113,83 @@ static HICON render_text_tray_icon(const wchar_t *text, COLORREF color, const ch
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    HDC hdcScreen = GetDC(NULL);
-    if (!hdcScreen) return NULL;
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-    if (!hdcMem) { ReleaseDC(NULL, hdcScreen); return NULL; }
-
     DWORD *bits = NULL;
     HBITMAP hColor = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
     if (!hColor || !bits) {
         if (hColor) DeleteObject(hColor);
-        DeleteDC(hdcMem);
+        DeleteObject(hSrc);
         ReleaseDC(NULL, hdcScreen);
         return NULL;
     }
     memset(bits, 0, (size_t)(sz * sz * 4));
 
-    HBITMAP hOldBmp = (HBITMAP)SelectObject(hdcMem, hColor);
-    int len = (int)wcslen(text);
-    int fontH = (len >= 3) ? (sz * 58) / 100 : (sz * 78) / 100;
-    if (fontH < 9) fontH = 9;
+    if (maxX >= minX && maxY >= minY) {
+        int inkW = maxX - minX + 1;
+        int inkH = maxY - minY + 1;
 
-    wchar_t fontW[32] = L"Segoe UI";
-    if (font_name && font_name[0]) {
-        MultiByteToWideChar(CP_UTF8, 0, font_name, -1, fontW, 32);
-    }
+        /* Stretch to fill the entire sz x sz icon box edge-to-edge.
+           For very narrow 1-digit text (e.g. "1"), cap horizontal stretch to 2x. */
+        double scaleY = (double)sz / (double)inkH;
+        double scaleX = (double)sz / (double)inkW;
+        double dstW = (double)sz;
+        double dstH = (double)sz;
+        double offX = 0.0;
+        double offY = 0.0;
 
-    HFONT hFont = CreateFontW(-fontH, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, fontW);
-    HFONT hOldFont = (HFONT)SelectObject(hdcMem, hFont ? hFont : GetStockObject(DEFAULT_GUI_FONT));
-    SetBkMode(hdcMem, TRANSPARENT);
-    SetTextColor(hdcMem, RGB(255, 255, 255));
+        if (scaleX > scaleY * 2.0) {
+            scaleX = scaleY * 2.0;
+            dstW = (double)inkW * scaleX;
+            offX = ((double)sz - dstW) * 0.5;
+        }
+        (void)dstH;
+        (void)offY;
 
-    RECT rc = { 0, 0, sz, sz };
-    DrawTextW(hdcMem, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    GdiFlush();
+        BYTE tr = GetRValue(color);
+        BYTE tg = GetGValue(color);
+        BYTE tb = GetBValue(color);
 
-    BYTE tr = GetRValue(color);
-    BYTE tg = GetGValue(color);
-    BYTE tb = GetBValue(color);
-    for (int i = 0; i < sz * sz; i++) {
-        DWORD px = bits[i];
-        DWORD lum = ((px & 0xFF) + ((px >> 8) & 0xFF) + ((px >> 16) & 0xFF)) / 3;
-        if (lum == 0) {
-            bits[i] = 0;
-        } else {
-            DWORD a = lum;
-            if (a > 255) a = 255;
-            DWORD r = (tr * a) / 255;
-            DWORD g = (tg * a) / 255;
-            DWORD b = (tb * a) / 255;
-            bits[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        for (int dy = 0; dy < sz; dy++) {
+            double sy0 = (double)minY + ((double)dy) / scaleY;
+            double sy1 = (double)minY + ((double)(dy + 1)) / scaleY;
+            int iy0 = (int)sy0;
+            int iy1 = (int)sy1 + 1;
+            if (iy0 < minY) iy0 = minY;
+            if (iy1 > maxY + 1) iy1 = maxY + 1;
+
+            for (int dx = 0; dx < sz; dx++) {
+                double dxRel = (double)dx - offX;
+                if (dxRel + 1.0 <= 0.0 || dxRel >= dstW) continue;
+                double sx0 = (double)minX + dxRel / scaleX;
+                double sx1 = (double)minX + (dxRel + 1.0) / scaleX;
+                int ix0 = (int)sx0;
+                int ix1 = (int)sx1 + 1;
+                if (ix0 < minX) ix0 = minX;
+                if (ix1 > maxX + 1) ix1 = maxX + 1;
+
+                DWORD sum = 0;
+                int samples = 0;
+                for (int sy = iy0; sy < iy1; sy++) {
+                    const DWORD *row = srcBits + sy * srcW;
+                    for (int sx = ix0; sx < ix1; sx++) {
+                        DWORD px = row[sx];
+                        sum += ((px & 0xFF) + ((px >> 8) & 0xFF) + ((px >> 16) & 0xFF)) / 3;
+                        samples++;
+                    }
+                }
+                if (samples == 0 || sum == 0) continue;
+                DWORD a = sum / (DWORD)samples;
+                /* Slight contrast boost so thin strokes stay crisp at 16x16 */
+                a = (a * 13) / 10;
+                if (a > 255) a = 255;
+                DWORD r = (tr * a) / 255;
+                DWORD g = (tg * a) / 255;
+                DWORD b = (tb * a) / 255;
+                bits[dy * sz + dx] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
         }
     }
 
-    SelectObject(hdcMem, hOldFont);
-    if (hFont) DeleteObject(hFont);
-    SelectObject(hdcMem, hOldBmp);
-    DeleteDC(hdcMem);
+    DeleteObject(hSrc);
 
     HBITMAP hMask = CreateBitmap(sz, sz, 1, 1, NULL);
     ReleaseDC(NULL, hdcScreen);

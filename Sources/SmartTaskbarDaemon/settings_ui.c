@@ -63,6 +63,8 @@ void daemon_log(const char *fmt, ...);
 #define IDC_GEN_FILTER_EDIT       1015
 #define IDC_GEN_FILTER_ADD        1016
 #define IDC_GEN_FILTER_REMOVE     1017
+#define IDC_GEN_FILTER_BROWSE     1018
+#define IDC_GEN_FILTER_PICK       1019
 
 #define IDC_CLR_ENABLE           2001
 #define IDC_CLR_THEME_LIST       2002
@@ -81,6 +83,8 @@ void daemon_log(const char *fmt, ...);
 #define IDC_CLR_PAUSE_EDIT       2014
 #define IDC_CLR_PAUSE_ADD        2015
 #define IDC_CLR_PAUSE_REMOVE     2016
+#define IDC_CLR_PAUSE_BROWSE     2018
+#define IDC_CLR_PAUSE_PICK       2019
 #define IDC_CLR_CELL_BASE        2100
 
 #define IDC_SOL_ENABLE           8001
@@ -359,6 +363,8 @@ static HWND g_hGenFilterList = NULL;
 static HWND g_hGenFilterEdit = NULL;
 static HWND g_hGenFilterAddBtn = NULL;
 static HWND g_hGenFilterRemoveBtn = NULL;
+static HWND g_hGenFilterBrowseBtn = NULL;
+static HWND g_hGenFilterPickBtn = NULL;
 static HWND g_hClickCombo = NULL;
 static HWND g_hRightClickCombo = NULL;
 static HWND g_hThreshLabel = NULL;
@@ -1023,6 +1029,8 @@ static void destroy_all_page_children(void) {
     g_hGenFilterEdit = NULL;
     g_hGenFilterAddBtn = NULL;
     g_hGenFilterRemoveBtn = NULL;
+    g_hGenFilterBrowseBtn = NULL;
+    g_hGenFilterPickBtn = NULL;
     g_hClickCombo = NULL;
     g_hRightClickCombo = NULL;
     g_hThreshLabel = NULL;
@@ -1344,56 +1352,6 @@ static void build_general_page(int pageW) {
     SendMessageW(g_hDetectCombo, CB_ADDSTRING, 0, (LPARAM)L"Any Monitor (Highest)");
     SendMessageW(g_hDetectCombo, CB_SETCURSEL, (WPARAM)(ps->detection_mode == SCREEN_DETECTION_ANY ? 1 : 0), 0);
     y += ui_dip(48, g_dpi);
-
-    make_label(g_hPageWnd, L"Taskbar Window Filter (Auto Mode)", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
-    y += ui_dip(28, g_dpi);
-    make_label(g_hPageWnd,
-               L"Filter by executable name (e.g. rainmeter.exe) or Win32 class name (e.g. RainmeterMeterWindow).",
-               padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
-    y += ui_dip(24, g_dpi);
-
-    g_hGenFilterModeCombo = make_combo(g_hPageWnd, padX, y, ui_dip(300, g_dpi), ui_dip(140, g_dpi),
-                                       IDC_GEN_FILTER_MODE, g_fRegular, WS_VSCROLL);
-    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Disabled (all windows)");
-    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Blacklist (ignore listed)");
-    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Whitelist (only react to listed)");
-    SendMessageW(g_hGenFilterModeCombo, CB_SETCURSEL, (WPARAM)ps->taskbar_filter_mode, 0);
-    y += ui_dip(34, g_dpi);
-
-    int fListW = ui_dip(300, g_dpi);
-    g_hGenFilterList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-                                       WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                                       padX, y, fListW, ui_dip(82, g_dpi),
-                                       g_hPageWnd, (HMENU)IDC_GEN_FILTER_LIST, g_hInstance, NULL);
-    SendMessageW(g_hGenFilterList, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
-    for (int i = 0; i < ps->taskbar_filter_count && i < MAX_TASKBAR_FILTER_APPS; i++) {
-        if (!ps->taskbar_filter_apps[i][0]) continue;
-        wchar_t wname[64] = L"";
-        utf8_to_wide(ps->taskbar_filter_apps[i], wname, 64);
-        SendMessageW(g_hGenFilterList, LB_ADDSTRING, 0, (LPARAM)wname);
-    }
-    int fCtrlX = padX + fListW + ui_dip(10, g_dpi);
-    g_hGenFilterEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                       fCtrlX, y, ui_dip(170, g_dpi), ui_dip(26, g_dpi),
-                                       g_hPageWnd, (HMENU)IDC_GEN_FILTER_EDIT, g_hInstance, NULL);
-    SendMessageW(g_hGenFilterEdit, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
-    g_hGenFilterAddBtn = CreateWindowExW(0, L"BUTTON", L"Add",
-                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                         fCtrlX, y + ui_dip(32, g_dpi), ui_dip(80, g_dpi), ui_dip(26, g_dpi),
-                                         g_hPageWnd, (HMENU)IDC_GEN_FILTER_ADD, g_hInstance, NULL);
-    SendMessageW(g_hGenFilterAddBtn, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
-    g_hGenFilterRemoveBtn = CreateWindowExW(0, L"BUTTON", L"Remove",
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                            fCtrlX + ui_dip(88, g_dpi), y + ui_dip(32, g_dpi), ui_dip(82, g_dpi), ui_dip(26, g_dpi),
-                                            g_hPageWnd, (HMENU)IDC_GEN_FILTER_REMOVE, g_hInstance, NULL);
-    SendMessageW(g_hGenFilterRemoveBtn, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
-    BOOL fEn = (ps->taskbar_filter_mode != 0) ? TRUE : FALSE;
-    EnableWindow(g_hGenFilterList, fEn);
-    EnableWindow(g_hGenFilterEdit, fEn);
-    EnableWindow(g_hGenFilterAddBtn, fEn);
-    EnableWindow(g_hGenFilterRemoveBtn, fEn);
-    y += ui_dip(100, g_dpi);
 
     sync_large_screen_ui_controls(ps->disable_large_screen_override, tVal, ps->detection_mode);
     free(ps);
@@ -2993,6 +2951,87 @@ static const wchar_t * const g_iconFontChoices[] = {
 };
 #define ICON_FONT_CHOICE_COUNT 7
 
+typedef struct {
+    wchar_t names[64][64];
+    int count;
+} RunningExeList;
+
+static BOOL CALLBACK enum_running_apps_proc(HWND hwnd, LPARAM lParam) {
+    RunningExeList *list = (RunningExeList *)lParam;
+    if (!list || list->count >= 64) return FALSE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (GetWindowTextLengthW(hwnd) <= 0) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return TRUE;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return TRUE;
+    wchar_t path[MAX_PATH];
+    DWORD sz = MAX_PATH;
+    if (QueryFullProcessImageNameW(hProc, 0, path, &sz)) {
+        const wchar_t *base = wcsrchr(path, L'\\');
+        base = base ? (base + 1) : path;
+        if (base[0] && wcslen(base) < 63) {
+            bool dup = false;
+            for (int i = 0; i < list->count; i++) {
+                if (_wcsicmp(list->names[i], base) == 0) { dup = true; break; }
+            }
+            if (!dup) {
+                wcsncpy(list->names[list->count], base, 63);
+                list->names[list->count][63] = L'\0';
+                list->count++;
+            }
+        }
+    }
+    CloseHandle(hProc);
+    return TRUE;
+}
+
+static bool browse_exe_basename(HWND owner, wchar_t *outName, size_t outChars) {
+    if (!outName || outChars == 0) return false;
+    wchar_t path[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? (base + 1) : path;
+    if (!base[0]) return false;
+    wcsncpy(outName, base, outChars - 1);
+    outName[outChars - 1] = L'\0';
+    return true;
+}
+
+static bool pick_running_app_menu(HWND hAnchor, wchar_t *outName, size_t outChars) {
+    if (!hAnchor || !outName || outChars == 0) return false;
+    RunningExeList list;
+    memset(&list, 0, sizeof(list));
+    EnumWindows(enum_running_apps_proc, (LPARAM)&list);
+    if (list.count == 0) return false;
+
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return false;
+    for (int i = 0; i < list.count; i++) {
+        AppendMenuW(hMenu, MF_STRING, (UINT_PTR)(i + 1), list.names[i]);
+    }
+    RECT rc;
+    GetWindowRect(hAnchor, &rc);
+    int cmd = (int)TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                  rc.left, rc.bottom, 0, g_hSettingsWnd, NULL);
+    DestroyMenu(hMenu);
+    if (cmd >= 1 && cmd <= list.count) {
+        wcsncpy(outName, list.names[cmd - 1], outChars - 1);
+        outName[outChars - 1] = L'\0';
+        return true;
+    }
+    return false;
+}
+
 static void build_pause_page(int pageW) {
     int padX = ui_dip(24, g_dpi);
     int y = ui_dip(18, g_dpi) - g_scrollY;
@@ -3007,13 +3046,13 @@ static void build_pause_page(int pageW) {
 
     make_label(g_hPageWnd, L"Pause List (Auto-Disable for Specific Apps)", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(28, g_dpi);
-    make_label(g_hPageWnd, L"Temporarily disables color effects & temperature when a listed app is focused (e.g. photoshop.exe).",
+    make_label(g_hPageWnd, L"Temporarily disables color effects & temperature when a listed app is focused.",
                padX, y, colW, ui_dip(22, g_dpi), g_fSmall, 0, 0);
-    y += ui_dip(28, g_dpi);
+    y += ui_dip(26, g_dpi);
 
     g_hClrPauseList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | WS_VSCROLL | LBS_NOINTEGRALHEIGHT,
-                                      padX, y, ui_dip(300, g_dpi), ui_dip(180, g_dpi),
+                                      padX, y, ui_dip(300, g_dpi), ui_dip(120, g_dpi),
                                       g_hPageWnd, (HMENU)IDC_CLR_PAUSE_LIST, g_hInstance, NULL);
     SendMessageW(g_hClrPauseList, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
     for (int i = 0; i < ps->pause_app_count && i < MAX_PAUSE_APPS; i++) {
@@ -3034,17 +3073,95 @@ static void build_pause_page(int pageW) {
 
     HWND hPauseAdd = CreateWindowExW(0, L"BUTTON", L"Add",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     px, y + ui_dip(34, g_dpi), ui_dip(94, g_dpi), ui_dip(28, g_dpi),
+                                     px, y + ui_dip(32, g_dpi), ui_dip(94, g_dpi), ui_dip(26, g_dpi),
                                      g_hPageWnd, (HMENU)IDC_CLR_PAUSE_ADD, g_hInstance, NULL);
     SendMessageW(hPauseAdd, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
 
     HWND hPauseRem = CreateWindowExW(0, L"BUTTON", L"Remove",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     px + ui_dip(104, g_dpi), y + ui_dip(34, g_dpi), ui_dip(96, g_dpi), ui_dip(28, g_dpi),
+                                     px + ui_dip(104, g_dpi), y + ui_dip(32, g_dpi), ui_dip(96, g_dpi), ui_dip(26, g_dpi),
                                      g_hPageWnd, (HMENU)IDC_CLR_PAUSE_REMOVE, g_hInstance, NULL);
     SendMessageW(hPauseRem, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
 
-    y += ui_dip(198, g_dpi);
+    HWND hPauseBrowse = CreateWindowExW(0, L"BUTTON", L"Browse...",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        px, y + ui_dip(64, g_dpi), ui_dip(94, g_dpi), ui_dip(26, g_dpi),
+                                        g_hPageWnd, (HMENU)IDC_CLR_PAUSE_BROWSE, g_hInstance, NULL);
+    SendMessageW(hPauseBrowse, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+
+    HWND hPausePick = CreateWindowExW(0, L"BUTTON", L"Running...",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                      px + ui_dip(104, g_dpi), y + ui_dip(64, g_dpi), ui_dip(96, g_dpi), ui_dip(26, g_dpi),
+                                      g_hPageWnd, (HMENU)IDC_CLR_PAUSE_PICK, g_hInstance, NULL);
+    SendMessageW(hPausePick, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
+
+    y += ui_dip(142, g_dpi);
+
+    /* Taskbar Window Filter (moved from General tab) */
+    make_label(g_hPageWnd, L"Taskbar Window Filter (Auto Mode)", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
+    y += ui_dip(28, g_dpi);
+    make_label(g_hPageWnd,
+               L"Filter by executable name (e.g. rainmeter.exe) or Win32 class name (e.g. RainmeterMeterWindow).",
+               padX, y, colW, ui_dip(20, g_dpi), g_fSmall, 0, 0);
+    y += ui_dip(24, g_dpi);
+
+    g_hGenFilterModeCombo = make_combo(g_hPageWnd, padX, y, ui_dip(300, g_dpi), ui_dip(140, g_dpi),
+                                       IDC_GEN_FILTER_MODE, g_fRegular, WS_VSCROLL);
+    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Disabled (all windows)");
+    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Blacklist (ignore listed)");
+    SendMessageW(g_hGenFilterModeCombo, CB_ADDSTRING, 0, (LPARAM)L"Whitelist (only react to listed)");
+    SendMessageW(g_hGenFilterModeCombo, CB_SETCURSEL, (WPARAM)ps->taskbar_filter_mode, 0);
+    y += ui_dip(34, g_dpi);
+
+    int fListW = ui_dip(300, g_dpi);
+    g_hGenFilterList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                                       padX, y, fListW, ui_dip(120, g_dpi),
+                                       g_hPageWnd, (HMENU)IDC_GEN_FILTER_LIST, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterList, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
+    for (int i = 0; i < ps->taskbar_filter_count && i < MAX_TASKBAR_FILTER_APPS; i++) {
+        if (!ps->taskbar_filter_apps[i][0]) continue;
+        wchar_t wname[64] = L"";
+        utf8_to_wide(ps->taskbar_filter_apps[i], wname, 64);
+        SendMessageW(g_hGenFilterList, LB_ADDSTRING, 0, (LPARAM)wname);
+    }
+    int fCtrlX = padX + fListW + ui_dip(14, g_dpi);
+    g_hGenFilterEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                       fCtrlX, y, ui_dip(200, g_dpi), ui_dip(26, g_dpi),
+                                       g_hPageWnd, (HMENU)IDC_GEN_FILTER_EDIT, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterEdit, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
+    SendMessageW(g_hGenFilterEdit, EM_SETCUEBANNER, FALSE, (LPARAM)L"e.g. rainmeter.exe");
+    g_hGenFilterAddBtn = CreateWindowExW(0, L"BUTTON", L"Add",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                         fCtrlX, y + ui_dip(32, g_dpi), ui_dip(94, g_dpi), ui_dip(26, g_dpi),
+                                         g_hPageWnd, (HMENU)IDC_GEN_FILTER_ADD, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterAddBtn, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
+    g_hGenFilterRemoveBtn = CreateWindowExW(0, L"BUTTON", L"Remove",
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                            fCtrlX + ui_dip(104, g_dpi), y + ui_dip(32, g_dpi), ui_dip(96, g_dpi), ui_dip(26, g_dpi),
+                                            g_hPageWnd, (HMENU)IDC_GEN_FILTER_REMOVE, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterRemoveBtn, WM_SETFONT, (WPARAM)g_fRegular, TRUE);
+    g_hGenFilterBrowseBtn = CreateWindowExW(0, L"BUTTON", L"Browse...",
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                            fCtrlX, y + ui_dip(64, g_dpi), ui_dip(94, g_dpi), ui_dip(26, g_dpi),
+                                            g_hPageWnd, (HMENU)IDC_GEN_FILTER_BROWSE, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterBrowseBtn, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
+    g_hGenFilterPickBtn = CreateWindowExW(0, L"BUTTON", L"Running...",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                          fCtrlX + ui_dip(104, g_dpi), y + ui_dip(64, g_dpi), ui_dip(96, g_dpi), ui_dip(26, g_dpi),
+                                          g_hPageWnd, (HMENU)IDC_GEN_FILTER_PICK, g_hInstance, NULL);
+    SendMessageW(g_hGenFilterPickBtn, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
+
+    BOOL fEn = (ps->taskbar_filter_mode != 0) ? TRUE : FALSE;
+    EnableWindow(g_hGenFilterList, fEn);
+    EnableWindow(g_hGenFilterEdit, fEn);
+    EnableWindow(g_hGenFilterAddBtn, fEn);
+    EnableWindow(g_hGenFilterRemoveBtn, fEn);
+    EnableWindow(g_hGenFilterBrowseBtn, fEn);
+    EnableWindow(g_hGenFilterPickBtn, fEn);
+
+    y += ui_dip(142, g_dpi);
     free(ps);
     g_contentHeight = y + g_scrollY;
 }
@@ -3683,18 +3800,9 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             FillRect(hdc, &rc, g_brPage);
 
             if ((g_activeTab == 3 || g_activeTab == 4 || g_activeTab == 5 || g_activeTab == 6) && g_cardRectCount > 0) {
-                HPEN hPen = CreatePen(PS_SOLID, 1, RGB(218, 222, 230));
-                HPEN oldP = (HPEN)SelectObject(hdc, hPen);
-                HBRUSH oldB = (HBRUSH)SelectObject(hdc, g_brCard);
-                int rad = ui_dip(6, g_dpi);
                 for (int i = 0; i < g_cardRectCount; i++) {
-                    SelectObject(hdc, g_cardRects[i].shaded ? g_brCardAlt : g_brCard);
-                    RECT cr = g_cardRects[i].card_rect;
-                    RoundRect(hdc, cr.left, cr.top, cr.right, cr.bottom, rad, rad);
+                    FillRect(hdc, &g_cardRects[i].card_rect, g_cardRects[i].shaded ? g_brCardAlt : g_brCard);
                 }
-                SelectObject(hdc, oldB);
-                SelectObject(hdc, oldP);
-                DeleteObject(hPen);
             }
 
             EndPaint(hwnd, &ps);
@@ -4018,6 +4126,8 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 if (g_hGenFilterEdit) EnableWindow(g_hGenFilterEdit, fEn);
                 if (g_hGenFilterAddBtn) EnableWindow(g_hGenFilterAddBtn, fEn);
                 if (g_hGenFilterRemoveBtn) EnableWindow(g_hGenFilterRemoveBtn, fEn);
+                if (g_hGenFilterBrowseBtn) EnableWindow(g_hGenFilterBrowseBtn, fEn);
+                if (g_hGenFilterPickBtn) EnableWindow(g_hGenFilterPickBtn, fEn);
                 settings_save_locked_snapshot();
                 return 0;
             }
@@ -4184,6 +4294,28 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 if (g_hClrTempSlider) EnableWindow(g_hClrTempSlider, chk ? TRUE : FALSE);
                 if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_APPLY_COLOR_EFFECT, 0, 1);
                 settings_save_locked_snapshot();
+                return 0;
+            }
+            if ((id == IDC_CLR_PAUSE_BROWSE || id == IDC_CLR_PAUSE_PICK) && code == BN_CLICKED) {
+                wchar_t picked[64] = L"";
+                bool ok = (id == IDC_CLR_PAUSE_BROWSE)
+                    ? browse_exe_basename(g_hSettingsWnd, picked, 64)
+                    : pick_running_app_menu(hCtrl, picked, 64);
+                if (ok && picked[0] && g_hClrPauseEdit) {
+                    SetWindowTextW(g_hClrPauseEdit, picked);
+                    PostMessageW(g_hPageWnd, WM_COMMAND, MAKEWPARAM(IDC_CLR_PAUSE_ADD, BN_CLICKED), 0);
+                }
+                return 0;
+            }
+            if ((id == IDC_GEN_FILTER_BROWSE || id == IDC_GEN_FILTER_PICK) && code == BN_CLICKED) {
+                wchar_t picked[64] = L"";
+                bool ok = (id == IDC_GEN_FILTER_BROWSE)
+                    ? browse_exe_basename(g_hSettingsWnd, picked, 64)
+                    : pick_running_app_menu(hCtrl, picked, 64);
+                if (ok && picked[0] && g_hGenFilterEdit) {
+                    SetWindowTextW(g_hGenFilterEdit, picked);
+                    PostMessageW(g_hPageWnd, WM_COMMAND, MAKEWPARAM(IDC_GEN_FILTER_ADD, BN_CLICKED), 0);
+                }
                 return 0;
             }
             if (id == IDC_CLR_PAUSE_ADD && code == BN_CLICKED) {
