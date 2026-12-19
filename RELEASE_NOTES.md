@@ -1,3 +1,6 @@
+- Fixed duplicate display rows in Settings after a monitor reconnect, so a reconnected DELL U2718Q appears as one row
+- Fixed the reconnect refresh to update the saved monitor ID, hotkeys, tray targets, and schedules to the new monitor ID
+- Fixed brightness actions, schedules, tray metrics, and Settings controls to resolve stale monitor IDs before the background sync rewrites them
 - Fixed custom tray icons disappearing after an alt-tab from fullscreen or after Explorer restarts: custom icons are now restored on theme changes and taskbar restarts
 - Fixed monitors not being recognized after reconnect, which created duplicate display entries and broke display hotkeys: reconnected monitors are matched by port and EDID model, and saved references are updated to the new monitor ID
 - Added a delayed refresh after display and device changes so monitors, hotkeys, tray icons and brightness controls stay in sync

@@ -92,6 +92,7 @@ bool brightness_match_known_monitor(const char *km_hw_id, const char *km_legacy_
 int brightness_find_known_monitor_match(const KnownMonitorEntry *known, int known_count,
                                         const bool *used,
                                         const char *m_hw_id, const char *m_legacy_id, bool m_internal);
+bool brightness_resolve_monitor_id(const char *target_id, char *out_live_id, size_t out_max);
 double brightness_find_custom_diagonal_for_ids(const AppSettings *settings,
                                              const char *hw_id, const char *legacy_id, const char *edid_model);
 double brightness_get_custom_diagonal_for_device(const wchar_t *display_device);

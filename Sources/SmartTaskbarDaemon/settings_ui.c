@@ -3497,9 +3497,14 @@ static void save_pending_monitor_clamps(bool normalize_ui) {
             }
 
             MonitorInfo mi;
+            char resolvedMc[128] = "";
+            const char *mcLive = mc->hardware_id;
+            if (brightness_resolve_monitor_id(mc->hardware_id, resolvedMc, sizeof(resolvedMc))) {
+                mcLive = resolvedMc;
+            }
             int cnt = brightness_get_count();
             for (int k = 0; k < cnt; k++) {
-                if (brightness_get_info(k, &mi) && _stricmp(mi.hardware_id, mc->hardware_id) == 0) {
+                if (brightness_get_info(k, &mi) && _stricmp(mi.hardware_id, mcLive) == 0) {
                     int uiVal = brightness_hw_to_ui(mi.current_brightness, mn, mx, scale_mode);
                     SendMessageW(mc->hSlider, TBM_SETPOS, TRUE, uiVal);
                     if (mc->hValLabel && IsWindow(mc->hValLabel)) {
@@ -6393,7 +6398,16 @@ void settings_ui_on_brightness_changed(const char *hardware_id, int brightness) 
     }
 
     for (int i = 0; i < g_monCtrlCount; i++) {
-        if (g_monCtrls[i].is_connected && _stricmp(g_monCtrls[i].hardware_id, hardware_id) == 0) {
+        bool idMatch = (_stricmp(g_monCtrls[i].hardware_id, hardware_id) == 0);
+        if (!idMatch) {
+            char resolvedRow[128] = "";
+            if (brightness_resolve_monitor_id(g_monCtrls[i].hardware_id,
+                                              resolvedRow, sizeof(resolvedRow)) &&
+                _stricmp(resolvedRow, hardware_id) == 0) {
+                idMatch = true;
+            }
+        }
+        if (g_monCtrls[i].is_connected && idMatch) {
             int uiVal = brightness_hw_to_ui(brightness, g_monCtrls[i].clamp_min, g_monCtrls[i].clamp_max, scale_mode);
             if (g_monCtrls[i].hSlider && IsWindow(g_monCtrls[i].hSlider)) {
                 int cur = (int)SendMessageW(g_monCtrls[i].hSlider, TBM_GETPOS, 0, 0);

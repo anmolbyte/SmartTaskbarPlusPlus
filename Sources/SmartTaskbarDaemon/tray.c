@@ -225,6 +225,13 @@ static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *se
     int count = brightness_get_count();
     int matchedVal = -1;
     wchar_t monLabel[64] = L"Display";
+    char resolvedTarget[128] = "";
+    const char *targetId = cfg->target_monitor_id;
+    if (targetId && *targetId && _stricmp(targetId, "ALL") != 0 &&
+        _stricmp(targetId, "PRIMARY") != 0 &&
+        brightness_resolve_monitor_id(targetId, resolvedTarget, sizeof(resolvedTarget))) {
+        targetId = resolvedTarget;
+    }
 
     if (cfg->metric == TRAY_METRIC_BRIGHTNESS) {
         if (_stricmp(cfg->target_monitor_id, "ALL") == 0) {
@@ -243,7 +250,7 @@ static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *se
                 MonitorInfo mi;
                 if (!brightness_get_info(i, &mi) || !mi.supports_brightness) continue;
                 bool isMatch = (_stricmp(cfg->target_monitor_id, "PRIMARY") == 0) ? (i == 0) :
-                               (_stricmp(cfg->target_monitor_id, mi.hardware_id) == 0);
+                               (_stricmp(targetId, mi.hardware_id) == 0);
                 if (isMatch) {
                     matchedVal = mi.current_brightness;
                     wcsncpy(monLabel, mi.display_name[0] ? mi.display_name : mi.model_name, 63);
@@ -279,7 +286,7 @@ static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *se
             MonitorInfo mi;
             if (!brightness_get_info(i, &mi)) continue;
             bool isMatch = (_stricmp(cfg->target_monitor_id, "PRIMARY") == 0) ? (i == 0) :
-                           (_stricmp(cfg->target_monitor_id, mi.hardware_id) == 0);
+                           (_stricmp(targetId, mi.hardware_id) == 0);
             if (isMatch) {
                 matchedVal = (cfg->metric == TRAY_METRIC_CONTRAST) ? mi.current_contrast : mi.current_volume;
                 wcsncpy(monLabel, mi.display_name[0] ? mi.display_name : mi.model_name, 63);

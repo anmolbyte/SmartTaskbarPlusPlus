@@ -774,6 +774,86 @@ int brightness_find_known_monitor_match(const KnownMonitorEntry *known, int know
     return -1;
 }
 
+/* Map any saved or legacy monitor id to the live monitor id. This lets actions
+   work before the reconnect sync rewrites saved references. */
+bool brightness_resolve_monitor_id(const char *target_id, char *out_live_id, size_t out_max) {
+    if (!target_id || !*target_id || !out_live_id || out_max == 0) return false;
+    if (_stricmp(target_id, "ALL") == 0 || _stricmp(target_id, "PRIMARY") == 0) return false;
+    out_live_id[0] = '\0';
+    ensure_bri_locks();
+
+    MonitorInfo live[MAX_APP_MONITORS];
+    int live_count = 0;
+    EnterCriticalSection(&g_cs);
+    live_count = g_monitorCount;
+    if (live_count > MAX_APP_MONITORS) live_count = MAX_APP_MONITORS;
+    memcpy(live, g_monitors, sizeof(MonitorInfo) * (size_t)live_count);
+    LeaveCriticalSection(&g_cs);
+
+    /* 1. Exact match against a live monitor. */
+    for (int m = 0; m < live_count; m++) {
+        if (_stricmp(live[m].hardware_id, target_id) == 0 ||
+            (live[m].legacy_id[0] && _stricmp(live[m].legacy_id, target_id) == 0)) {
+            settings_copy_str(out_live_id, out_max, live[m].hardware_id);
+            return true;
+        }
+    }
+
+    /* 2. Match the target to a saved entry, then follow the reconnect match to
+       the live monitor that entry now represents. */
+    KnownMonitorEntry known[MAX_KNOWN_MONITORS];
+    int known_count = 0;
+    if (g_settings && live_count > 0) {
+        settings_lock();
+        known_count = g_settings->known_monitor_count;
+        if (known_count > MAX_KNOWN_MONITORS) known_count = MAX_KNOWN_MONITORS;
+        if (known_count > 0) {
+            memcpy(known, g_settings->known_monitors,
+                   sizeof(KnownMonitorEntry) * (size_t)known_count);
+        }
+        settings_unlock();
+    }
+    bool used[MAX_KNOWN_MONITORS];
+    memset(used, 0, sizeof(used));
+    for (int m = 0; m < live_count; m++) {
+        int match = brightness_find_known_monitor_match(
+            known, known_count, used, live[m].hardware_id, live[m].legacy_id, live[m].is_internal);
+        if (match < 0) continue;
+        used[match] = true;
+        if (_stricmp(known[match].hardware_id, target_id) == 0 ||
+            (known[match].legacy_id[0] && _stricmp(known[match].legacy_id, target_id) == 0)) {
+            settings_copy_str(out_live_id, out_max, live[m].hardware_id);
+            return true;
+        }
+    }
+
+    /* 3. Last resort for a stale MON_ id that no longer exists in settings:
+       use the EDID model when exactly one live monitor has it. */
+    if (_strnicmp(target_id, "MON_", 4) == 0 && live_count > 0) {
+        char t_model[16];
+        extract_mon_edid_model(target_id, t_model, sizeof(t_model));
+        if (t_model[0]) {
+            int candidate = -1;
+            int count = 0;
+            for (int m = 0; m < live_count; m++) {
+                if (live[m].is_internal) continue;
+                char lm[16];
+                extract_mon_edid_model(live[m].hardware_id, lm, sizeof(lm));
+                if (lm[0] && _stricmp(lm, t_model) == 0) {
+                    candidate = m;
+                    count++;
+                    if (count > 1) return false;
+                }
+            }
+            if (count == 1) {
+                settings_copy_str(out_live_id, out_max, live[candidate].hardware_id);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
     if (!g_settings) return;
 
@@ -826,6 +906,8 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
                         shortcuts_changed = true;
                     }
                 }
+                daemon_log("brightness: monitor id updated '%s' -> '%s'",
+                           km->hardware_id, m->hardware_id);
                 settings_copy_str(km->hardware_id, sizeof(km->hardware_id), m->hardware_id);
                 known_changed = true;
             }
@@ -893,7 +975,9 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
     settings_unlock();
 
     if (should_save) {
-        settings_save_locked(g_settings);
+        if (!settings_save_locked(g_settings)) {
+            daemon_log("brightness: failed to save updated monitor ids");
+        }
     }
 }
 
@@ -2007,17 +2091,24 @@ static bool set_brightness_from_ui_internal(int direct_idx, const char *hardware
     int updated_count = 0;
     bool found = false;
 
+    char resolved_hw[128] = "";
+    const char *target_hw = hardware_id;
+    if (direct_idx < 0 && hardware_id && *hardware_id &&
+        brightness_resolve_monitor_id(hardware_id, resolved_hw, sizeof(resolved_hw))) {
+        target_hw = resolved_hw;
+    }
+
     EnterCriticalSection(&g_cs);
     int target_idx = -1;
     if (direct_idx >= 0) {
         if (direct_idx < g_monitorCount && g_monitors[direct_idx].supports_brightness) {
             target_idx = direct_idx;
         }
-    } else if (hardware_id && *hardware_id) {
+    } else if (target_hw && *target_hw) {
         for (int i = 0; i < g_monitorCount; i++) {
             if (!g_monitors[i].supports_brightness) continue;
-            if (_stricmp(g_monitors[i].hardware_id, hardware_id) == 0 ||
-                (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, hardware_id) == 0)) {
+            if (_stricmp(g_monitors[i].hardware_id, target_hw) == 0 ||
+                (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_hw) == 0)) {
                 target_idx = i;
                 break;
             }
@@ -2152,14 +2243,22 @@ void brightness_adjust_feature(const char *target_id, int feature, int action, i
     int single_idx = -1;
     int single_delta_ui = 0;
 
+    char resolved_target[128] = "";
+    const char *target_hw = target_id;
+    if (target_id && *target_id && _stricmp(target_id, "ALL") != 0 &&
+        _stricmp(target_id, "PRIMARY") != 0 &&
+        brightness_resolve_monitor_id(target_id, resolved_target, sizeof(resolved_target))) {
+        target_hw = resolved_target;
+    }
+
     EnterCriticalSection(&g_cs);
     bool match_all = (!target_id || !*target_id || _stricmp(target_id, "ALL") == 0);
 
     for (int i = 0; i < g_monitorCount; i++) {
         if (!g_monitors[i].supports_brightness) continue;
         if (match_all ||
-            _stricmp(g_monitors[i].hardware_id, target_id) == 0 ||
-            (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_id) == 0)) {
+            _stricmp(g_monitors[i].hardware_id, target_hw) == 0 ||
+            (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_hw) == 0)) {
 
             if (feature == DDC_FEATURE_BRIGHTNESS) {
                 int cmin = g_monitors[i].clamp_min;
@@ -2289,9 +2388,17 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
     LeaveCriticalSection(&g_cs);
 
     int out_count = 0;
+    bool live_matched[MAX_APP_MONITORS];
+    memset(live_matched, 0, sizeof(live_matched));
     if (g_settings) {
         settings_lock();
-        for (int k = 0; k < g_settings->known_monitor_count && out_count < max_count; k++) {
+        int known_count = g_settings->known_monitor_count;
+        if (known_count > MAX_KNOWN_MONITORS) known_count = MAX_KNOWN_MONITORS;
+
+        bool known_used[MAX_KNOWN_MONITORS];
+        memset(known_used, 0, sizeof(known_used));
+
+        for (int k = 0; k < known_count && out_count < max_count; k++) {
             const KnownMonitorEntry *km = &g_settings->known_monitors[k];
             KnownMonitorView *v = &out_list[out_count];
             memset(v, 0, sizeof(KnownMonitorView));
@@ -2310,17 +2417,6 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
             v->clamp_min = cmin;
             v->clamp_max = cmax;
 
-            for (int m = 0; m < live_count; m++) {
-                if (_stricmp(live[m].hardware_id, km->hardware_id) == 0 ||
-                    (!km->is_internal && live[m].legacy_id[0] && _stricmp(live[m].legacy_id, km->hardware_id) == 0)) {
-                    v->is_connected = true;
-                    v->supports_brightness = live[m].supports_brightness;
-                    v->current_brightness = live[m].current_brightness;
-                    v->auto_diagonal_inches = live[m].auto_diagonal_inches;
-                    break;
-                }
-            }
-
             if (v->nickname[0]) {
                 wcsncpy(v->display_name, v->nickname, 127);
             } else {
@@ -2328,36 +2424,46 @@ int brightness_get_known_monitors(KnownMonitorView *out_list, int max_count) {
             }
             out_count++;
         }
-        settings_unlock();
-    }
 
-    /* Fallback if KnownMonitors hasn't populated any yet */
-    for (int m = 0; m < live_count && out_count < max_count; m++) {
-        bool already = false;
-        for (int o = 0; o < out_count; o++) {
-            if (_stricmp(out_list[o].hardware_id, live[m].hardware_id) == 0) {
-                already = true;
-                break;
-            }
-        }
-        if (!already) {
-            KnownMonitorView *v = &out_list[out_count++];
-            memset(v, 0, sizeof(KnownMonitorView));
-            settings_copy_str(v->hardware_id, sizeof(v->hardware_id), live[m].hardware_id);
-            settings_copy_str(v->legacy_id, sizeof(v->legacy_id), live[m].legacy_id);
-            wcsncpy(v->device_name, live[m].device_name, 255);
-            wcsncpy(v->system_model_name, live[m].model_name, 127);
-            wcsncpy(v->nickname, live[m].nickname, 63);
-            wcsncpy(v->display_name, live[m].display_name, 127);
-            v->is_internal = live[m].is_internal;
+        /* Match live monitors to saved entries with the same reconnect rules as
+           sync_detected_monitors_with_settings(). This keeps a reconnected
+           monitor on its saved row instead of adding it again as a new display. */
+        for (int m = 0; m < live_count; m++) {
+            int match = brightness_find_known_monitor_match(
+                g_settings->known_monitors, known_count, known_used,
+                live[m].hardware_id, live[m].legacy_id, live[m].is_internal);
+            if (match < 0) continue;
+            known_used[match] = true;
+            live_matched[m] = true;
+            if (match >= out_count) continue;
+            KnownMonitorView *v = &out_list[match];
             v->is_connected = true;
             v->supports_brightness = live[m].supports_brightness;
             v->current_brightness = live[m].current_brightness;
-            v->clamp_min = live[m].clamp_min;
-            v->clamp_max = live[m].clamp_max;
-            normalize_clamp_pair(&v->clamp_min, &v->clamp_max);
             v->auto_diagonal_inches = live[m].auto_diagonal_inches;
         }
+        settings_unlock();
+    }
+
+    /* Fallback for live monitors that have no saved entry yet */
+    for (int m = 0; m < live_count && out_count < max_count; m++) {
+        if (live_matched[m]) continue;
+        KnownMonitorView *v = &out_list[out_count++];
+        memset(v, 0, sizeof(KnownMonitorView));
+        settings_copy_str(v->hardware_id, sizeof(v->hardware_id), live[m].hardware_id);
+        settings_copy_str(v->legacy_id, sizeof(v->legacy_id), live[m].legacy_id);
+        wcsncpy(v->device_name, live[m].device_name, 255);
+        wcsncpy(v->system_model_name, live[m].model_name, 127);
+        wcsncpy(v->nickname, live[m].nickname, 63);
+        wcsncpy(v->display_name, live[m].display_name, 127);
+        v->is_internal = live[m].is_internal;
+        v->is_connected = true;
+        v->supports_brightness = live[m].supports_brightness;
+        v->current_brightness = live[m].current_brightness;
+        v->clamp_min = live[m].clamp_min;
+        v->clamp_max = live[m].clamp_max;
+        normalize_clamp_pair(&v->clamp_min, &v->clamp_max);
+        v->auto_diagonal_inches = live[m].auto_diagonal_inches;
     }
 
     if (out_count > 1) {
@@ -2581,9 +2687,14 @@ bool brightness_set_clamp_bounds(const char *hardware_id, int clamp_min, int cla
     bool updated_live = false;
     char matched_id[128] = "";
     int clamped_bri = 0;
+    char resolved_hw[128] = "";
+    const char *live_hw = hardware_id;
+    if (brightness_resolve_monitor_id(hardware_id, resolved_hw, sizeof(resolved_hw))) {
+        live_hw = resolved_hw;
+    }
     EnterCriticalSection(&g_cs);
     for (int m = 0; m < g_monitorCount; m++) {
-        if (_stricmp(g_monitors[m].hardware_id, hardware_id) == 0) {
+        if (_stricmp(g_monitors[m].hardware_id, live_hw) == 0) {
             g_monitors[m].clamp_min = clamp_min;
             g_monitors[m].clamp_max = clamp_max;
             if (g_monitors[m].supports_brightness) {
@@ -2713,13 +2824,21 @@ void brightness_apply_schedule_target(const char *target_id, int brightness_pct)
     int updated_count = 0;
     bool queued = false;
 
+    char resolved_target[128] = "";
+    const char *target_hw = target_id;
+    if (target_id && *target_id && _stricmp(target_id, "ALL") != 0 &&
+        _stricmp(target_id, "PRIMARY") != 0 &&
+        brightness_resolve_monitor_id(target_id, resolved_target, sizeof(resolved_target))) {
+        target_hw = resolved_target;
+    }
+
     EnterCriticalSection(&g_cs);
     bool match_all = (!target_id || !*target_id || _stricmp(target_id, "ALL") == 0);
     for (int i = 0; i < g_monitorCount; i++) {
         if (!g_monitors[i].supports_brightness) continue;
         if (match_all ||
-            _stricmp(g_monitors[i].hardware_id, target_id) == 0 ||
-            (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_id) == 0)) {
+            _stricmp(g_monitors[i].hardware_id, target_hw) == 0 ||
+            (g_monitors[i].legacy_id[0] && _stricmp(g_monitors[i].legacy_id, target_hw) == 0)) {
             int target = brightness_clamp_hw(brightness_pct, g_monitors[i].clamp_min, g_monitors[i].clamp_max);
             if (g_idleDimmed) {
                 for (int k = 0; k < g_idleSavedCount; k++) {
