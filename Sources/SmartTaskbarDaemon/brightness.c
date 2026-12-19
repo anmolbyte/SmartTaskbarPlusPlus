@@ -653,6 +653,30 @@ static void cleanup_physical_monitors_locked(void) {
     }
 }
 
+static bool is_stable_monitor_id(const char *id) {
+    return id && (_strnicmp(id, "MON_", 4) == 0 || _strnicmp(id, "WMI_", 4) == 0);
+}
+
+/* MON_ ids are built from the Windows device path, e.g.
+   MON_MONITOR<EDIDmodel><volatile instance> or MON_DISPLAY<EDIDmodel><volatile instance>.
+   The instance suffix changes when a monitor is reconnected, but the 7-char EDID model
+   code (3-letter vendor + 4-hex product) stays the same. Extract that model code. */
+static void extract_mon_edid_model(const char *hw_id, char *out, size_t max_len) {
+    if (!out || max_len == 0) return;
+    out[0] = '\0';
+    if (!hw_id || _strnicmp(hw_id, "MON_", 4) != 0) return;
+    const char *p = hw_id + 4;
+    if (_strnicmp(p, "MONITOR", 7) == 0) p += 7;
+    else if (_strnicmp(p, "DISPLAY", 7) == 0) p += 7;
+    else return;
+    size_t n = 0;
+    while (n < 7 && p[n] && n + 1 < max_len) {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+}
+
 bool brightness_match_known_monitor(const char *km_hw_id, const char *km_legacy_id, bool km_internal,
                                     const char *m_hw_id, const char *m_legacy_id, bool m_internal) {
     if (!km_hw_id || !*km_hw_id || !m_hw_id || !*m_hw_id) return false;
@@ -661,12 +685,93 @@ bool brightness_match_known_monitor(const char *km_hw_id, const char *km_legacy_
     if (!m_legacy_id || !*m_legacy_id) return false;
     if (_stricmp(km_hw_id, m_legacy_id) == 0) return true;
 
-    /* Only match by legacy port ID when the saved entry did not already have a distinct MON_/WMI_ EDID ID */
-    bool km_has_stable = (_strnicmp(km_hw_id, "MON_", 4) == 0 || _strnicmp(km_hw_id, "WMI_", 4) == 0);
-    if (!km_has_stable && km_legacy_id && *km_legacy_id && _stricmp(km_legacy_id, m_legacy_id) == 0) {
+    bool km_stable = is_stable_monitor_id(km_hw_id);
+    bool m_stable = is_stable_monitor_id(m_hw_id);
+
+    /* Port match is safe when either side has no distinct EDID-based id:
+       - the live monitor has no DeviceID yet (transient reconnect state), or
+       - the saved entry was recorded before stable ids existed. */
+    if ((!km_stable || !m_stable) && km_legacy_id && *km_legacy_id &&
+        _stricmp(km_legacy_id, m_legacy_id) == 0) {
         return true;
     }
+
+    /* Both sides have stable MON_ ids. Windows changes the volatile device-path
+       suffix on reconnect, so match by port AND EDID model code. A model-only
+       match is handled by brightness_find_known_monitor_match() and only when
+       there is exactly one unused candidate. */
+    if (!km_internal && km_stable && m_stable && km_legacy_id && *km_legacy_id &&
+        _stricmp(km_legacy_id, m_legacy_id) == 0 &&
+        _strnicmp(km_hw_id, "MON_", 4) == 0 && _strnicmp(m_hw_id, "MON_", 4) == 0) {
+        char km_model[16], m_model[16];
+        extract_mon_edid_model(km_hw_id, km_model, sizeof(km_model));
+        extract_mon_edid_model(m_hw_id, m_model, sizeof(m_model));
+        if (km_model[0] && m_model[0] && _stricmp(km_model, m_model) == 0) {
+            return true;
+        }
+    }
     return false;
+}
+
+int brightness_find_known_monitor_match(const KnownMonitorEntry *known, int known_count,
+                                        const bool *used,
+                                        const char *m_hw_id, const char *m_legacy_id, bool m_internal) {
+    if (!known || known_count <= 0 || !m_hw_id || !*m_hw_id) return -1;
+
+    /* 1. Exact hardware id. */
+    for (int k = 0; k < known_count; k++) {
+        if (used && used[k]) continue;
+        if (known[k].is_internal == m_internal &&
+            _stricmp(known[k].hardware_id, m_hw_id) == 0) {
+            return k;
+        }
+    }
+
+    /* 2. Strong match: legacy id, or same port plus same EDID model. */
+    int other = -1;
+    for (int k = 0; k < known_count; k++) {
+        if (used && used[k]) continue;
+        const KnownMonitorEntry *km = &known[k];
+        if (!brightness_match_known_monitor(km->hardware_id, km->legacy_id, km->is_internal,
+                                            m_hw_id, m_legacy_id, m_internal)) {
+            continue;
+        }
+        if (km->legacy_id[0] && m_legacy_id && *m_legacy_id &&
+            _stricmp(km->legacy_id, m_legacy_id) == 0) {
+            return k;
+        }
+        if (other < 0) other = k;
+    }
+    if (other >= 0) return other;
+
+    /* 3. Model-only fallback for a reconnected external MON_ monitor whose
+       suffix and port both changed. Only safe when exactly one unused saved
+       entry has that EDID model; two identical monitors stay unmatched. */
+    if (!m_internal && is_stable_monitor_id(m_hw_id) && _strnicmp(m_hw_id, "MON_", 4) == 0) {
+        char m_model[16];
+        extract_mon_edid_model(m_hw_id, m_model, sizeof(m_model));
+        if (!m_model[0]) return -1;
+
+        int candidate = -1;
+        int count = 0;
+        for (int k = 0; k < known_count; k++) {
+            if (used && used[k]) continue;
+            const KnownMonitorEntry *km = &known[k];
+            if (km->is_internal || !is_stable_monitor_id(km->hardware_id) ||
+                _strnicmp(km->hardware_id, "MON_", 4) != 0) {
+                continue;
+            }
+            char km_model[16];
+            extract_mon_edid_model(km->hardware_id, km_model, sizeof(km_model));
+            if (km_model[0] && _stricmp(km_model, m_model) == 0) {
+                candidate = k;
+                count++;
+                if (count > 1) return -1;
+            }
+        }
+        if (count == 1) return candidate;
+    }
+    return -1;
 }
 
 static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
@@ -679,27 +784,44 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
 
     settings_lock();
 
+    bool known_used[MAX_KNOWN_MONITORS];
+    memset(known_used, 0, sizeof(known_used));
+
     for (int i = 0; i < count; i++) {
         MonitorInfo *m = &mons[i];
-        int match = -1;
-        for (int k = 0; k < g_settings->known_monitor_count; k++) {
-            KnownMonitorEntry *km = &g_settings->known_monitors[k];
-            if (brightness_match_known_monitor(km->hardware_id, km->legacy_id, km->is_internal,
-                                               m->hardware_id, m->legacy_id, m->is_internal)) {
-                match = k;
-                break;
-            }
-        }
+        int match = brightness_find_known_monitor_match(
+            g_settings->known_monitors, g_settings->known_monitor_count, known_used,
+            m->hardware_id, m->legacy_id, m->is_internal);
 
         if (match >= 0) {
+            known_used[match] = true;
             KnownMonitorEntry *km = &g_settings->known_monitors[match];
 
-            /* Upgrade legacy PHY_ target IDs in shortcuts */
-            if (!m->is_internal && strcmp(km->hardware_id, m->hardware_id) != 0) {
+            /* Reconnected monitors get a new device-path id. Move every saved
+               reference from the old id to the new one so hotkeys, tray icons and
+               schedules keep targeting the same physical display. */
+            if (!m->is_internal && strcmp(km->hardware_id, m->hardware_id) != 0 &&
+                (is_stable_monitor_id(m->hardware_id) || !is_stable_monitor_id(km->hardware_id))) {
                 for (int s = 0; s < g_settings->shortcut_count; s++) {
                     if (_stricmp(g_settings->shortcuts[s].target_monitor_id, km->hardware_id) == 0) {
                         settings_copy_str(g_settings->shortcuts[s].target_monitor_id,
                                           sizeof(g_settings->shortcuts[s].target_monitor_id),
+                                          m->hardware_id);
+                        shortcuts_changed = true;
+                    }
+                }
+                for (int s = 0; s < g_settings->schedule_count; s++) {
+                    if (_stricmp(g_settings->schedules[s].target_monitor_id, km->hardware_id) == 0) {
+                        settings_copy_str(g_settings->schedules[s].target_monitor_id,
+                                          sizeof(g_settings->schedules[s].target_monitor_id),
+                                          m->hardware_id);
+                        shortcuts_changed = true;
+                    }
+                }
+                for (int t = 0; t < g_settings->tray_icon_count; t++) {
+                    if (_stricmp(g_settings->tray_icons[t].target_monitor_id, km->hardware_id) == 0) {
+                        settings_copy_str(g_settings->tray_icons[t].target_monitor_id,
+                                          sizeof(g_settings->tray_icons[t].target_monitor_id),
                                           m->hardware_id);
                         shortcuts_changed = true;
                     }
@@ -748,6 +870,7 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
             m->clamp_max = cmax;
         } else if (g_settings->known_monitor_count < MAX_KNOWN_MONITORS) {
             KnownMonitorEntry *km = &g_settings->known_monitors[g_settings->known_monitor_count++];
+            known_used[g_settings->known_monitor_count - 1] = true;
             memset(km, 0, sizeof(KnownMonitorEntry));
             settings_copy_str(km->hardware_id, sizeof(km->hardware_id), m->hardware_id);
             settings_copy_str(km->legacy_id, sizeof(km->legacy_id), m->legacy_id);

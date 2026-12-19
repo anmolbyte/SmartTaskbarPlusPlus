@@ -1287,6 +1287,49 @@ static int test_part3_taskbar_filter_and_per_mon(void) {
     return 0;
 }
 
+static int test_monitor_reconnect_matching(void) {
+    printf("[TEST] Monitor reconnect matching (volatile MON_ suffix, port priority, unique model fallback)...\n");
+
+    const char *k_del_1 = "MON_MONITORDELA0EC4d36e96ee32511cebfc108002be103180001";
+    const char *k_del_2 = "MON_MONITORDELA0EC4d36e96ee32511cebfc108002be103180002";
+    const char *m_del_9 = "MON_MONITORDELA0EC4d36e96ee32511cebfc108002be103180009";
+    const char *k_sam_1 = "MON_MONITORSAMA0EC4d36e96ee32511cebfc108002be103180001";
+
+    /* Volatile suffix changed on the same port and same EDID model: must match. */
+    ASSERT_TRUE(brightness_match_known_monitor(k_del_1, "PHY_DISPLAY1_0", false,
+                                               m_del_9, "PHY_DISPLAY1_0", false));
+    /* Same EDID model on a different port alone must not match in the strong matcher. */
+    ASSERT_TRUE(!brightness_match_known_monitor(k_del_1, "PHY_DISPLAY1_0", false,
+                                                m_del_9, "PHY_DISPLAY2_0", false));
+    /* Different EDID model on the same port must not match. */
+    ASSERT_TRUE(!brightness_match_known_monitor(k_del_1, "PHY_DISPLAY1_0", false,
+                                                k_sam_1, "PHY_DISPLAY1_0", false));
+
+    KnownMonitorEntry known[3];
+    memset(known, 0, sizeof(known));
+    settings_copy_str(known[0].hardware_id, sizeof(known[0].hardware_id), k_del_1);
+    settings_copy_str(known[0].legacy_id, sizeof(known[0].legacy_id), "PHY_DISPLAY1_0");
+    settings_copy_str(known[1].hardware_id, sizeof(known[1].hardware_id), k_del_2);
+    settings_copy_str(known[1].legacy_id, sizeof(known[1].legacy_id), "PHY_DISPLAY2_0");
+
+    /* Two identical monitors unused: port+model picks the right one even when suffix changed. */
+    bool used[3] = { false, false, false };
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, m_del_9, "PHY_DISPLAY2_0", false) == 1);
+    /* Two identical monitors unused and live on an unknown port: ambiguous, no match. */
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, m_del_9, "PHY_DISPLAY3_0", false) == -1);
+    /* Same unknown port but only one unused candidate left: model fallback matches it. */
+    used[0] = true;
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, m_del_9, "PHY_DISPLAY3_0", false) == 1);
+    /* Exact id wins even when another entry shares the model. */
+    used[0] = false; used[1] = false;
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, k_del_1, "PHY_DISPLAY3_0", false) == 0);
+    /* Internal flag still separates WMI entries from external MON_ entries. */
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, m_del_9, "PHY_DISPLAY1_0", true) == -1);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
 int main(void) {
     printf("===========================================\n");
     printf("SmartTaskbar++ Unit Tests\n");
@@ -1315,6 +1358,7 @@ int main(void) {
     res |= test_twinkle_monitorian_features();
     res |= test_part2_flux_solar_features();
     res |= test_part3_taskbar_filter_and_per_mon();
+    res |= test_monitor_reconnect_matching();
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);

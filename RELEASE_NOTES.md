@@ -1,4 +1,4 @@
-- Added Browse... and Running... pickers to the Taskbar Window Filter and the Pause List, so you can pick an app instead of typing its name
-- Moved Taskbar Window Filter from the General tab to the Pause List tab
-- Sharper text tray icons: text is cropped to its visible pixels and scaled to fill the icon
-- Settings window now refreshes after brightness changes (manual, idle dim, and schedules)
+- Fixed custom tray icons disappearing after an alt-tab from fullscreen or after Explorer restarts: custom icons are now restored on theme changes and taskbar restarts
+- Fixed monitors not being recognized after reconnect, which created duplicate display entries and broke display hotkeys: reconnected monitors are matched by port and EDID model, and saved references are updated to the new monitor ID
+- Added a delayed refresh after display and device changes so monitors, hotkeys, tray icons and brightness controls stay in sync
+- Added unit tests for monitor reconnect matching, including changed `MON_` IDs, port priority, and the single-candidate model fallback

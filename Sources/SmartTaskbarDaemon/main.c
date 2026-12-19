@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <objbase.h>
+#include <dbt.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@
 #define IDT_UPDATE_PENDING_TIMER  4
 #define IDT_AUTOMATION_TIMER      5
 #define IDT_TRANSITION_TIMER      6
+#define IDT_DISPLAY_REFRESH_TIMER 7
 #define TRANS_TIMER_MS            33
 #define TRANS_DEFAULT_STEPS       12
 
@@ -476,6 +478,7 @@ static void cleanup_all(HWND hwnd) {
     KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
     KillTimer(hwnd, IDT_AUTOMATION_TIMER);
     KillTimer(hwnd, IDT_TRANSITION_TIMER);
+    KillTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER);
     g_engineTimerMs = 0;
     g_autoTimerMs = 0;
     g_transActive = false;
@@ -724,6 +727,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 }
             } else if (wParam == IDT_AUTOMATION_TIMER) {
                 run_automation_tick(hwnd);
+            } else if (wParam == IDT_DISPLAY_REFRESH_TIMER) {
+                KillTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER);
+                if (g_sessionLocked || g_systemSuspended) {
+                    g_pendingMonitorRefresh = true;
+                } else {
+                    taskbar_engine_invalidate_cache();
+                    brightness_refresh_monitors();
+                    hotkeys_reload();
+                    settings_ui_refresh();
+                    sync_engine_timer(hwnd);
+                    tray_sync_icons(&g_settings);
+                }
             } else if (wParam == IDT_TRANSITION_TIMER) {
                 if (!g_transActive) {
                     KillTimer(hwnd, IDT_TRANSITION_TIMER);
@@ -930,7 +945,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         case WM_SETTINGCHANGE:
             if (g_cleanedUp) return 0;
             if (wParam == 0 && (!lParam || _wcsicmp((const wchar_t *)lParam, L"ImmersiveColorSet") == 0)) {
-                tray_update_icon();
+                tray_sync_icons(&g_settings);
             }
             if (wParam == SPI_SETWORKAREA ||
                 (wParam == 0 && lParam && _wcsicmp((const wchar_t *)lParam, L"TraySettings") == 0)) {
@@ -950,9 +965,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 hotkeys_reload();
                 settings_ui_refresh();
                 reapply_color_effect_if_enabled();
+                /* A reconnecting monitor can be reported before its EDID and DDC
+                   data are ready; refresh again shortly so it settles correctly. */
+                SetTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER, 1500, NULL);
             }
             sync_engine_timer(hwnd);
             return 0;
+
+        case WM_DEVICECHANGE:
+            if (g_cleanedUp) return TRUE;
+            if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE ||
+                wParam == DBT_DEVNODES_CHANGED) {
+                if (!(g_sessionLocked || g_systemSuspended)) {
+                    SetTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER, 1500, NULL);
+                }
+            }
+            return TRUE;
 
         case WM_QUERYENDSESSION:
             return TRUE;

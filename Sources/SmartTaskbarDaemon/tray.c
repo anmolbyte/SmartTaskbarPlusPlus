@@ -538,7 +538,15 @@ static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right) {
 void tray_on_message(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, AppSettings *settings) {
     (void)wParam;
     if (g_uTaskbarRestartMsg != 0 && uMsg == g_uTaskbarRestartMsg) {
+        /* Explorer restarted: the shell lost every icon. Clear the cached extra
+           icons so tray_sync_icons re-adds them, then restore the configured icons. */
+        for (int i = 0; i < MAX_TRAY_ICONS; i++) {
+            if (g_extraNids[i].hIcon) DestroyIcon(g_extraNids[i].hIcon);
+            memset(&g_extraNids[i], 0, sizeof(NOTIFYICONDATAW));
+        }
+        g_activeExtraCount = 0;
         tray_init(hwnd, g_hInstance);
+        if (settings) tray_sync_icons(settings);
         return;
     }
 
