@@ -99,6 +99,7 @@ bool brightness_parse_edid_serial(const BYTE *edid, DWORD edid_size, char *out_s
 bool brightness_format_serial_monitor_id(const char *edid_model, const char *edid_serial,
                                          char *out_id, size_t out_max);
 int brightness_find_live_monitor_by_model(const MonitorInfo *live, int live_count, const char *target_id);
+bool brightness_should_prune_monitor(const KnownMonitorEntry *km, bool used, const AppSettings *settings);
 double brightness_find_custom_diagonal_for_ids(const AppSettings *settings,
                                              const char *hw_id, const char *legacy_id, const char *edid_model);
 double brightness_get_custom_diagonal_for_device(const wchar_t *display_device);

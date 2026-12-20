@@ -961,8 +961,21 @@ static void cleanup_physical_monitors_locked(void) {
     }
 }
 
+static bool is_placeholder_device_id(const char *id) {
+    if (!id || !*id) return true;
+    /* Case-insensitive check for Windows transient/fallback monitor IDs */
+    for (const char *p = id; *p; p++) {
+        if (_strnicmp(p, "Default_Monitor", 15) == 0 ||
+            _strnicmp(p, "DefaultMonitor", 14) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool is_stable_monitor_id(const char *id) {
-    return id && (_strnicmp(id, "MON_", 4) == 0 || _strnicmp(id, "WMI_", 4) == 0);
+    if (!id || !*id || is_placeholder_device_id(id)) return false;
+    return (_strnicmp(id, "MON_", 4) == 0 || _strnicmp(id, "WMI_", 4) == 0);
 }
 
 /* MON_ ids are built from the Windows device path, e.g.
@@ -1207,6 +1220,31 @@ bool brightness_resolve_monitor_id(const char *target_id, char *out_live_id, siz
     return false;
 }
 
+static bool monitor_id_is_referenced(const AppSettings *settings, const char *id) {
+    if (!settings || !id || !*id) return false;
+    for (int s = 0; s < settings->shortcut_count; s++) {
+        if (_stricmp(settings->shortcuts[s].target_monitor_id, id) == 0) return true;
+    }
+    for (int s = 0; s < settings->schedule_count; s++) {
+        if (_stricmp(settings->schedules[s].target_monitor_id, id) == 0) return true;
+    }
+    for (int t = 0; t < settings->tray_icon_count; t++) {
+        if (_stricmp(settings->tray_icons[t].target_monitor_id, id) == 0) return true;
+    }
+    return false;
+}
+
+/* Decide whether an offline saved monitor row is a transient ghost entry. */
+bool brightness_should_prune_monitor(const KnownMonitorEntry *km, bool used, const AppSettings *settings) {
+    if (!km || used) return false;
+    if (is_stable_monitor_id(km->hardware_id)) return false;
+    if (km->nickname[0] || km->custom_diagonal_inches > 0.0 ||
+        km->clamp_min != 0 || km->clamp_max != 100) {
+        return false;
+    }
+    return !monitor_id_is_referenced(settings, km->hardware_id);
+}
+
 static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
     if (!g_settings) return;
 
@@ -1314,7 +1352,8 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
             if (cmin > cmax) { int tmp = cmin; cmin = cmax; cmax = tmp; }
             m->clamp_min = cmin;
             m->clamp_max = cmax;
-        } else if (g_settings->known_monitor_count < MAX_KNOWN_MONITORS) {
+        } else if (is_stable_monitor_id(m->hardware_id) &&
+                   g_settings->known_monitor_count < MAX_KNOWN_MONITORS) {
             KnownMonitorEntry *km = &g_settings->known_monitors[g_settings->known_monitor_count++];
             known_used[g_settings->known_monitor_count - 1] = true;
             memset(km, 0, sizeof(KnownMonitorEntry));
@@ -1330,6 +1369,24 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
             settings_copy_str(km->first_seen, sizeof(km->first_seen), now_iso);
             settings_copy_str(km->last_seen, sizeof(km->last_seen), now_iso);
             settings_copy_str(km->display_name, sizeof(km->display_name), km->system_model_name);
+            known_changed = true;
+        }
+    }
+
+    /* Prune offline uncustomized placeholder entries left by transient display switches.
+       Skip on an incomplete refresh so a probe failure or WMI timeout cannot drop a
+       monitor that is actually connected. */
+    if (!brightness_needs_retry()) {
+        for (int k = g_settings->known_monitor_count - 1; k >= 0; k--) {
+            if (!brightness_should_prune_monitor(&g_settings->known_monitors[k], known_used[k], g_settings)) {
+                continue;
+            }
+            KnownMonitorEntry *km = &g_settings->known_monitors[k];
+            daemon_log("brightness: pruning ghost monitor entry '%s' (%s)", km->hardware_id, km->system_model_name);
+            for (int j = k; j + 1 < g_settings->known_monitor_count; j++) {
+                g_settings->known_monitors[j] = g_settings->known_monitors[j + 1];
+            }
+            g_settings->known_monitor_count--;
             known_changed = true;
         }
     }

@@ -1503,6 +1503,72 @@ static int test_serial_monitor_id_builder_and_resolve(void) {
     return 0;
 }
 
+static int test_placeholder_and_ghost_pruning(void) {
+    printf("[TEST] Placeholder monitor IDs and ghost entry pruning rules...\n");
+    AppSettings s;
+    settings_get_default(&s);
+    KnownMonitorEntry km;
+    memset(&km, 0, sizeof(km));
+    settings_copy_str(km.hardware_id, sizeof(km.hardware_id), "PHY_DISPLAY1_0");
+    settings_copy_str(km.legacy_id, sizeof(km.legacy_id), "PHY_DISPLAY1_0");
+    km.clamp_max = 100;
+
+    /* Offline uncustomized PHY_ entry with no saved references is pruned. */
+    ASSERT_TRUE(brightness_should_prune_monitor(&km, false, &s));
+    /* A matched (live) entry is kept. */
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, true, &s));
+    /* Placeholder Default_Monitor entries count as unstable and can be pruned. */
+    settings_copy_str(km.hardware_id, sizeof(km.hardware_id),
+                      "MON_DISPLAYDefault_Monitor5&1234&0&UID4352");
+    ASSERT_TRUE(brightness_should_prune_monitor(&km, false, &s));
+    /* Stable MON_ and WMI_ entries are never pruned. */
+    settings_copy_str(km.hardware_id, sizeof(km.hardware_id), "MON_DISPLAYDELA105_SAAA11111");
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+    settings_copy_str(km.hardware_id, sizeof(km.hardware_id), "WMI_DISPLAYDELA1051");
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+
+    /* Customizations keep an unstable entry. */
+    settings_copy_str(km.hardware_id, sizeof(km.hardware_id), "PHY_DISPLAY1_0");
+    settings_copy_str(km.nickname, sizeof(km.nickname), "Desk");
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+    km.nickname[0] = '\0';
+    km.custom_diagonal_inches = 27.0;
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+    km.custom_diagonal_inches = 0.0;
+    km.clamp_min = 10;
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+    km.clamp_min = 0;
+    km.clamp_max = 80;
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+    km.clamp_max = 100;
+
+    /* A saved reference in a shortcut, schedule, or tray icon keeps the entry. */
+    s.shortcut_count = 1;
+    settings_copy_str(s.shortcuts[0].target_monitor_id, sizeof(s.shortcuts[0].target_monitor_id), "PHY_DISPLAY1_0");
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+    s.shortcut_count = 0;
+    s.schedule_count = 1;
+    settings_copy_str(s.schedules[0].target_monitor_id, sizeof(s.schedules[0].target_monitor_id), "phy_display1_0");
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+    s.schedule_count = 0;
+    s.tray_icon_count = 1;
+    settings_copy_str(s.tray_icons[0].target_monitor_id, sizeof(s.tray_icons[0].target_monitor_id), "PHY_DISPLAY1_0");
+    ASSERT_TRUE(!brightness_should_prune_monitor(&km, false, &s));
+    s.tray_icon_count = 0;
+    ASSERT_TRUE(brightness_should_prune_monitor(&km, false, &s));
+
+    /* Placeholder ids take the port fallback path in reconnect matching, not model matching. */
+    ASSERT_TRUE(brightness_match_known_monitor(
+        "MON_MONITORDELA1054d36e96ee32511cebfc108002be103180001", "PHY_DISPLAY1_0", false,
+        "MON_DISPLAYDefault_Monitor5&1234&0&UID4352", "PHY_DISPLAY1_0", false));
+    ASSERT_TRUE(!brightness_match_known_monitor(
+        "MON_MONITORDELA1054d36e96ee32511cebfc108002be103180001", "PHY_DISPLAY1_0", false,
+        "MON_DISPLAYDefault_Monitor5&1234&0&UID4352", "PHY_DISPLAY2_0", false));
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
 static int test_monitor_reconnect_matching(void) {
     printf("[TEST] Monitor reconnect matching (volatile MON_ suffix, port priority, unique model fallback)...\n");
 
@@ -1578,6 +1644,7 @@ int main(void) {
     res |= test_edid_serial_parsing();
     res |= test_serial_pinned_monitor_matching();
     res |= test_serial_monitor_id_builder_and_resolve();
+    res |= test_placeholder_and_ghost_pruning();
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);

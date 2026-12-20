@@ -1013,12 +1013,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             if (g_sessionLocked || g_systemSuspended) {
                 g_pendingMonitorRefresh = true;
             } else {
-                brightness_refresh_monitors();
-                hotkeys_reload();
-                settings_ui_refresh();
                 reapply_color_effect_if_enabled();
-                tray_sync_icons(&g_settings);
-                schedule_display_refresh(hwnd, 1500, true);
+                /* Debounce so Windows finishes updating display topology, EDID, and WMI */
+                schedule_display_refresh(hwnd, 600, true);
             }
             sync_engine_timer(hwnd);
             return 0;

@@ -1,3 +1,9 @@
+- Added CCD/WMI monitor detection with EDID serial-pinned IDs, so identical monitors stay distinct across docks and ports and reconnected displays keep their saved settings
+- Added delayed and retried monitor refreshes after display hotplug, sleep/resume, unlock, and display changes so slow displays are detected reliably
+- Fixed tray `PRIMARY` targets to use the Windows primary display flag
+- Fixed ghost monitor entries: placeholder `Default_Monitor` IDs are ignored, unmatched transient monitors are not saved, and offline uncustomized entries are pruned automatically
+- Debounced `WM_DISPLAYCHANGE` refreshes by 600 ms so Windows finishes updating display topology, EDID, and WMI first
+- Added unit tests for EDID serial parsing, serial ID formatting, serial-aware reconnect matching, and ghost entry pruning
 - Fixed duplicate display rows in Settings after a monitor reconnect, so a reconnected DELL U2718Q appears as one row
 - Fixed the reconnect refresh to update the saved monitor ID, hotkeys, tray targets, and schedules to the new monitor ID
 - Fixed brightness actions, schedules, tray metrics, and Settings controls to resolve stale monitor IDs before the background sync rewrites them
