@@ -15,7 +15,8 @@ typedef struct {
     wchar_t display_name[128];    /* Nickname or model_name */
     wchar_t nickname[64];
     bool is_internal;
-    bool supports_brightness;     /* true for WMI internal or DXVA2 monitors */
+    bool is_primary;              /* true if MONITORINFOF_PRIMARY is set */
+    bool supports_brightness;     /* true for WMI internal or verified DXVA2 monitors */
     bool has_physical_handle;     /* true if physical_handle was acquired (0 can be a valid DXVA2 handle) */
     bool use_high_level_bri;      /* true if GetMonitorBrightness was needed instead of VCP 0x10 */
     HANDLE physical_handle;
@@ -52,6 +53,7 @@ typedef struct {
 void brightness_init(HWND main_hwnd, AppSettings *settings);
 void brightness_cleanup(void);
 void brightness_refresh_monitors(void);
+bool brightness_needs_retry(void);
 int brightness_get_count(void);
 bool brightness_get_info(int index, MonitorInfo *out_info);
 void brightness_set_direct(int index, int brightness);
@@ -93,6 +95,10 @@ int brightness_find_known_monitor_match(const KnownMonitorEntry *known, int know
                                         const bool *used,
                                         const char *m_hw_id, const char *m_legacy_id, bool m_internal);
 bool brightness_resolve_monitor_id(const char *target_id, char *out_live_id, size_t out_max);
+bool brightness_parse_edid_serial(const BYTE *edid, DWORD edid_size, char *out_serial, size_t max_len);
+bool brightness_format_serial_monitor_id(const char *edid_model, const char *edid_serial,
+                                         char *out_id, size_t out_max);
+int brightness_find_live_monitor_by_model(const MonitorInfo *live, int live_count, const char *target_id);
 double brightness_find_custom_diagonal_for_ids(const AppSettings *settings,
                                              const char *hw_id, const char *legacy_id, const char *edid_model);
 double brightness_get_custom_diagonal_for_device(const wchar_t *display_device);

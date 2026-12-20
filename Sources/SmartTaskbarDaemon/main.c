@@ -120,6 +120,14 @@ static bool g_wtsRegistered = false;
 static bool g_sessionLocked = false;
 static bool g_systemSuspended = false;
 static bool g_pendingMonitorRefresh = false;
+
+/* GUID_DEVINTERFACE_MONITOR {E6F07B5F-EE97-4A90-B076-33F57BF4EAA7} */
+static const GUID STPP_GUID_DEVINTERFACE_MONITOR = {
+    0xe6f07b5f, 0xee97, 0x4a90, { 0xb0, 0x76, 0x33, 0xf5, 0x7b, 0xf4, 0xea, 0xa7 }
+};
+
+static HDEVNOTIFY g_hMonitorDevNotify = NULL;
+static int g_displayRefreshRetries = 0;
 static UINT g_engineTimerMs = 0;
 static UINT g_autoTimerMs = 0;
 static int g_schedPrevYear = 0;
@@ -137,6 +145,18 @@ static MAGCOLOREFFECT g_transStartMat;
 static MAGCOLOREFFECT g_transTargetMat;
 static int g_transStep = 0;
 static bool g_cleanedUp = false;
+
+static void schedule_display_refresh(HWND hwnd, UINT delay_ms, bool reset_retries) {
+    if (g_cleanedUp || !hwnd || !IsWindow(hwnd)) return;
+    if (g_sessionLocked || g_systemSuspended) {
+        g_pendingMonitorRefresh = true;
+        return;
+    }
+    if (reset_retries) {
+        g_displayRefreshRetries = 0;
+    }
+    SetTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER, delay_ms, NULL);
+}
 
 static int get_local_tz_offset_min(void) {
     TIME_ZONE_INFORMATION tzi;
@@ -439,9 +459,20 @@ static void install_shell_hooks(HWND hwnd) {
             g_wtsRegistered = true;
         }
     }
+
+    DEV_BROADCAST_DEVICEINTERFACE_W dbi;
+    memset(&dbi, 0, sizeof(dbi));
+    dbi.dbcc_size = sizeof(dbi);
+    dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    dbi.dbcc_classguid = STPP_GUID_DEVINTERFACE_MONITOR;
+    g_hMonitorDevNotify = RegisterDeviceNotificationW(hwnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
 }
 
 static void uninstall_shell_hooks(HWND hwnd) {
+    if (g_hMonitorDevNotify) {
+        UnregisterDeviceNotification(g_hMonitorDevNotify);
+        g_hMonitorDevNotify = NULL;
+    }
     if (g_hHookForeground) { UnhookWinEvent(g_hHookForeground); g_hHookForeground = NULL; }
     if (g_hHookMoveSize)   { UnhookWinEvent(g_hHookMoveSize);   g_hHookMoveSize = NULL; }
     if (g_hHookMinimize)   { UnhookWinEvent(g_hHookMinimize);   g_hHookMinimize = NULL; }
@@ -736,8 +767,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     brightness_refresh_monitors();
                     hotkeys_reload();
                     settings_ui_refresh();
+                    reapply_color_effect_if_enabled();
                     sync_engine_timer(hwnd);
                     tray_sync_icons(&g_settings);
+
+                    /* Retry with backoff if an external display is still finishing DP/USB-C training */
+                    if (brightness_needs_retry() && g_displayRefreshRetries < 2) {
+                        UINT backoff = (g_displayRefreshRetries == 0) ? 2500 : 4500;
+                        g_displayRefreshRetries++;
+                        daemon_log("WndProc: scheduling DDC retry #%d in %ums", g_displayRefreshRetries, backoff);
+                        SetTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER, backoff, NULL);
+                    } else {
+                        g_displayRefreshRetries = 0;
+                    }
                 }
             } else if (wParam == IDT_TRANSITION_TIMER) {
                 if (!g_transActive) {
@@ -789,6 +831,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             if (g_cleanedUp) return 0;
             if (wParam == WTS_SESSION_LOCK) {
                 g_sessionLocked = true;
+                KillTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER);
                 sync_engine_timer(hwnd);
                 sync_automation_timer(hwnd);
             } else if (wParam == WTS_SESSION_UNLOCK) {
@@ -800,7 +843,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     brightness_refresh_monitors();
                     hotkeys_reload();
                     settings_ui_refresh();
+                    tray_sync_icons(&g_settings);
                 }
+                /* Displays waking from DPMS on unlock often need ~1.5-2s before DDC/CI replies */
+                schedule_display_refresh(hwnd, 1800, true);
+
                 if (brightness_is_idle_dimmed()) {
                     brightness_idle_restore();
                 }
@@ -819,6 +866,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             if (wParam == PBT_APMSUSPEND) {
                 g_systemSuspended = true;
                 g_pendingMonitorRefresh = true;
+                KillTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER);
                 sync_engine_timer(hwnd);
                 sync_automation_timer(hwnd);
             } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
@@ -833,7 +881,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                         brightness_refresh_monitors();
                         hotkeys_reload();
                         settings_ui_refresh();
+                        tray_sync_icons(&g_settings);
                     }
+                    /* Always follow up after resume once DP/HDMI/USB-C monitors wake */
+                    schedule_display_refresh(hwnd, 2500, true);
+
                     if (brightness_is_idle_dimmed()) {
                         brightness_idle_restore();
                     }
@@ -965,20 +1017,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 hotkeys_reload();
                 settings_ui_refresh();
                 reapply_color_effect_if_enabled();
-                /* A reconnecting monitor can be reported before its EDID and DDC
-                   data are ready; refresh again shortly so it settles correctly. */
-                SetTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER, 1500, NULL);
+                tray_sync_icons(&g_settings);
+                schedule_display_refresh(hwnd, 1500, true);
             }
             sync_engine_timer(hwnd);
             return 0;
 
         case WM_DEVICECHANGE:
             if (g_cleanedUp) return TRUE;
-            if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE ||
-                wParam == DBT_DEVNODES_CHANGED) {
-                if (!(g_sessionLocked || g_systemSuspended)) {
-                    SetTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER, 1500, NULL);
+            if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE) {
+                bool is_monitor_evt = false;
+                if (lParam != 0) {
+                    const DEV_BROADCAST_HDR *hdr = (const DEV_BROADCAST_HDR *)lParam;
+                    if (hdr->dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE) {
+                        const DEV_BROADCAST_DEVICEINTERFACE_W *di = (const DEV_BROADCAST_DEVICEINTERFACE_W *)lParam;
+                        is_monitor_evt = (memcmp(&di->dbcc_classguid, &STPP_GUID_DEVINTERFACE_MONITOR, sizeof(GUID)) == 0);
+                    }
+                } else {
+                    is_monitor_evt = true;
                 }
+                if (is_monitor_evt) {
+                    schedule_display_refresh(hwnd, 1500, true);
+                }
+            } else if (wParam == DBT_DEVNODES_CHANGED && !g_hMonitorDevNotify) {
+                /* Only fall back to generic device-tree broadcasts if interface registration failed */
+                schedule_display_refresh(hwnd, 1500, true);
             }
             return TRUE;
 

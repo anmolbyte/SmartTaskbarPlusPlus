@@ -1287,6 +1287,222 @@ static int test_part3_taskbar_filter_and_per_mon(void) {
     return 0;
 }
 
+static void set_edid_serial_descriptor(BYTE edid[128], int descriptor_index, const char *text) {
+    int off = 54 + descriptor_index * 18;
+    memset(&edid[off], 0, 18);
+    edid[off + 3] = 0xFF;
+    for (int k = 0; k < 13; k++) {
+        edid[off + 5 + k] = (text[k] != '\0') ? (BYTE)text[k] : (BYTE)0x20;
+    }
+}
+
+static int test_edid_serial_parsing(void) {
+    printf("[TEST] EDID serial parsing (tag 0xFF descriptor, 32-bit fallback)...\n");
+    BYTE edid[128];
+    char serial[32];
+
+    /* Descriptor serial in the third slot is sanitized and uppercased. */
+    memset(edid, 0, sizeof(edid));
+    set_edid_serial_descriptor(edid, 2, "ab-12 cd\nZZZ");
+    ASSERT_TRUE(brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "AB12CD");
+
+    /* The first usable 0xFF descriptor wins. */
+    memset(edid, 0, sizeof(edid));
+    set_edid_serial_descriptor(edid, 0, "FIRST1\n");
+    set_edid_serial_descriptor(edid, 1, "SECOND2\n");
+    ASSERT_TRUE(brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "FIRST1");
+
+    /* Fourth descriptor slot is scanned too. */
+    memset(edid, 0, sizeof(edid));
+    set_edid_serial_descriptor(edid, 3, "M1N2B3\n");
+    ASSERT_TRUE(brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "M1N2B3");
+
+    /* Fallback to 32-bit little-endian serial at bytes 12..15. */
+    memset(edid, 0, sizeof(edid));
+    edid[12] = 0x78; edid[13] = 0x56; edid[14] = 0x34; edid[15] = 0x12;
+    ASSERT_TRUE(brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "12345678");
+
+    /* A one-character descriptor serial is too short; fall back to 32-bit serial. */
+    memset(edid, 0, sizeof(edid));
+    set_edid_serial_descriptor(edid, 0, "a\n");
+    edid[12] = 42;
+    ASSERT_TRUE(brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "0000002A");
+
+    /* Bad descriptor and no usable 32-bit serial yields an empty serial. */
+    memset(edid, 0, sizeof(edid));
+    set_edid_serial_descriptor(edid, 1, "x\n");
+    ASSERT_TRUE(!brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "");
+
+    /* 0 and 0x01010101 are placeholder 32-bit serials and must be ignored. */
+    memset(edid, 0, sizeof(edid));
+    ASSERT_TRUE(!brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "");
+    edid[12] = 0x01; edid[13] = 0x01; edid[14] = 0x01; edid[15] = 0x01;
+    ASSERT_TRUE(!brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "");
+
+    /* A valid descriptor serial wins even when the 32-bit serial is a placeholder. */
+    memset(edid, 0, sizeof(edid));
+    set_edid_serial_descriptor(edid, 3, "GOOD99\n");
+    edid[12] = 0x01; edid[13] = 0x01; edid[14] = 0x01; edid[15] = 0x01;
+    ASSERT_TRUE(brightness_parse_edid_serial(edid, sizeof(edid), serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "GOOD99");
+
+    /* Short or missing EDID data is rejected and clears the output. */
+    strcpy(serial, "OLD");
+    ASSERT_TRUE(!brightness_parse_edid_serial(edid, 64, serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "");
+    strcpy(serial, "OLD");
+    ASSERT_TRUE(!brightness_parse_edid_serial(NULL, 128, serial, sizeof(serial)));
+    ASSERT_STR_EQ(serial, "");
+
+    /* Output buffer is bounded; serial is truncated, not overflowed. */
+    memset(edid, 0, sizeof(edid));
+    set_edid_serial_descriptor(edid, 0, "ABCDEFGH12345");
+    char small[5];
+    ASSERT_TRUE(brightness_parse_edid_serial(edid, sizeof(edid), small, sizeof(small)));
+    ASSERT_STR_EQ(small, "ABCD");
+
+    /* NULL output or zero buffer size is rejected safely. */
+    ASSERT_TRUE(!brightness_parse_edid_serial(edid, sizeof(edid), NULL, 32));
+    ASSERT_TRUE(!brightness_parse_edid_serial(edid, sizeof(edid), serial, 0));
+
+    /* Exact-fit buffer keeps the full serial. */
+    memset(edid, 0, sizeof(edid));
+    set_edid_serial_descriptor(edid, 0, "ABCD\n");
+    char exact[5];
+    ASSERT_TRUE(brightness_parse_edid_serial(edid, sizeof(edid), exact, sizeof(exact)));
+    ASSERT_STR_EQ(exact, "ABCD");
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
+static int test_serial_pinned_monitor_matching(void) {
+    printf("[TEST] Serial-pinned monitor IDs (reconnect across ports, distinct serials)...\n");
+
+    const char *a_port1 = "MON_DISPLAYDELA105_SAAA11111";
+    const char *b_port2 = "MON_DISPLAYDELA105_SBBB22222";
+    const char *c_same_model = "MON_DISPLAYDELA105_SCCC33333";
+    const char *other_model = "MON_DISPLAYSAMA0EC_SAAA11111";
+    const char *old_path_id = "MON_MONITORDELA1054d36e96ee32511cebfc108002be103180001";
+
+    /* Same serial id matches on any port and any volatile path suffix. */
+    ASSERT_TRUE(brightness_match_known_monitor(a_port1, "PHY_DISPLAY1_0", false,
+                                               a_port1, "PHY_DISPLAY3_0", false));
+    /* Same model and same port, but a different serial: must not match. */
+    ASSERT_TRUE(!brightness_match_known_monitor(a_port1, "PHY_DISPLAY1_0", false,
+                                                c_same_model, "PHY_DISPLAY1_0", false));
+    /* Different model, even with the same serial text: must not match. */
+    ASSERT_TRUE(!brightness_match_known_monitor(a_port1, "PHY_DISPLAY1_0", false,
+                                                other_model, "PHY_DISPLAY1_0", false));
+    /* Old path-based saved id on the same port and model still migrates to a serial id. */
+    ASSERT_TRUE(brightness_match_known_monitor(old_path_id, "PHY_DISPLAY1_0", false,
+                                               c_same_model, "PHY_DISPLAY1_0", false));
+
+    KnownMonitorEntry known[3];
+    memset(known, 0, sizeof(known));
+    settings_copy_str(known[0].hardware_id, sizeof(known[0].hardware_id), a_port1);
+    settings_copy_str(known[0].legacy_id, sizeof(known[0].legacy_id), "PHY_DISPLAY1_0");
+    settings_copy_str(known[1].hardware_id, sizeof(known[1].hardware_id), b_port2);
+    settings_copy_str(known[1].legacy_id, sizeof(known[1].legacy_id), "PHY_DISPLAY2_0");
+    settings_copy_str(known[2].hardware_id, sizeof(known[2].hardware_id), old_path_id);
+    settings_copy_str(known[2].legacy_id, sizeof(known[2].legacy_id), "PHY_DISPLAY4_0");
+
+    /* Two identical monitors: the serial picks the right entry even after a port swap. */
+    bool used[3] = { false, false, false };
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, b_port2, "PHY_DISPLAY1_0", false) == 1);
+    used[1] = true;
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, a_port1, "PHY_DISPLAY2_0", false) == 0);
+
+    /* A third identical monitor with a new serial must not steal a saved entry. */
+    used[0] = false; used[1] = false;
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, c_same_model, "PHY_DISPLAY1_0", false) == -1);
+    /* Even with only one unused entry left, a different serial blocks the model fallback. */
+    used[1] = true;
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 2, used, c_same_model, "PHY_DISPLAY3_0", false) == -1);
+
+    /* A live serial id can still adopt an old path-based saved entry by unique model. */
+    used[0] = true; used[1] = true; used[2] = false;
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 3, used, c_same_model, "PHY_DISPLAY5_0", false) == 2);
+
+    /* A live path-based id (no serial yet) can still match a saved serial entry on the same port. */
+    used[0] = false; used[1] = true; used[2] = true;
+    const char *live_path_id = "MON_MONITORDELA105ffffffffffffffffffffffffffffffff0001";
+    ASSERT_TRUE(brightness_find_known_monitor_match(known, 3, used, live_path_id, "PHY_DISPLAY1_0", false) == 0);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
+static int test_serial_monitor_id_builder_and_resolve(void) {
+    printf("[TEST] Serial monitor ID builder, model fallback guard, resolve selection...\n");
+    char id_a[128], id_b[128], id_c[128], bad[128];
+
+    /* Builder emits the exact MON_DISPLAY<EDID7>_S<SERIAL> id from parsed EDID values. */
+    ASSERT_TRUE(brightness_format_serial_monitor_id("DELA105", "AAA11111", id_a, sizeof(id_a)));
+    ASSERT_STR_EQ(id_a, "MON_DISPLAYDELA105_SAAA11111");
+    ASSERT_TRUE(brightness_format_serial_monitor_id("DELA105", "BBB22222", id_b, sizeof(id_b)));
+    ASSERT_TRUE(brightness_format_serial_monitor_id("DELA105", "CCC33333", id_c, sizeof(id_c)));
+
+    /* Builder rejects malformed model codes, bad serials, and short buffers. */
+    strcpy(bad, "OLD");
+    ASSERT_TRUE(!brightness_format_serial_monitor_id("DELA10", "AAA11111", bad, sizeof(bad)));
+    ASSERT_STR_EQ(bad, "");
+    ASSERT_TRUE(!brightness_format_serial_monitor_id("DELA1056", "AAA11111", bad, sizeof(bad)));
+    ASSERT_TRUE(!brightness_format_serial_monitor_id("DELA1!5", "AAA11111", bad, sizeof(bad)));
+    ASSERT_TRUE(!brightness_format_serial_monitor_id("DELA105", "", bad, sizeof(bad)));
+    ASSERT_TRUE(!brightness_format_serial_monitor_id("DELA105", "AA-11", bad, sizeof(bad)));
+    char tiny[12];
+    ASSERT_TRUE(!brightness_format_serial_monitor_id("DELA105", "AAA11111", tiny, sizeof(tiny)));
+    ASSERT_STR_EQ(tiny, "");
+
+    /* IDs emitted by the builder match across ports and conflict with other serials. */
+    ASSERT_TRUE(brightness_match_known_monitor(id_a, "PHY_DISPLAY1_0", false,
+                                               id_a, "PHY_DISPLAY2_0", false));
+    ASSERT_TRUE(!brightness_match_known_monitor(id_a, "PHY_DISPLAY1_0", false,
+                                                id_c, "PHY_DISPLAY1_0", false));
+    /* Lowercase _s suffix is parsed the same way; a different serial still conflicts. */
+    ASSERT_TRUE(!brightness_match_known_monitor("MON_DISPLAYDELA105_saaa11111", "PHY_DISPLAY1_0", false,
+                                                id_c, "PHY_DISPLAY1_0", false));
+    /* Short or malformed ids do not match a serial-pinned id. */
+    ASSERT_TRUE(!brightness_match_known_monitor("MON_DISPLAY", "PHY_DISPLAY1_0", false,
+                                                id_a, "PHY_DISPLAY1_0", false));
+    /* Path-based MON_DISPLAY ids without a serial suffix still use port+model matching. */
+    ASSERT_TRUE(brightness_match_known_monitor(
+        "MON_DISPLAYDELA1054d36e96ee32511cebfc108002be103180001", "PHY_DISPLAY1_0", false,
+        "MON_DISPLAYDELA105ffffffffffffffffffffffffffffffff0002", "PHY_DISPLAY1_0", false));
+
+    /* Stale-id model fallback selects one live monitor, but not across serials. */
+    MonitorInfo live[2];
+    memset(live, 0, sizeof(live));
+    settings_copy_str(live[0].hardware_id, sizeof(live[0].hardware_id), id_a);
+    settings_copy_str(live[1].hardware_id, sizeof(live[1].hardware_id), id_b);
+    MonitorInfo one_live[1];
+    memset(one_live, 0, sizeof(one_live));
+    settings_copy_str(one_live[0].hardware_id, sizeof(one_live[0].hardware_id), id_a);
+    ASSERT_TRUE(brightness_find_live_monitor_by_model(one_live, 1,
+                "MON_MONITORDELA1050000000000000000000000000000000001") == 0);
+    ASSERT_TRUE(brightness_find_live_monitor_by_model(one_live, 1,
+                "MON_DISPLAYDELA105_SCCC33333") == -1);
+    ASSERT_TRUE(brightness_find_live_monitor_by_model(live, 2,
+                "MON_MONITORDELA1050000000000000000000000000000000001") == -1);
+    ASSERT_TRUE(brightness_find_live_monitor_by_model(live, 2, id_a) == 0);
+    ASSERT_TRUE(brightness_find_live_monitor_by_model(live, 2, id_b) == 1);
+    /* Internal panels are never picked by the external model fallback. */
+    live[0].is_internal = true;
+    ASSERT_TRUE(brightness_find_live_monitor_by_model(live, 1, id_a) == -1);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
 static int test_monitor_reconnect_matching(void) {
     printf("[TEST] Monitor reconnect matching (volatile MON_ suffix, port priority, unique model fallback)...\n");
 
@@ -1359,6 +1575,9 @@ int main(void) {
     res |= test_part2_flux_solar_features();
     res |= test_part3_taskbar_filter_and_per_mon();
     res |= test_monitor_reconnect_matching();
+    res |= test_edid_serial_parsing();
+    res |= test_serial_pinned_monitor_matching();
+    res |= test_serial_monitor_id_builder_and_resolve();
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);

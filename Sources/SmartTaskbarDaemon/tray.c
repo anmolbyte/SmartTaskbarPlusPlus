@@ -206,6 +206,18 @@ static HICON render_text_tray_icon(const wchar_t *text, COLORREF color, const ch
     return hIcon;
 }
 
+static int find_primary_monitor_index(int count, bool require_brightness) {
+    int fallback = -1;
+    for (int i = 0; i < count; i++) {
+        MonitorInfo mi;
+        if (!brightness_get_info(i, &mi)) continue;
+        if (require_brightness && !mi.supports_brightness) continue;
+        if (mi.is_primary) return i;
+        if (fallback < 0) fallback = i;
+    }
+    return fallback;
+}
+
 static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *settings,
                                 wchar_t *outText, size_t outTextLen,
                                 wchar_t *outTip, size_t outTipLen) {
@@ -246,10 +258,11 @@ static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *se
             if (n > 0) matchedVal = sum / n;
             wcsncpy(monLabel, L"All Displays", 63);
         } else {
+            int primaryIdx = find_primary_monitor_index(count, true);
             for (int i = 0; i < count; i++) {
                 MonitorInfo mi;
                 if (!brightness_get_info(i, &mi) || !mi.supports_brightness) continue;
-                bool isMatch = (_stricmp(cfg->target_monitor_id, "PRIMARY") == 0) ? (i == 0) :
+                bool isMatch = (_stricmp(cfg->target_monitor_id, "PRIMARY") == 0) ? (i == primaryIdx) :
                                (_stricmp(targetId, mi.hardware_id) == 0);
                 if (isMatch) {
                     matchedVal = mi.current_brightness;
@@ -282,10 +295,11 @@ static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *se
         if (n > 0) matchedVal = sum / n;
         wcsncpy(monLabel, L"All Displays", 63);
     } else {
+        int primaryIdx = find_primary_monitor_index(count, false);
         for (int i = 0; i < count; i++) {
             MonitorInfo mi;
             if (!brightness_get_info(i, &mi)) continue;
-            bool isMatch = (_stricmp(cfg->target_monitor_id, "PRIMARY") == 0) ? (i == 0) :
+            bool isMatch = (_stricmp(cfg->target_monitor_id, "PRIMARY") == 0) ? (i == primaryIdx) :
                            (_stricmp(targetId, mi.hardware_id) == 0);
             if (isMatch) {
                 matchedVal = (cfg->metric == TRAY_METRIC_CONTRAST) ? mi.current_contrast : mi.current_volume;
