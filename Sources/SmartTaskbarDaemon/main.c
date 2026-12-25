@@ -923,7 +923,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         case WM_APP_SHOW_FLYOUT:
             if (g_cleanedUp) return 0;
             daemon_log("WndProc: WM_APP_SHOW_FLYOUT");
-            flyout_toggle(hwnd);
+            flyout_toggle(hwnd, tray_get_primary_uid());
             return 0;
 
         case WM_APP_UPDATE_RESULT:

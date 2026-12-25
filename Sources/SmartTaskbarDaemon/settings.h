@@ -98,11 +98,16 @@ typedef enum {
     TRAY_METRIC_KELVIN     = 4
 } TrayIconMetric;
 
+#define TRAY_CLICK_USE_GLOBAL (-1)
+
 typedef struct {
     TrayIconMetric metric;
     char target_monitor_id[128]; /* "PRIMARY", "ALL", or hardware_id */
     DWORD text_color;            /* COLORREF RGB(r,g,b) */
     char font_name[32];          /* e.g. "Segoe UI" */
+    bool hide_when_display_hidden;
+    int click_action;            /* TRAY_CLICK_USE_GLOBAL (-1) or TrayClickAction */
+    int right_click_action;      /* TRAY_CLICK_USE_GLOBAL (-1) or TrayClickAction */
 } TrayIconConfig;
 
 typedef enum {

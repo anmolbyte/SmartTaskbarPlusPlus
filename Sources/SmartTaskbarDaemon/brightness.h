@@ -95,6 +95,7 @@ int brightness_find_known_monitor_match(const KnownMonitorEntry *known, int know
                                         const bool *used,
                                         const char *m_hw_id, const char *m_legacy_id, bool m_internal);
 bool brightness_resolve_monitor_id(const char *target_id, char *out_live_id, size_t out_max);
+bool brightness_monitor_target_available(const char *target_id);
 bool brightness_parse_edid_serial(const BYTE *edid, DWORD edid_size, char *out_serial, size_t max_len);
 bool brightness_format_serial_monitor_id(const char *edid_model, const char *edid_serial,
                                          char *out_id, size_t out_max);

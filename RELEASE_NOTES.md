@@ -1,3 +1,10 @@
+- Added a "Hide icon when display is hidden" option per tray icon (enabled by default) that hides monitor metric icons when their display is offline or returns no live reading, instead of displaying `--`
+- Switched configured tray icons to stable per-icon `uID` slots so hiding an offline icon never shifts or swaps another icon's identity
+- Fixed stretched text tray icons by using uniform reference-capped scaling (measured against `8`), tighter tracking for 3+ character values like `100`, and a 1px margin
+- Added optional per-icon Left Click and Right Click overrides (defaulting to `Use Global Setting`)
+- Passed the clicked tray icon's `uID` when opening the flyout so it anchors directly over the clicked icon
+- Refined the Icon Tab card layout with consistent spacing, grouping, and side-by-side click action dropdowns
+- Added unit tests for tray icon target availability, `HideWhenDisplayHidden`, and per-icon click action JSON roundtrips
 - Added CCD/WMI monitor detection with EDID serial-pinned IDs, so identical monitors stay distinct across docks and ports and reconnected displays keep their saved settings
 - Added delayed and retried monitor refreshes after display hotplug, sleep/resume, unlock, and display changes so slow displays are detected reliably
 - Fixed tray `PRIMARY` targets to use the Windows primary display flag

@@ -1085,7 +1085,7 @@ typedef struct {
     GUID guidItem;
 } TRAY_IDENTIFIER;
 
-void flyout_show(HWND hTrayWnd) {
+void flyout_show(HWND hTrayWnd, UINT icon_uid) {
     (void)hTrayWnd;
     ensure_common_controls();
     submenu_hide();
@@ -1105,7 +1105,7 @@ void flyout_show(HWND hTrayWnd) {
             memset(&nid, 0, sizeof(nid));
             nid.cbSize = sizeof(nid);
             nid.hWnd = g_hDaemonWnd;
-            nid.uID = 1;
+            nid.uID = (icon_uid != 0) ? icon_uid : 1;
             HRESULT hr = fnGetRect(&nid, &rcIcon);
             if (SUCCEEDED(hr) && !IsRectEmpty(&rcIcon) && MonitorFromRect(&rcIcon, MONITOR_DEFAULTTONULL) != NULL) {
                 anchorPt.x = (rcIcon.left + rcIcon.right) / 2;
@@ -1313,10 +1313,10 @@ void flyout_show(HWND hTrayWnd) {
                posX, posY, width, total_height, count, g_mainRowCount, fg, dpi);
 }
 
-void flyout_toggle(HWND hTrayWnd) {
+void flyout_toggle(HWND hTrayWnd, UINT icon_uid) {
     if (flyout_is_visible()) {
         flyout_hide();
     } else {
-        flyout_show(hTrayWnd);
+        flyout_show(hTrayWnd, icon_uid);
     }
 }

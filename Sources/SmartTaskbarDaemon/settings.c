@@ -482,6 +482,22 @@ static const char *click_action_to_str(TrayClickAction act) {
     }
 }
 
+static int parse_icon_click_action(const JsonValue *v) {
+    if (!v) return TRAY_CLICK_USE_GLOBAL;
+    if (v->type == JSON_STRING && (_stricmp(v->u.str_val, "UseGlobal") == 0 || strcmp(v->u.str_val, "-1") == 0)) {
+        return TRAY_CLICK_USE_GLOBAL;
+    }
+    if (v->type == JSON_NUMBER && json_as_int(v, TRAY_CLICK_USE_GLOBAL) < 0) {
+        return TRAY_CLICK_USE_GLOBAL;
+    }
+    return (int)parse_click_action(v, (TrayClickAction)TRAY_CLICK_USE_GLOBAL);
+}
+
+static const char *icon_click_action_to_str(int act) {
+    if (act < 0 || act > 5) return "UseGlobal";
+    return click_action_to_str((TrayClickAction)act);
+}
+
 static bool parse_matrix_json(const JsonValue *v_mat, float out_m[5][5]) {
     if (!v_mat || v_mat->type != JSON_ARRAY) return false;
     init_identity_matrix(out_m);
@@ -637,6 +653,9 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
             ti->text_color = (DWORD)json_as_int(json_object_get(item, "TextColor"), (int)RGB(255, 255, 255));
             const char *fn = json_get_string_member(item, "FontName", "Segoe UI");
             safe_copy_str(ti->font_name, sizeof(ti->font_name), (fn && fn[0]) ? fn : "Segoe UI");
+            ti->hide_when_display_hidden = json_get_bool_member(item, "HideWhenDisplayHidden", true);
+            ti->click_action = parse_icon_click_action(json_object_get(item, "ClickAction"));
+            ti->right_click_action = parse_icon_click_action(json_object_get(item, "RightClickAction"));
         }
     }
 
@@ -1068,6 +1087,9 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
         tok = tok && json_set_owned(obj, "TargetMonitorId", json_new_string(ti->target_monitor_id));
         tok = tok && json_set_owned(obj, "TextColor", json_new_number((double)ti->text_color));
         tok = tok && json_set_owned(obj, "FontName", json_new_string(ti->font_name));
+        tok = tok && json_set_owned(obj, "HideWhenDisplayHidden", json_new_bool(ti->hide_when_display_hidden));
+        tok = tok && json_set_owned(obj, "ClickAction", json_new_string(icon_click_action_to_str(ti->click_action)));
+        tok = tok && json_set_owned(obj, "RightClickAction", json_new_string(icon_click_action_to_str(ti->right_click_action)));
         if (!tok || !json_append_owned(arr_ti, obj)) {
             if (!tok) json_free(obj);
             json_free(arr_ti);

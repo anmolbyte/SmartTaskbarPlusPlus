@@ -1220,6 +1220,15 @@ bool brightness_resolve_monitor_id(const char *target_id, char *out_live_id, siz
     return false;
 }
 
+/* True when a saved target resolves on the current monitor list.
+   PRIMARY, ALL, and empty targets always count as available. */
+bool brightness_monitor_target_available(const char *target_id) {
+    if (!target_id || !*target_id) return true;
+    if (_stricmp(target_id, "PRIMARY") == 0 || _stricmp(target_id, "ALL") == 0) return true;
+    char resolved[128];
+    return brightness_resolve_monitor_id(target_id, resolved, sizeof(resolved));
+}
+
 static bool monitor_id_is_referenced(const AppSettings *settings, const char *id) {
     if (!settings || !id || !*id) return false;
     for (int s = 0; s < settings->shortcut_count; s++) {

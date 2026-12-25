@@ -13,8 +13,7 @@
 void daemon_log(const char *fmt, ...);
 
 static NOTIFYICONDATAW g_nid;
-static NOTIFYICONDATAW g_extraNids[MAX_TRAY_ICONS];
-static int g_activeExtraCount = 0;
+static NOTIFYICONDATAW g_iconNids[MAX_TRAY_ICONS];
 static HWND g_hwnd = NULL;
 static HINSTANCE g_hInstance = NULL;
 static UINT g_uTaskbarRestartMsg = 0;
@@ -81,7 +80,28 @@ static HICON render_text_tray_icon(const wchar_t *text, COLORREF color, const ch
     SetTextColor(hdcMem, RGB(255, 255, 255));
 
     RECT rcSrc = { 0, 0, srcW, srcH };
+    /* Measure reference digit height so short glyphs (e.g. "--") aren't inflated. */
+    DrawTextW(hdcMem, L"8", -1, &rcSrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    GdiFlush();
+    int refMinY = srcH, refMaxY = -1;
+    for (int y = 0; y < srcH; y++) {
+        const DWORD *row = srcBits + y * srcW;
+        for (int x = 0; x < srcW; x++) {
+            if ((row[x] & 0x00FFFFFF) != 0) {
+                if (y < refMinY) refMinY = y;
+                if (y > refMaxY) refMaxY = y;
+            }
+        }
+    }
+    int refInkH = (refMaxY >= refMinY) ? (refMaxY - refMinY + 1) : 0;
+
+    memset(srcBits, 0, (size_t)(srcW * srcH * 4));
+    /* Slightly tighten tracking for 3+ character strings (e.g. "100"). */
+    if (text && wcslen(text) >= 3) {
+        SetTextCharacterExtra(hdcMem, -(fontH / 16));
+    }
     DrawTextW(hdcMem, text, -1, &rcSrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextCharacterExtra(hdcMem, 0);
     GdiFlush();
 
     SelectObject(hdcMem, hOldFont);
@@ -127,30 +147,28 @@ static HICON render_text_tray_icon(const wchar_t *text, COLORREF color, const ch
         int inkW = maxX - minX + 1;
         int inkH = maxY - minY + 1;
 
-        /* Stretch to fill the entire sz x sz icon box edge-to-edge.
-           For very narrow 1-digit text (e.g. "1"), cap horizontal stretch to 2x. */
-        double scaleY = (double)sz / (double)inkH;
-        double scaleX = (double)sz / (double)inkW;
-        double dstW = (double)sz;
-        double dstH = (double)sz;
-        double offX = 0.0;
-        double offY = 0.0;
+        /* Uniform scaling within a 1px margin, capped at the reference digit height. */
+        double inner = (double)(sz > 4 ? sz - 2 : sz);
+        double maxScale = inner / (double)(refInkH > 0 ? refInkH : inkH);
+        double fitX = inner / (double)inkW;
+        double fitY = inner / (double)inkH;
+        double scale = (fitX < fitY) ? fitX : fitY;
+        if (scale > maxScale) scale = maxScale;
 
-        if (scaleX > scaleY * 2.0) {
-            scaleX = scaleY * 2.0;
-            dstW = (double)inkW * scaleX;
-            offX = ((double)sz - dstW) * 0.5;
-        }
-        (void)dstH;
-        (void)offY;
+        double dstW = (double)inkW * scale;
+        double dstH = (double)inkH * scale;
+        double offX = ((double)sz - dstW) * 0.5;
+        double offY = ((double)sz - dstH) * 0.5;
 
         BYTE tr = GetRValue(color);
         BYTE tg = GetGValue(color);
         BYTE tb = GetBValue(color);
 
         for (int dy = 0; dy < sz; dy++) {
-            double sy0 = (double)minY + ((double)dy) / scaleY;
-            double sy1 = (double)minY + ((double)(dy + 1)) / scaleY;
+            double dyRel = (double)dy - offY;
+            if (dyRel + 1.0 <= 0.0 || dyRel >= dstH) continue;
+            double sy0 = (double)minY + dyRel / scale;
+            double sy1 = (double)minY + (dyRel + 1.0) / scale;
             int iy0 = (int)sy0;
             int iy1 = (int)sy1 + 1;
             if (iy0 < minY) iy0 = minY;
@@ -159,8 +177,8 @@ static HICON render_text_tray_icon(const wchar_t *text, COLORREF color, const ch
             for (int dx = 0; dx < sz; dx++) {
                 double dxRel = (double)dx - offX;
                 if (dxRel + 1.0 <= 0.0 || dxRel >= dstW) continue;
-                double sx0 = (double)minX + dxRel / scaleX;
-                double sx1 = (double)minX + (dxRel + 1.0) / scaleX;
+                double sx0 = (double)minX + dxRel / scale;
+                double sx1 = (double)minX + (dxRel + 1.0) / scale;
                 int ix0 = (int)sx0;
                 int ix1 = (int)sx1 + 1;
                 if (ix0 < minX) ix0 = minX;
@@ -218,9 +236,18 @@ static int find_primary_monitor_index(int count, bool require_brightness) {
     return fallback;
 }
 
+static bool tray_icon_refers_to_monitor(const TrayIconConfig *cfg) {
+    if (!cfg) return false;
+    return cfg->metric == TRAY_METRIC_BRIGHTNESS ||
+           cfg->metric == TRAY_METRIC_CONTRAST ||
+           cfg->metric == TRAY_METRIC_VOLUME;
+}
+
 static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *settings,
                                 wchar_t *outText, size_t outTextLen,
-                                wchar_t *outTip, size_t outTipLen) {
+                                wchar_t *outTip, size_t outTipLen,
+                                bool *outHasValue) {
+    if (outHasValue) *outHasValue = true;
     if (!cfg || cfg->metric == TRAY_METRIC_ICON) {
         wcsncpy(outTip, L"SmartTaskbar++", outTipLen - 1);
         outTip[outTipLen - 1] = L'\0';
@@ -276,7 +303,9 @@ static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *se
             swprintf(outText, outTextLen, L"%d", matchedVal);
             swprintf(outTip, outTipLen, L"%ls: Brightness %d%%", monLabel, matchedVal);
         } else {
+            if (outHasValue) *outHasValue = false;
             wcsncpy(outText, L"--", outTextLen - 1);
+            outText[outTextLen - 1] = L'\0';
             swprintf(outTip, outTipLen, L"%ls: Brightness N/A", monLabel);
         }
         return true;
@@ -313,6 +342,7 @@ static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *se
         swprintf(outText, outTextLen, L"%d", matchedVal);
         swprintf(outTip, outTipLen, L"%ls: %ls %d%%", monLabel, mName, matchedVal);
     } else {
+        if (outHasValue) *outHasValue = false;
         wcsncpy(outText, L"--", outTextLen - 1);
         outText[outTextLen - 1] = L'\0';
         swprintf(outTip, outTipLen, L"%ls: %ls N/A", monLabel, mName);
@@ -320,21 +350,43 @@ static bool resolve_metric_text(const TrayIconConfig *cfg, const AppSettings *se
     return true;
 }
 
+static void tray_delete_slot(NOTIFYICONDATAW *nid) {
+    if (!nid || !nid->hWnd) return;
+    Shell_NotifyIconW(NIM_DELETE, nid);
+    if (nid->hIcon) DestroyIcon(nid->hIcon);
+    memset(nid, 0, sizeof(NOTIFYICONDATAW));
+}
+
+static void tray_delete_all_configured_icons(void) {
+    for (int i = 0; i < MAX_TRAY_ICONS; i++) {
+        tray_delete_slot(&g_iconNids[i]);
+    }
+}
+
 void tray_sync_icons(const AppSettings *settings) {
     if (!g_hwnd) return;
     int desired = (settings && settings->tray_icon_count > 0) ? settings->tray_icon_count : 0;
     if (desired > MAX_TRAY_ICONS) desired = MAX_TRAY_ICONS;
 
-    if (desired == 0) {
-        /* Remove any extra icons and ensure default primary icon is active */
-        for (int i = 0; i < g_activeExtraCount; i++) {
-            if (g_extraNids[i].hWnd) {
-                Shell_NotifyIconW(NIM_DELETE, &g_extraNids[i]);
-                if (g_extraNids[i].hIcon) DestroyIcon(g_extraNids[i].hIcon);
-                memset(&g_extraNids[i], 0, sizeof(NOTIFYICONDATAW));
-            }
-        }
-        g_activeExtraCount = 0;
+    wchar_t txts[MAX_TRAY_ICONS][16];
+    wchar_t tips[MAX_TRAY_ICONS][128];
+    bool isText[MAX_TRAY_ICONS];
+    bool show[MAX_TRAY_ICONS];
+    int visible = 0;
+
+    for (int i = 0; i < desired; i++) {
+        const TrayIconConfig *cfg = &settings->tray_icons[i];
+        bool hasValue = true;
+        isText[i] = resolve_metric_text(cfg, settings, txts[i], 16, tips[i], 128, &hasValue);
+        bool refMon = tray_icon_refers_to_monitor(cfg);
+        bool available = !refMon || (brightness_monitor_target_available(cfg->target_monitor_id) && hasValue);
+        show[i] = available || !cfg->hide_when_display_hidden;
+        if (show[i]) visible++;
+    }
+
+    /* When no configured icon remains visible, show the default icon so the tray stays reachable. */
+    if (visible == 0) {
+        tray_delete_all_configured_icons();
         if (!g_nid.hWnd) {
             tray_init(g_hwnd, g_hInstance);
         } else {
@@ -343,41 +395,36 @@ void tray_sync_icons(const AppSettings *settings) {
         return;
     }
 
-    /* Slot 0 uses g_nid (uID=1); slots 1..desired-1 use g_extraNids[i-1] (uID=i+1) */
-    for (int i = 0; i < desired; i++) {
+    /* Configured icons occupy fixed slots g_iconNids[i] with stable uID = i + 2,
+       so hiding one icon never shifts or swaps another icon's identity/position. */
+    tray_delete_slot(&g_nid);
+
+    for (int i = 0; i < MAX_TRAY_ICONS; i++) {
+        if (i >= desired || !show[i]) {
+            tray_delete_slot(&g_iconNids[i]);
+            continue;
+        }
+
         const TrayIconConfig *cfg = &settings->tray_icons[i];
-        wchar_t txt[16] = L"";
-        wchar_t tip[128] = L"SmartTaskbar++";
-        bool isText = resolve_metric_text(cfg, settings, txt, 16, tip, 128);
-        HICON hIcon = isText ? render_text_tray_icon(txt, (COLORREF)cfg->text_color, cfg->font_name) : get_tray_icon();
+        HICON hIcon = isText[i] ? render_text_tray_icon(txts[i], (COLORREF)cfg->text_color, cfg->font_name) : get_tray_icon();
         if (!hIcon) hIcon = get_tray_icon();
 
-        NOTIFYICONDATAW *nid = (i == 0) ? &g_nid : &g_extraNids[i - 1];
+        NOTIFYICONDATAW *nid = &g_iconNids[i];
         bool isNew = (nid->hWnd == NULL);
         HICON hOld = nid->hIcon;
 
         memset(nid, 0, sizeof(*nid));
         nid->cbSize = sizeof(*nid);
         nid->hWnd = g_hwnd;
-        nid->uID = (UINT)(i + 1);
+        nid->uID = (UINT)(i + 2);
         nid->uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid->uCallbackMessage = WM_APP_TRAYMSG;
         nid->hIcon = hIcon;
-        wcsncpy(nid->szTip, tip, (sizeof(nid->szTip) / sizeof(wchar_t)) - 1);
+        wcsncpy(nid->szTip, tips[i], (sizeof(nid->szTip) / sizeof(wchar_t)) - 1);
 
         Shell_NotifyIconW(isNew ? NIM_ADD : NIM_MODIFY, nid);
         if (hOld) DestroyIcon(hOld);
     }
-
-    int newExtra = desired - 1;
-    for (int i = newExtra; i < g_activeExtraCount; i++) {
-        if (g_extraNids[i].hWnd) {
-            Shell_NotifyIconW(NIM_DELETE, &g_extraNids[i]);
-            if (g_extraNids[i].hIcon) DestroyIcon(g_extraNids[i].hIcon);
-            memset(&g_extraNids[i], 0, sizeof(NOTIFYICONDATAW));
-        }
-    }
-    g_activeExtraCount = newExtra;
 }
 
 void tray_update_icon(void) {
@@ -386,7 +433,9 @@ void tray_update_icon(void) {
     if (!hNewIcon) return;
     HICON hOldIcon = g_nid.hIcon;
     g_nid.hIcon = hNewIcon;
-    g_nid.uFlags = NIF_ICON;
+    wcsncpy(g_nid.szTip, L"SmartTaskbar++", (sizeof(g_nid.szTip) / sizeof(wchar_t)) - 1);
+    g_nid.szTip[(sizeof(g_nid.szTip) / sizeof(wchar_t)) - 1] = L'\0';
+    g_nid.uFlags = NIF_ICON | NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     if (hOldIcon) DestroyIcon(hOldIcon);
 }
@@ -422,35 +471,31 @@ void tray_init(HWND hwnd, HINSTANCE hInstance) {
 }
 
 void tray_cleanup(void) {
-    for (int i = 0; i < g_activeExtraCount; i++) {
-        if (g_extraNids[i].hWnd) {
-            Shell_NotifyIconW(NIM_DELETE, &g_extraNids[i]);
-            if (g_extraNids[i].hIcon) DestroyIcon(g_extraNids[i].hIcon);
-            memset(&g_extraNids[i], 0, sizeof(NOTIFYICONDATAW));
-        }
-    }
-    g_activeExtraCount = 0;
-    if (g_nid.hWnd) {
-        Shell_NotifyIconW(NIM_DELETE, &g_nid);
-        if (g_nid.hIcon) {
-            DestroyIcon(g_nid.hIcon);
-            g_nid.hIcon = NULL;
-        }
-        g_nid.hWnd = NULL;
-    }
+    tray_delete_all_configured_icons();
+    tray_delete_slot(&g_nid);
 }
 
 void tray_launch_settings(HWND hwnd) {
     settings_ui_show(hwnd);
 }
 
+UINT tray_get_primary_uid(void) {
+    if (g_nid.hWnd) return g_nid.uID;
+    for (int i = 0; i < MAX_TRAY_ICONS; i++) {
+        if (g_iconNids[i].hWnd) return g_iconNids[i].uID;
+    }
+    return 0;
+}
+
 bool tray_show_update_balloon(const wchar_t *title, const wchar_t *message) {
-    if (!g_hwnd || !g_nid.hWnd || !title || !message) return false;
+    if (!g_hwnd || !title || !message) return false;
+    UINT targetUid = tray_get_primary_uid();
+    if (targetUid == 0) return false;
     NOTIFYICONDATAW nid;
     memset(&nid, 0, sizeof(nid));
     nid.cbSize = sizeof(nid);
     nid.hWnd = g_hwnd;
-    nid.uID = g_nid.uID;
+    nid.uID = targetUid;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
     wcsncpy(nid.szInfoTitle, title, (sizeof(nid.szInfoTitle) / sizeof(wchar_t)) - 1);
@@ -464,15 +509,28 @@ static void record_tray_button_down(bool is_right) {
         ? GetTickCount64() : 0;
 }
 
-static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right) {
+static TrayClickAction resolve_click_action(const AppSettings *settings, UINT iconUid, bool is_right) {
+    int idx = (iconUid >= 2) ? (int)(iconUid - 2) : -1;
+    if (idx >= 0 && idx < settings->tray_icon_count && idx < MAX_TRAY_ICONS) {
+        int overrideAct = is_right
+            ? settings->tray_icons[idx].right_click_action
+            : settings->tray_icons[idx].click_action;
+        if (overrideAct >= 0 && overrideAct <= 5) {
+            return (TrayClickAction)overrideAct;
+        }
+    }
+    return is_right ? settings->right_click_action : settings->click_action;
+}
+
+static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right, UINT iconUid) {
     if (!settings) return;
     ULONGLONG *pSuppress = is_right ? &g_rbuttonSuppressTick : &g_lbuttonSuppressTick;
 
     settings_lock();
-    TrayClickAction act = is_right ? settings->right_click_action : settings->click_action;
+    TrayClickAction act = resolve_click_action(settings, iconUid, is_right);
     settings_unlock();
 
-    daemon_log("tray: %s (action=%d)", is_right ? "WM_RBUTTONUP" : "WM_LBUTTONUP", (int)act);
+    daemon_log("tray: %s (uID=%u action=%d)", is_right ? "WM_RBUTTONUP" : "WM_LBUTTONUP", iconUid, (int)act);
 
     if (act == CLICK_ACTION_OPEN_MENU) {
         ULONGLONG downTick = *pSuppress;
@@ -484,7 +542,7 @@ static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right) {
             return;
         }
         SetForegroundWindow(hwnd);
-        flyout_toggle(hwnd);
+        flyout_toggle(hwnd, iconUid);
         PostMessageW(hwnd, WM_NULL, 0, 0);
         return;
     }
@@ -492,7 +550,7 @@ static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right) {
     *pSuppress = 0;
 
     settings_lock();
-    act = is_right ? settings->right_click_action : settings->click_action;
+    act = resolve_click_action(settings, iconUid, is_right);
     bool changed = false;
     bool apply_color = false;
     bool restore_color = false;
@@ -557,33 +615,32 @@ static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right) {
 }
 
 void tray_on_message(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, AppSettings *settings) {
-    (void)wParam;
     if (g_uTaskbarRestartMsg != 0 && uMsg == g_uTaskbarRestartMsg) {
-        /* Explorer restarted: the shell lost every icon. Clear the cached extra
-           icons so tray_sync_icons re-adds them, then restore the configured icons. */
+        /* Explorer restarted: the shell lost every icon. Clear the cached
+           configured icons so tray_sync_icons re-adds them, then restore. */
         for (int i = 0; i < MAX_TRAY_ICONS; i++) {
-            if (g_extraNids[i].hIcon) DestroyIcon(g_extraNids[i].hIcon);
-            memset(&g_extraNids[i], 0, sizeof(NOTIFYICONDATAW));
+            if (g_iconNids[i].hIcon) DestroyIcon(g_iconNids[i].hIcon);
+            memset(&g_iconNids[i], 0, sizeof(NOTIFYICONDATAW));
         }
-        g_activeExtraCount = 0;
         tray_init(hwnd, g_hInstance);
         if (settings) tray_sync_icons(settings);
         return;
     }
 
     if (uMsg == WM_APP_TRAYMSG) {
+        UINT iconUid = (UINT)wParam;
         switch (LOWORD(lParam)) {
             case WM_LBUTTONDOWN:
                 record_tray_button_down(false);
                 break;
             case WM_LBUTTONUP:
-                handle_tray_click(hwnd, settings, false);
+                handle_tray_click(hwnd, settings, false, iconUid);
                 break;
             case WM_RBUTTONDOWN:
                 record_tray_button_down(true);
                 break;
             case WM_RBUTTONUP:
-                handle_tray_click(hwnd, settings, true);
+                handle_tray_click(hwnd, settings, true, iconUid);
                 break;
             case NIN_BALLOONUSERCLICK:
                 daemon_log("tray: NIN_BALLOONUSERCLICK -> opening pending update");

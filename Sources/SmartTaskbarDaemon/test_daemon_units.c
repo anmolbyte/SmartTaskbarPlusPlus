@@ -1198,10 +1198,16 @@ static int test_part2_flux_solar_features(void) {
     settings_copy_str(s.tray_icons[0].target_monitor_id, sizeof(s.tray_icons[0].target_monitor_id), "PRIMARY");
     s.tray_icons[0].text_color = RGB(255, 255, 255);
     settings_copy_str(s.tray_icons[0].font_name, sizeof(s.tray_icons[0].font_name), "Segoe UI");
+    s.tray_icons[0].hide_when_display_hidden = true;
+    s.tray_icons[0].click_action = TRAY_CLICK_USE_GLOBAL;
+    s.tray_icons[0].right_click_action = (int)CLICK_ACTION_OPEN_MENU;
     s.tray_icons[1].metric = TRAY_METRIC_BRIGHTNESS;
     settings_copy_str(s.tray_icons[1].target_monitor_id, sizeof(s.tray_icons[1].target_monitor_id), "ALL");
     s.tray_icons[1].text_color = RGB(255, 200, 0);
     settings_copy_str(s.tray_icons[1].font_name, sizeof(s.tray_icons[1].font_name), "Consolas");
+    s.tray_icons[1].hide_when_display_hidden = false;
+    s.tray_icons[1].click_action = (int)CLICK_ACTION_SET_SHOW_MODE;
+    s.tray_icons[1].right_click_action = TRAY_CLICK_USE_GLOBAL;
 
     ASSERT_TRUE(settings_save(&s));
     AppSettings loaded;
@@ -1233,10 +1239,16 @@ static int test_part2_flux_solar_features(void) {
     ASSERT_TRUE(loaded.solar_schedules[0].kelvin == 2900);
     ASSERT_TRUE(loaded.tray_icon_count == 2);
     ASSERT_TRUE(loaded.tray_icons[0].metric == TRAY_METRIC_ICON);
+    ASSERT_TRUE(loaded.tray_icons[0].hide_when_display_hidden == true);
+    ASSERT_TRUE(loaded.tray_icons[0].click_action == TRAY_CLICK_USE_GLOBAL);
+    ASSERT_TRUE(loaded.tray_icons[0].right_click_action == (int)CLICK_ACTION_OPEN_MENU);
     ASSERT_TRUE(loaded.tray_icons[1].metric == TRAY_METRIC_BRIGHTNESS);
     ASSERT_TRUE(strcmp(loaded.tray_icons[1].target_monitor_id, "ALL") == 0);
     ASSERT_TRUE(loaded.tray_icons[1].text_color == (DWORD)RGB(255, 200, 0));
     ASSERT_TRUE(strcmp(loaded.tray_icons[1].font_name, "Consolas") == 0);
+    ASSERT_TRUE(loaded.tray_icons[1].hide_when_display_hidden == false);
+    ASSERT_TRUE(loaded.tray_icons[1].click_action == (int)CLICK_ACTION_SET_SHOW_MODE);
+    ASSERT_TRUE(loaded.tray_icons[1].right_click_action == TRAY_CLICK_USE_GLOBAL);
 
     printf("  -> PASS\n");
     return 0;
@@ -1612,6 +1624,24 @@ static int test_monitor_reconnect_matching(void) {
     return 0;
 }
 
+static int test_monitor_target_availability(void) {
+    printf("[TEST] Tray icon target monitor availability...\n");
+
+    /* PRIMARY, ALL, and empty targets are always available. */
+    ASSERT_TRUE(brightness_monitor_target_available("PRIMARY"));
+    ASSERT_TRUE(brightness_monitor_target_available("primary"));
+    ASSERT_TRUE(brightness_monitor_target_available("ALL"));
+    ASSERT_TRUE(brightness_monitor_target_available(""));
+    ASSERT_TRUE(brightness_monitor_target_available(NULL));
+
+    /* Specific monitor ids are unavailable while no live monitor matches them. */
+    ASSERT_TRUE(!brightness_monitor_target_available("MON_DISPLAYFAKE00_SZZZZ99999"));
+    ASSERT_TRUE(!brightness_monitor_target_available("PHY_DISPLAY99_0"));
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
 int main(void) {
     printf("===========================================\n");
     printf("SmartTaskbar++ Unit Tests\n");
@@ -1645,6 +1675,7 @@ int main(void) {
     res |= test_serial_pinned_monitor_matching();
     res |= test_serial_monitor_id_builder_and_resolve();
     res |= test_placeholder_and_ghost_pruning();
+    res |= test_monitor_target_availability();
 
     if (had_orig) {
         MoveFileExW(bak, path, MOVEFILE_REPLACE_EXISTING);
