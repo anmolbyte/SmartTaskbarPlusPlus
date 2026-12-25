@@ -479,6 +479,49 @@ int test_updater_semver(void) {
     ASSERT_TRUE(!updater_is_newer_version("", "2.3.5"));
     ASSERT_TRUE(!updater_is_newer_version("invalid", "2.3.5"));
     ASSERT_TRUE(!updater_is_newer_version("v2.3.5", ""));
+
+    char hex[65];
+    ASSERT_TRUE(updater_parse_sha256_digest(
+        "sha256:0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef", hex));
+    ASSERT_TRUE(strcmp(hex, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 0);
+    ASSERT_TRUE(!updater_parse_sha256_digest("sha1:0123456789abcdef0123456789abcdef01234567", hex));
+    ASSERT_TRUE(!updater_parse_sha256_digest("sha256:1234", hex));
+    ASSERT_TRUE(!updater_parse_sha256_digest(
+        "sha256:zzzz456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", hex));
+    ASSERT_TRUE(!updater_parse_sha256_digest(NULL, hex));
+
+    ASSERT_TRUE(updater_is_allowed_download_url(
+        "https://github.com/anmolbyte/SmartTaskbarPlusPlus/releases/download/v2.3.8/SmartTaskbar_v2.3.8_Setup.exe"));
+    ASSERT_TRUE(updater_is_allowed_download_url(
+        "https://objects.githubusercontent.com/github-production-release-asset-123/file"));
+    ASSERT_TRUE(!updater_is_allowed_download_url(
+        "http://github.com/anmolbyte/SmartTaskbarPlusPlus/releases/latest"));
+    ASSERT_TRUE(!updater_is_allowed_download_url(
+        "https://github.com.evil.example/SmartTaskbar_Setup.exe"));
+    ASSERT_TRUE(!updater_is_allowed_download_url(
+        "https://evilgithub.com/SmartTaskbar_Setup.exe"));
+    ASSERT_TRUE(!updater_is_allowed_download_url(
+        "https://evilgithubusercontent.com/file"));
+
+    const char *both_assets[] = { "SmartTaskbarDaemon.exe", "SmartTaskbar_v2.3.8_Setup.exe" };
+    int idx = -1;
+    bool is_inst = false;
+    ASSERT_TRUE(updater_select_asset(both_assets, 2, true, &idx, &is_inst));
+    ASSERT_TRUE(idx == 1 && is_inst == true);
+    ASSERT_TRUE(updater_select_asset(both_assets, 2, false, &idx, &is_inst));
+    ASSERT_TRUE(idx == 0 && is_inst == false);
+
+    const char *exe_only[] = { "SmartTaskbarDaemon.exe" };
+    ASSERT_TRUE(!updater_select_asset(exe_only, 1, true, &idx, &is_inst));
+    ASSERT_TRUE(updater_select_asset(exe_only, 1, false, &idx, &is_inst));
+    ASSERT_TRUE(idx == 0 && is_inst == false);
+
+    const char *setup_only[] = { "SmartTaskbar_v2.3.8_Setup.exe" };
+    ASSERT_TRUE(updater_select_asset(setup_only, 1, true, &idx, &is_inst));
+    ASSERT_TRUE(idx == 0 && is_inst == true);
+    ASSERT_TRUE(updater_select_asset(setup_only, 1, false, &idx, &is_inst));
+    ASSERT_TRUE(idx == 0 && is_inst == true);
+
     printf("  -> PASS\n");
     return 0;
 }

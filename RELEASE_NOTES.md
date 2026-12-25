@@ -1,3 +1,10 @@
+- Added in-place updates: installed builds download `Setup.exe` over strict HTTPS from GitHub, verify the PE header and SHA-256 digest (`asset.digest`), and run a silent upgrade that automatically relaunches as the original (non-elevated) user into the tray
+- Deferred UAC prompts for automatic updates: background checks never pop UAC unexpectedly — users are notified only when not busy/fullscreen, and UAC only runs after explicit confirmation
+- Added atomic rename-swap self-updating with automatic rollback for portable builds
+- Improved update failure handling: network, verification, UAC cancellation, and launch failures leave the running app intact, clean up temp files, and offer a browser fallback
+- Added `--after-update` mutex handoff waiting and startup cleanup for stale `.old`/`.new` binaries and temp update installers
+- Updated `installer.iss` to support `/RELAUNCH=1` silent upgrades with `runasoriginaluser`
+- Added unit tests for SHA-256 digest parsing, GitHub HTTPS download URL validation, and installed vs. portable asset selection
 - Renamed "Toggle Screen Inversion" to "Toggle Color Effects" and added a side-by-side color effect picker (`Last Activated`, built-in effects, and custom matrices) for both global and per-icon click actions
 - Applied *Refactoring UI* refinements to the Icon Tab: muted helper/sub-label contrast, borderless shaded cards with aligned checkbox backgrounds, an empty-state card with an embedded `+ Add Tray Icon` button, and owner-drawn live color swatches next to `#RRGGBB` hex labels
 - Added a "Hide icon when display is hidden" option per tray icon (enabled by default) that hides monitor metric icons when their display is offline or returns no live reading, instead of displaying `--`

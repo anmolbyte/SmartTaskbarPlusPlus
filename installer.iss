@@ -56,8 +56,26 @@ Type: files; Name: "{commonprograms}\SmartTaskbar++\SmartTaskbar++ Settings.lnk"
 Type: dirifempty; Name: "{commonprograms}\SmartTaskbar++"
 
 [Run]
-Filename: "{app}\SmartTaskbarDaemon.exe"; Description: "{cm:LaunchProgram,SmartTaskbar++}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\SmartTaskbarDaemon.exe"; Description: "{cm:LaunchProgram,SmartTaskbar++}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\SmartTaskbarDaemon.exe"; Parameters: "--silent --after-update"; Flags: nowait runasoriginaluser; Check: ShouldRelaunchAfterSilent
 
 [UninstallDelete]
 Type: files; Name: "{userstartup}\SmartTaskbar++.lnk"
 Type: files; Name: "{commonstartup}\SmartTaskbar++.lnk"
+
+[Code]
+function ShouldRelaunchAfterSilent(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if not WizardSilent then Exit;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/RELAUNCH=1') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;

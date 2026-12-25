@@ -531,6 +531,13 @@ static void cleanup_all(HWND hwnd) {
     while (PeekMessageW(&pendMsg, NULL, WM_APP_UPDATE_RESULT, WM_APP_UPDATE_RESULT, PM_REMOVE)) {
         free((void *)pendMsg.lParam);
     }
+    while (PeekMessageW(&pendMsg, NULL, WM_APP_UPDATE_INSTALL_DONE, WM_APP_UPDATE_INSTALL_DONE, PM_REMOVE)) {
+        UpdateInstallResult *inst = (UpdateInstallResult *)pendMsg.lParam;
+        if (inst) {
+            if (inst->temp_path[0]) DeleteFileW(inst->temp_path);
+            free(inst);
+        }
+    }
     hotkeys_cleanup();
     flyout_cleanup();
     brightness_cleanup();
@@ -947,6 +954,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             }
             return 0;
 
+        case WM_APP_UPDATE_INSTALL_DONE:
+            if (g_cleanedUp) {
+                free((void *)lParam);
+                return 0;
+            }
+            updater_handle_install_result(hwnd, settings_ui_get_hwnd(), (UpdateInstallResult *)lParam);
+            return 0;
+
         case WM_APP_RELOAD_SETTINGS: {
             if (g_cleanedUp) return 0;
             AppSettings *loaded = (AppSettings *)malloc(sizeof(AppSettings));
@@ -1141,9 +1156,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     bool is_silent = (cmdline_has_flag(lpCmdLine, L"--startup") ||
                       cmdline_has_flag(lpCmdLine, L"--silent") ||
                       cmdline_has_flag(lpCmdLine, L"--background"));
+    bool after_update = cmdline_has_flag(lpCmdLine, L"--after-update");
 
-    /* 1. Single Instance Check */
+    /* 1. Single Instance Check (wait briefly after an in-place update for the old process to exit) */
     g_hDaemonMutex = CreateMutexW(NULL, TRUE, DAEMON_MUTEX_NAME);
+    if (after_update && g_hDaemonMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        daemon_log("wWinMain: --after-update waiting for previous instance to release mutex");
+        for (int attempt = 0; attempt < 50; attempt++) {
+            CloseHandle(g_hDaemonMutex);
+            Sleep(200);
+            g_hDaemonMutex = CreateMutexW(NULL, TRUE, DAEMON_MUTEX_NAME);
+            if (!g_hDaemonMutex || GetLastError() != ERROR_ALREADY_EXISTS) {
+                break;
+            }
+        }
+    }
     if (!g_hDaemonMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         daemon_log("wWinMain: another instance already exists (error %lu)", GetLastError());
         if (g_hDaemonMutex) CloseHandle(g_hDaemonMutex);
@@ -1160,6 +1187,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         return 0;
     }
     daemon_log("wWinMain: acquired daemon mutex");
+
+    /* Remove any leftover previous binary / stale temp update installers from prior updates */
+    updater_cleanup_leftovers();
 
     /* 2. High DPI Awareness */
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

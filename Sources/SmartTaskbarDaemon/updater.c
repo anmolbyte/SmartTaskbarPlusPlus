@@ -3,9 +3,11 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <shellapi.h>
+#include <bcrypt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include "updater.h"
 #include "json_util.h"
 #include "resource.h"
@@ -15,7 +17,15 @@
 void daemon_log(const char *fmt, ...);
 void settings_ui_on_update_done(void);
 
+#define DEFAULT_RELEASES_URL "https://github.com/anmolbyte/SmartTaskbarPlusPlus/releases/latest"
+#define MAX_UPDATE_DOWNLOAD_BYTES (64ULL * 1024ULL * 1024ULL)
+#define MIN_UPDATE_BINARY_BYTES   (64ULL * 1024ULL)
+
 static volatile LONG g_isChecking = 0;
+static volatile LONG g_isInstalling = 0;
+static volatile LONG g_abortUpdate = 0;
+static HANDLE g_hUpdateThread = NULL;
+static HANDLE g_hInstallThread = NULL;
 static UpdateCheckResult *g_pendingUpdate = NULL;
 static char g_balloonNotifiedVer[32] = "";
 static bool g_promptOpen = false;
@@ -25,6 +35,15 @@ typedef struct {
     bool manual_check;
     bool include_prereleases;
 } UpdateThreadCtx;
+
+typedef struct {
+    HWND hNotifyWnd;
+    bool is_installer;
+    char version[32];
+    char download_url[512];
+    char expected_sha256[65];
+    char release_page_url[512];
+} InstallThreadCtx;
 
 static const char *skip_v_prefix(const char *ver) {
     if (!ver) return "";
@@ -102,6 +121,124 @@ static bool ends_with_ci(const char *s, const char *suffix) {
     return _stricmp(s + (slen - flen), suffix) == 0;
 }
 
+bool updater_parse_sha256_digest(const char *digest, char out_hex[65]) {
+    if (out_hex) out_hex[0] = '\0';
+    if (!digest || !out_hex) return false;
+    if (_strnicmp(digest, "sha256:", 7) != 0) return false;
+    const char *hex = digest + 7;
+    if (strlen(hex) != 64) return false;
+    for (int i = 0; i < 64; i++) {
+        unsigned char c = (unsigned char)hex[i];
+        if (!isxdigit(c)) {
+            out_hex[0] = '\0';
+            return false;
+        }
+        out_hex[i] = (char)tolower(c);
+    }
+    out_hex[64] = '\0';
+    return true;
+}
+
+static bool is_allowed_host_a(const char *host) {
+    if (!host || !*host) return false;
+    return _stricmp(host, "github.com") == 0 ||
+           ends_with_ci(host, ".github.com") ||
+           ends_with_ci(host, ".githubusercontent.com");
+}
+
+bool updater_is_allowed_download_url(const char *url) {
+    if (!url || _strnicmp(url, "https://", 8) != 0) return false;
+    const char *host_start = url + 8;
+    const char *host_end = host_start;
+    while (*host_end && *host_end != '/' && *host_end != '?' && *host_end != '#' && *host_end != ':') {
+        host_end++;
+    }
+    size_t hlen = (size_t)(host_end - host_start);
+    if (hlen == 0 || hlen >= 256) return false;
+    char host[256];
+    memcpy(host, host_start, hlen);
+    host[hlen] = '\0';
+    return is_allowed_host_a(host);
+}
+
+bool updater_select_asset(const char *const *asset_names, size_t count, bool installed_mode,
+                          int *out_index, bool *out_is_installer) {
+    if (out_index) *out_index = -1;
+    if (out_is_installer) *out_is_installer = false;
+    if (!asset_names || count == 0) return false;
+
+    int setup_idx = -1;
+    int exe_idx = -1;
+    for (size_t i = 0; i < count; i++) {
+        const char *name = asset_names[i];
+        if (!name || !*name) continue;
+        if (setup_idx < 0 && ends_with_ci(name, "Setup.exe")) {
+            setup_idx = (int)i;
+        } else if (exe_idx < 0 && _stricmp(name, "SmartTaskbarDaemon.exe") == 0) {
+            exe_idx = (int)i;
+        }
+    }
+
+    if (installed_mode) {
+        if (setup_idx >= 0) {
+            if (out_index) *out_index = setup_idx;
+            if (out_is_installer) *out_is_installer = true;
+            return true;
+        }
+        return false;
+    }
+
+    if (exe_idx >= 0) {
+        if (out_index) *out_index = exe_idx;
+        if (out_is_installer) *out_is_installer = false;
+        return true;
+    }
+    if (setup_idx >= 0) {
+        if (out_index) *out_index = setup_idx;
+        if (out_is_installer) *out_is_installer = true;
+        return true;
+    }
+    return false;
+}
+
+static bool get_exe_dir(wchar_t *out_dir, size_t max_chars) {
+    if (!out_dir || max_chars == 0) return false;
+    DWORD len = GetModuleFileNameW(NULL, out_dir, (DWORD)max_chars);
+    if (len == 0 || len >= max_chars) return false;
+    wchar_t *slash = wcsrchr(out_dir, L'\\');
+    if (!slash) return false;
+    *slash = L'\0';
+    return true;
+}
+
+bool updater_is_installed_mode(void) {
+    wchar_t dir[MAX_PATH];
+    if (!get_exe_dir(dir, MAX_PATH)) return false;
+    wchar_t unins[MAX_PATH];
+    int n = _snwprintf(unins, MAX_PATH, L"%ls\\unins000.exe", dir);
+    if (n <= 0 || n >= MAX_PATH) return false;
+    DWORD attr = GetFileAttributesW(unins);
+    return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static void sanitize_version_for_filename(const char *ver, wchar_t *out, size_t out_chars) {
+    if (!out || out_chars == 0) return;
+    size_t j = 0;
+    if (ver) {
+        for (size_t i = 0; ver[i] && j + 1 < out_chars; i++) {
+            unsigned char c = (unsigned char)ver[i];
+            if (isalnum(c) || c == '.' || c == '-' || c == '_') {
+                out[j++] = (wchar_t)c;
+            }
+        }
+    }
+    if (j == 0 && out_chars > 6) {
+        wcscpy(out, L"latest");
+        return;
+    }
+    out[j] = L'\0';
+}
+
 static void copy_utf8_trunc(char *dst, size_t max_len, const char *src) {
     if (!dst || max_len == 0) return;
     if (!src) {
@@ -121,8 +258,22 @@ static void copy_utf8_trunc(char *dst, size_t max_len, const char *src) {
     dst[cut] = '\0';
 }
 
+static void open_url_in_browser(HWND hOwner, const char *url) {
+    const char *target = (url && _strnicmp(url, "https://", 8) == 0) ? url : DEFAULT_RELEASES_URL;
+    wchar_t urlW[512];
+    utf8_to_wide(target, urlW, 512);
+    HINSTANCE hExec = ShellExecuteW(hOwner, L"open", urlW, NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)hExec <= 32) {
+        UINT safeFlags = (hOwner && IsWindow(hOwner)) ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
+        MessageBoxW(hOwner, L"Could not open the release page in your browser.",
+                    L"Update Error", MB_OK | MB_ICONWARNING | safeFlags);
+    }
+}
+
 typedef HINTERNET (WINAPI *pfnWinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef BOOL      (WINAPI *pfnWinHttpSetTimeouts)(HINTERNET, int, int, int, int);
+typedef BOOL      (WINAPI *pfnWinHttpSetOption)(HINTERNET, DWORD, LPVOID, DWORD);
+typedef BOOL      (WINAPI *pfnWinHttpCrackUrl)(LPCWSTR, DWORD, DWORD, LPURL_COMPONENTS);
 typedef HINTERNET (WINAPI *pfnWinHttpConnect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
 typedef HINTERNET (WINAPI *pfnWinHttpOpenRequest)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
 typedef BOOL      (WINAPI *pfnWinHttpSendRequest)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
@@ -132,8 +283,599 @@ typedef BOOL      (WINAPI *pfnWinHttpQueryDataAvailable)(HINTERNET, LPDWORD);
 typedef BOOL      (WINAPI *pfnWinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL      (WINAPI *pfnWinHttpCloseHandle)(HINTERNET);
 
-static volatile LONG g_abortUpdate = 0;
-static HANDLE g_hUpdateThread = NULL;
+typedef NTSTATUS (WINAPI *pfnBCryptOpenAlgorithmProvider)(BCRYPT_ALG_HANDLE *, LPCWSTR, LPCWSTR, ULONG);
+typedef NTSTATUS (WINAPI *pfnBCryptCloseAlgorithmProvider)(BCRYPT_ALG_HANDLE, ULONG);
+typedef NTSTATUS (WINAPI *pfnBCryptCreateHash)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *pfnBCryptHashData)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *pfnBCryptFinishHash)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *pfnBCryptDestroyHash)(BCRYPT_HASH_HANDLE);
+
+static bool verify_pe_and_sha256(const wchar_t *file_path, const char *expected_sha256,
+                                 wchar_t *err_msg, size_t err_chars) {
+    HANDLE hFile = CreateFileW(file_path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        swprintf(err_msg, err_chars, L"Could not read downloaded file for verification (error %lu).", GetLastError());
+        return false;
+    }
+
+    LARGE_INTEGER liSize;
+    if (!GetFileSizeEx(hFile, &liSize) || liSize.QuadPart < (LONGLONG)MIN_UPDATE_BINARY_BYTES) {
+        CloseHandle(hFile);
+        swprintf(err_msg, err_chars, L"Downloaded file is unexpectedly small or incomplete.");
+        return false;
+    }
+
+    unsigned char mz[2] = {0, 0};
+    DWORD readBytes = 0;
+    if (!ReadFile(hFile, mz, 2, &readBytes, NULL) || readBytes != 2 || mz[0] != 'M' || mz[1] != 'Z') {
+        CloseHandle(hFile);
+        swprintf(err_msg, err_chars, L"Downloaded file is not a valid Windows executable.");
+        return false;
+    }
+
+    if (!expected_sha256 || !expected_sha256[0]) {
+        CloseHandle(hFile);
+        daemon_log("updater: PE header verified (no SHA-256 digest published for asset)");
+        return true;
+    }
+
+    SetFilePointer(hFile, 0, NULL, FILE_BEGIN);
+
+    HMODULE hBcrypt = LoadLibraryW(L"bcrypt.dll");
+    if (!hBcrypt) {
+        CloseHandle(hFile);
+        swprintf(err_msg, err_chars, L"Could not load bcrypt.dll to verify checksum (error %lu).", GetLastError());
+        return false;
+    }
+
+    pfnBCryptOpenAlgorithmProvider  fnOpen   = (pfnBCryptOpenAlgorithmProvider)(void *)GetProcAddress(hBcrypt, "BCryptOpenAlgorithmProvider");
+    pfnBCryptCloseAlgorithmProvider fnClose  = (pfnBCryptCloseAlgorithmProvider)(void *)GetProcAddress(hBcrypt, "BCryptCloseAlgorithmProvider");
+    pfnBCryptCreateHash             fnCreate = (pfnBCryptCreateHash)(void *)GetProcAddress(hBcrypt, "BCryptCreateHash");
+    pfnBCryptHashData               fnHash   = (pfnBCryptHashData)(void *)GetProcAddress(hBcrypt, "BCryptHashData");
+    pfnBCryptFinishHash             fnFinish = (pfnBCryptFinishHash)(void *)GetProcAddress(hBcrypt, "BCryptFinishHash");
+    pfnBCryptDestroyHash            fnDestroy = (pfnBCryptDestroyHash)(void *)GetProcAddress(hBcrypt, "BCryptDestroyHash");
+
+    if (!fnOpen || !fnClose || !fnCreate || !fnHash || !fnFinish || !fnDestroy) {
+        FreeLibrary(hBcrypt);
+        CloseHandle(hFile);
+        swprintf(err_msg, err_chars, L"Required SHA-256 verification functions were not found.");
+        return false;
+    }
+
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    bool ok = false;
+    unsigned char *buf = (unsigned char *)malloc(65536);
+
+    if (buf && fnOpen(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 &&
+        fnCreate(hAlg, &hHash, NULL, 0, NULL, 0, 0) == 0) {
+        bool hash_err = false;
+        while (InterlockedCompareExchange(&g_abortUpdate, 0, 0) == 0) {
+            DWORD got = 0;
+            if (!ReadFile(hFile, buf, 65536, &got, NULL)) {
+                hash_err = true;
+                break;
+            }
+            if (got == 0) break;
+            if (fnHash(hHash, buf, got, 0) != 0) {
+                hash_err = true;
+                break;
+            }
+        }
+        if (!hash_err && InterlockedCompareExchange(&g_abortUpdate, 0, 0) == 0) {
+            unsigned char digest[32];
+            if (fnFinish(hHash, digest, sizeof(digest), 0) == 0) {
+                char actual_hex[65];
+                for (int i = 0; i < 32; i++) {
+                    sprintf(actual_hex + (i * 2), "%02x", digest[i]);
+                }
+                actual_hex[64] = '\0';
+                unsigned char diff = 0;
+                for (int i = 0; i < 64; i++) {
+                    diff |= (unsigned char)(tolower((unsigned char)actual_hex[i]) ^
+                                            tolower((unsigned char)expected_sha256[i]));
+                }
+                if (diff == 0) {
+                    ok = true;
+                    daemon_log("updater: SHA-256 checksum verified");
+                } else {
+                    daemon_log("updater: SHA-256 mismatch (expected=%s actual=%s)", expected_sha256, actual_hex);
+                    swprintf(err_msg, err_chars,
+                             L"Update verification failed (SHA-256 checksum mismatch). The downloaded file was deleted.");
+                }
+            }
+        }
+    }
+
+    if (!ok && err_msg[0] == L'\0') {
+        swprintf(err_msg, err_chars, L"Failed to compute SHA-256 checksum for downloaded update.");
+    }
+
+    if (buf) free(buf);
+    if (hHash) fnDestroy(hHash);
+    if (hAlg) fnClose(hAlg, 0);
+    FreeLibrary(hBcrypt);
+    CloseHandle(hFile);
+    return ok;
+}
+
+static DWORD WINAPI InstallWorkerThread(LPVOID lpParam) {
+    InstallThreadCtx *ctx = (InstallThreadCtx *)lpParam;
+    HWND hNotify = ctx->hNotifyWnd;
+
+    UpdateInstallResult *res = (UpdateInstallResult *)calloc(1, sizeof(UpdateInstallResult));
+    if (!res) {
+        free(ctx);
+        InterlockedExchange(&g_isInstalling, 0);
+        return 0;
+    }
+    res->is_installer = ctx->is_installer;
+    settings_copy_str(res->version, sizeof(res->version), ctx->version);
+    settings_copy_str(res->release_page_url, sizeof(res->release_page_url),
+                      ctx->release_page_url[0] ? ctx->release_page_url : DEFAULT_RELEASES_URL);
+
+    HMODULE hWinHttp = NULL;
+    pfnWinHttpCloseHandle fnClose = NULL;
+    HINTERNET hSession = NULL, hConnect = NULL, hRequest = NULL;
+    HANDLE hOutFile = INVALID_HANDLE_VALUE;
+    wchar_t targetPath[MAX_PATH] = L"";
+    bool createdFile = false;
+
+    if (!updater_is_allowed_download_url(ctx->download_url)) {
+        swprintf(res->error_msg, 384, L"Update download URL was rejected (must be HTTPS on GitHub).");
+        goto done;
+    }
+
+    if (ctx->is_installer) {
+        wchar_t tempDir[MAX_PATH];
+        DWORD tdLen = GetTempPathW(MAX_PATH, tempDir);
+        if (tdLen == 0 || tdLen >= MAX_PATH) {
+            swprintf(res->error_msg, 384, L"Could not locate Windows temp folder (error %lu).", GetLastError());
+            goto done;
+        }
+        wchar_t safeVer[32];
+        sanitize_version_for_filename(ctx->version, safeVer, 32);
+        int n = _snwprintf(targetPath, MAX_PATH, L"%lsSmartTaskbar_Update_%ls_Setup.exe", tempDir, safeVer);
+        if (n <= 0 || n >= MAX_PATH) {
+            swprintf(res->error_msg, 384, L"Temporary installer path is too long.");
+            goto done;
+        }
+    } else {
+        wchar_t exePath[MAX_PATH];
+        DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) {
+            swprintf(res->error_msg, 384, L"Could not determine current executable path.");
+            goto done;
+        }
+        int n = _snwprintf(targetPath, MAX_PATH, L"%ls.new", exePath);
+        if (n <= 0 || n >= MAX_PATH) {
+            swprintf(res->error_msg, 384, L"Target update path is too long.");
+            goto done;
+        }
+    }
+
+    hOutFile = CreateFileW(targetPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOutFile == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (!ctx->is_installer && err == ERROR_ACCESS_DENIED) {
+            swprintf(res->error_msg, 384,
+                     L"This folder is not writable without administrator permissions. Move the portable app to a writable folder or download the update manually.");
+        } else {
+            swprintf(res->error_msg, 384, L"Could not create temporary update file (error %lu).", err);
+        }
+        goto done;
+    }
+    createdFile = true;
+
+    hWinHttp = LoadLibraryW(L"winhttp.dll");
+    if (!hWinHttp) {
+        swprintf(res->error_msg, 384, L"Failed to load winhttp.dll (error %lu).", GetLastError());
+        goto done;
+    }
+
+    pfnWinHttpOpen               fnOpen      = (pfnWinHttpOpen)(void *)GetProcAddress(hWinHttp, "WinHttpOpen");
+    pfnWinHttpSetTimeouts        fnTimeouts  = (pfnWinHttpSetTimeouts)(void *)GetProcAddress(hWinHttp, "WinHttpSetTimeouts");
+    pfnWinHttpSetOption          fnSetOpt    = (pfnWinHttpSetOption)(void *)GetProcAddress(hWinHttp, "WinHttpSetOption");
+    pfnWinHttpCrackUrl           fnCrack     = (pfnWinHttpCrackUrl)(void *)GetProcAddress(hWinHttp, "WinHttpCrackUrl");
+    pfnWinHttpConnect            fnConnect   = (pfnWinHttpConnect)(void *)GetProcAddress(hWinHttp, "WinHttpConnect");
+    pfnWinHttpOpenRequest        fnOpenReq   = (pfnWinHttpOpenRequest)(void *)GetProcAddress(hWinHttp, "WinHttpOpenRequest");
+    pfnWinHttpSendRequest        fnSendReq   = (pfnWinHttpSendRequest)(void *)GetProcAddress(hWinHttp, "WinHttpSendRequest");
+    pfnWinHttpReceiveResponse    fnRecvResp  = (pfnWinHttpReceiveResponse)(void *)GetProcAddress(hWinHttp, "WinHttpReceiveResponse");
+    pfnWinHttpQueryHeaders       fnQueryHdr  = (pfnWinHttpQueryHeaders)(void *)GetProcAddress(hWinHttp, "WinHttpQueryHeaders");
+    pfnWinHttpQueryDataAvailable fnQueryAvail = (pfnWinHttpQueryDataAvailable)(void *)GetProcAddress(hWinHttp, "WinHttpQueryDataAvailable");
+    pfnWinHttpReadData           fnReadData  = (pfnWinHttpReadData)(void *)GetProcAddress(hWinHttp, "WinHttpReadData");
+    fnClose                                  = (pfnWinHttpCloseHandle)(void *)GetProcAddress(hWinHttp, "WinHttpCloseHandle");
+
+    if (!fnOpen || !fnTimeouts || !fnSetOpt || !fnCrack || !fnConnect || !fnOpenReq ||
+        !fnSendReq || !fnRecvResp || !fnQueryHdr || !fnQueryAvail || !fnReadData || !fnClose) {
+        swprintf(res->error_msg, 384, L"Required WinHTTP functions were not found.");
+        goto done;
+    }
+
+    wchar_t urlW[512];
+    utf8_to_wide(ctx->download_url, urlW, 512);
+
+    wchar_t hostW[256] = L"";
+    wchar_t pathW[512] = L"";
+    wchar_t extraW[512] = L"";
+    URL_COMPONENTS uc;
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = hostW;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = pathW;
+    uc.dwUrlPathLength = 512;
+    uc.lpszExtraInfo = extraW;
+    uc.dwExtraInfoLength = 512;
+
+    if (!fnCrack(urlW, 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        swprintf(res->error_msg, 384, L"Invalid HTTPS download URL.");
+        goto done;
+    }
+
+    wchar_t fullPathW[1024];
+    _snwprintf(fullPathW, 1024, L"%ls%ls", pathW, extraW);
+    fullPathW[1023] = L'\0';
+
+    hSession = fnOpen(L"SmartTaskbar-App",
+                      WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                      WINHTTP_NO_PROXY_NAME,
+                      WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        swprintf(res->error_msg, 384, L"WinHttpOpen failed (error %lu).", GetLastError());
+        goto done;
+    }
+
+    fnTimeouts(hSession, 10000, 10000, 10000, 30000);
+    DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    fnSetOpt(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) goto done;
+
+    hConnect = fnConnect(hSession, hostW, uc.nPort, 0);
+    if (!hConnect) {
+        swprintf(res->error_msg, 384, L"Could not connect to GitHub (error %lu).", GetLastError());
+        goto done;
+    }
+
+    hRequest = fnOpenReq(hConnect, L"GET", fullPathW, NULL, WINHTTP_NO_REFERER,
+                         WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!hRequest) {
+        swprintf(res->error_msg, 384, L"Failed to create download request (error %lu).", GetLastError());
+        goto done;
+    }
+
+    BOOL ok = fnSendReq(hRequest, L"Accept: application/octet-stream\r\n",
+                        (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (ok && InterlockedCompareExchange(&g_abortUpdate, 0, 0) == 0) {
+        ok = fnRecvResp(hRequest, NULL);
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    if (ok) {
+        fnQueryHdr(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                   WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    }
+    if (!ok || statusCode < 200 || statusCode >= 300) {
+        if (!ok) {
+            swprintf(res->error_msg, 384, L"Failed to download update (error %lu).", GetLastError());
+        } else {
+            swprintf(res->error_msg, 384, L"GitHub returned HTTP %lu while downloading the update.", statusCode);
+        }
+        goto done;
+    }
+
+    wchar_t lenBuf[32] = L"";
+    DWORD lenBufSize = sizeof(lenBuf);
+    if (fnQueryHdr(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                   lenBuf, &lenBufSize, WINHTTP_NO_HEADER_INDEX)) {
+        unsigned __int64 contentLen = _wcstoui64(lenBuf, NULL, 10);
+        if (contentLen > MAX_UPDATE_DOWNLOAD_BYTES) {
+            swprintf(res->error_msg, 384, L"Update file exceeds the maximum allowed size.");
+            goto done;
+        }
+    }
+
+    unsigned char *chunk = (unsigned char *)malloc(65536);
+    if (!chunk) {
+        swprintf(res->error_msg, 384, L"Out of memory while downloading update.");
+        goto done;
+    }
+
+    unsigned __int64 totalWritten = 0;
+    bool writeFailed = false;
+    DWORD dwAvail = 0;
+    while (InterlockedCompareExchange(&g_abortUpdate, 0, 0) == 0) {
+        dwAvail = 0;
+        if (!fnQueryAvail(hRequest, &dwAvail)) {
+            writeFailed = true;
+            swprintf(res->error_msg, 384, L"Network error while downloading update (error %lu).", GetLastError());
+            break;
+        }
+        if (dwAvail == 0) break;
+
+        DWORD toRead = (dwAvail > 65536) ? 65536 : dwAvail;
+        DWORD dwRead = 0;
+        if (!fnReadData(hRequest, chunk, toRead, &dwRead)) {
+            writeFailed = true;
+            swprintf(res->error_msg, 384, L"Failed reading update data (error %lu).", GetLastError());
+            break;
+        }
+        if (dwRead == 0) break;
+
+        totalWritten += (unsigned __int64)dwRead;
+        if (totalWritten > MAX_UPDATE_DOWNLOAD_BYTES) {
+            writeFailed = true;
+            swprintf(res->error_msg, 384, L"Downloaded update exceeded the maximum allowed size.");
+            break;
+        }
+
+        DWORD dwWritten = 0;
+        if (!WriteFile(hOutFile, chunk, dwRead, &dwWritten, NULL) || dwWritten != dwRead) {
+            writeFailed = true;
+            swprintf(res->error_msg, 384, L"Failed writing update file to disk (error %lu).", GetLastError());
+            break;
+        }
+    }
+    free(chunk);
+
+    CloseHandle(hOutFile);
+    hOutFile = INVALID_HANDLE_VALUE;
+
+    if (writeFailed || InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0) {
+        goto done;
+    }
+
+    if (!verify_pe_and_sha256(targetPath, ctx->expected_sha256, res->error_msg, 384)) {
+        goto done;
+    }
+
+    wcsncpy(res->temp_path, targetPath, MAX_PATH - 1);
+    res->temp_path[MAX_PATH - 1] = L'\0';
+    res->download_ok = true;
+    daemon_log("updater: downloaded v%s (%llu bytes) to %ls",
+               ctx->version, totalWritten, targetPath);
+
+done:
+    if (hOutFile != INVALID_HANDLE_VALUE) CloseHandle(hOutFile);
+    if (!res->download_ok && createdFile && targetPath[0]) {
+        DeleteFileW(targetPath);
+    }
+    if (fnClose) {
+        if (hRequest) fnClose(hRequest);
+        if (hConnect) fnClose(hConnect);
+        if (hSession) fnClose(hSession);
+    }
+    if (hWinHttp) FreeLibrary(hWinHttp);
+    free(ctx);
+
+    if (InterlockedCompareExchange(&g_abortUpdate, 0, 0) != 0 ||
+        !hNotify || !IsWindow(hNotify) ||
+        !PostMessageW(hNotify, WM_APP_UPDATE_INSTALL_DONE, 0, (LPARAM)res)) {
+        if (res->temp_path[0]) DeleteFileW(res->temp_path);
+        free(res);
+        InterlockedExchange(&g_isInstalling, 0);
+    }
+    return 0;
+}
+
+static void start_install_async(HWND hDaemonWnd, const UpdateCheckResult *checkRes) {
+    if (!hDaemonWnd || !checkRes || !checkRes->download_url[0]) return;
+    if (InterlockedCompareExchange(&g_isInstalling, 1, 0) != 0) {
+        return;
+    }
+
+    if (g_hInstallThread) {
+        CloseHandle(g_hInstallThread);
+        g_hInstallThread = NULL;
+    }
+
+    InstallThreadCtx *ctx = (InstallThreadCtx *)calloc(1, sizeof(InstallThreadCtx));
+    if (!ctx) {
+        InterlockedExchange(&g_isInstalling, 0);
+        return;
+    }
+    ctx->hNotifyWnd = hDaemonWnd;
+    ctx->is_installer = checkRes->is_installer;
+    settings_copy_str(ctx->version, sizeof(ctx->version), checkRes->latest_version);
+    settings_copy_str(ctx->download_url, sizeof(ctx->download_url), checkRes->download_url);
+    settings_copy_str(ctx->expected_sha256, sizeof(ctx->expected_sha256), checkRes->expected_sha256);
+    settings_copy_str(ctx->release_page_url, sizeof(ctx->release_page_url), checkRes->release_page_url);
+
+    wchar_t verW[32], msg[256];
+    utf8_to_wide(checkRes->latest_version, verW, 32);
+    swprintf(msg, 256, L"Downloading SmartTaskbar++ v%ls...", verW);
+    tray_show_update_balloon(L"Updating SmartTaskbar++", msg);
+
+    HANDLE hThread = CreateThread(NULL, 0, InstallWorkerThread, ctx, 0, NULL);
+    if (hThread) {
+        g_hInstallThread = hThread;
+    } else {
+        free(ctx);
+        InterlockedExchange(&g_isInstalling, 0);
+        open_url_in_browser(NULL, checkRes->release_page_url);
+    }
+}
+
+static bool perform_portable_swap(const wchar_t *new_path, wchar_t *err_msg, size_t err_chars) {
+    wchar_t exePath[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        swprintf(err_msg, err_chars, L"Could not determine current executable path.");
+        return false;
+    }
+
+    wchar_t oldPath[MAX_PATH];
+    int n = _snwprintf(oldPath, MAX_PATH, L"%ls.old", exePath);
+    if (n <= 0 || n >= MAX_PATH) {
+        swprintf(err_msg, err_chars, L"Backup executable path is too long.");
+        return false;
+    }
+
+    DeleteFileW(oldPath);
+
+    if (!MoveFileExW(exePath, oldPath, MOVEFILE_REPLACE_EXISTING)) {
+        swprintf(err_msg, err_chars, L"Could not replace the running executable (error %lu).", GetLastError());
+        return false;
+    }
+
+    if (!MoveFileExW(new_path, exePath, MOVEFILE_REPLACE_EXISTING)) {
+        DWORD moveErr = GetLastError();
+        MoveFileExW(oldPath, exePath, MOVEFILE_REPLACE_EXISTING);
+        swprintf(err_msg, err_chars, L"Could not move the new executable into place (error %lu).", moveErr);
+        return false;
+    }
+
+    wchar_t cmdLine[MAX_PATH + 64];
+    _snwprintf(cmdLine, MAX_PATH + 64, L"\"%ls\" --silent --after-update", exePath);
+    cmdLine[MAX_PATH + 63] = L'\0';
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+
+    if (!CreateProcessW(exePath, cmdLine, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        DWORD procErr = GetLastError();
+        /* Roll back cleanly so the user's installation remains intact */
+        MoveFileExW(exePath, new_path, MOVEFILE_REPLACE_EXISTING);
+        MoveFileExW(oldPath, exePath, MOVEFILE_REPLACE_EXISTING);
+        swprintf(err_msg, err_chars, L"Could not start the updated version (error %lu).", procErr);
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateInstallResult *res) {
+    InterlockedExchange(&g_isInstalling, 0);
+    if (!res) return;
+
+    HWND hOwner = (hSettingsWnd && IsWindow(hSettingsWnd)) ? hSettingsWnd : NULL;
+    UINT flags = hOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
+
+    if (!res->download_ok) {
+        if (res->temp_path[0]) DeleteFileW(res->temp_path);
+        daemon_log("updater: install download/verify failed: %ls", res->error_msg);
+        if (!g_promptOpen) {
+            g_promptOpen = true;
+            wchar_t msg[640];
+            swprintf(msg, 640,
+                     L"Could not prepare the update. SmartTaskbar++ is still running the current version.\n\n%ls\n\n"
+                     L"Would you like to open the download page in your browser instead?",
+                     res->error_msg[0] ? res->error_msg : L"Unknown error.");
+            int ans = MessageBoxW(hOwner, msg, L"Update Failed", MB_YESNO | MB_ICONWARNING | flags);
+            g_promptOpen = false;
+            if (ans == IDYES) {
+                open_url_in_browser(hOwner, res->release_page_url);
+            }
+        }
+        free(res);
+        return;
+    }
+
+    if (res->is_installer) {
+        wchar_t tempDir[MAX_PATH] = L"";
+        GetTempPathW(MAX_PATH, tempDir);
+        wchar_t params[MAX_PATH + 256];
+        if (tempDir[0]) {
+            _snwprintf(params, MAX_PATH + 256,
+                       L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /RELAUNCH=1 /LOG=\"%lsSmartTaskbar_Update.log\"",
+                       tempDir);
+        } else {
+            wcscpy(params,
+                   L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /RELAUNCH=1");
+        }
+        params[MAX_PATH + 255] = L'\0';
+
+        SHELLEXECUTEINFOW sei;
+        memset(&sei, 0, sizeof(sei));
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_FLAG_NO_UI;
+        sei.hwnd = hOwner;
+        sei.lpVerb = L"runas";
+        sei.lpFile = res->temp_path;
+        sei.lpParameters = params;
+        sei.nShow = SW_SHOWNORMAL;
+
+        if (ShellExecuteExW(&sei)) {
+            daemon_log("updater: launched silent installer %ls for v%s, exiting daemon",
+                       res->temp_path, res->version);
+            free(res);
+            if (hDaemonWnd && IsWindow(hDaemonWnd)) {
+                PostMessageW(hDaemonWnd, WM_CLOSE, 0, 0);
+            }
+            return;
+        }
+
+        DWORD err = GetLastError();
+        DeleteFileW(res->temp_path);
+
+        if (err == ERROR_CANCELLED) {
+            daemon_log("updater: user cancelled UAC prompt for v%s; staying on current version", res->version);
+            g_balloonNotifiedVer[0] = '\0';
+            if (!g_promptOpen) {
+                g_promptOpen = true;
+                MessageBoxW(hOwner,
+                            L"Update cancelled. SmartTaskbar++ is still running the current version.\n\n"
+                            L"You can install the update anytime from Settings.",
+                            L"Update Cancelled", MB_OK | MB_ICONINFORMATION | flags);
+                g_promptOpen = false;
+            }
+        } else {
+            daemon_log("updater: ShellExecuteExW(runas) failed (error %lu)", err);
+            if (!g_promptOpen) {
+                g_promptOpen = true;
+                wchar_t msg[512];
+                swprintf(msg, 512,
+                         L"Could not start the installer (Windows error %lu).\n"
+                         L"SmartTaskbar++ is still running the current version.\n\n"
+                         L"Would you like to open the download page in your browser instead?",
+                         err);
+                int ans = MessageBoxW(hOwner, msg, L"Update Failed", MB_YESNO | MB_ICONWARNING | flags);
+                g_promptOpen = false;
+                if (ans == IDYES) {
+                    open_url_in_browser(hOwner, res->release_page_url);
+                }
+            }
+        }
+        free(res);
+        return;
+    }
+
+    /* Portable self-swap */
+    wchar_t swapErr[384] = L"";
+    if (perform_portable_swap(res->temp_path, swapErr, 384)) {
+        daemon_log("updater: portable self-swap succeeded for v%s, exiting daemon", res->version);
+        free(res);
+        if (hDaemonWnd && IsWindow(hDaemonWnd)) {
+            PostMessageW(hDaemonWnd, WM_CLOSE, 0, 0);
+        }
+        return;
+    }
+
+    DeleteFileW(res->temp_path);
+    daemon_log("updater: portable self-swap failed: %ls", swapErr);
+    if (!g_promptOpen) {
+        g_promptOpen = true;
+        wchar_t msg[640];
+        swprintf(msg, 640,
+                 L"Could not finish updating in place. SmartTaskbar++ is still running the current version.\n\n%ls\n\n"
+                 L"Would you like to open the download page in your browser instead?",
+                 swapErr[0] ? swapErr : L"Unknown error.");
+        int ans = MessageBoxW(hOwner, msg, L"Update Failed", MB_YESNO | MB_ICONWARNING | flags);
+        g_promptOpen = false;
+        if (ans == IDYES) {
+            open_url_in_browser(hOwner, res->release_page_url);
+        }
+    }
+    free(res);
+}
 
 static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     UpdateThreadCtx *ctx = (UpdateThreadCtx *)lpParam;
@@ -148,6 +890,7 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
         return 0;
     }
     res->manual_check = manual;
+    settings_copy_str(res->release_page_url, sizeof(res->release_page_url), DEFAULT_RELEASES_URL);
 
     pfnWinHttpCloseHandle fnClose = NULL;
     HINTERNET hSession = NULL;
@@ -314,21 +1057,38 @@ static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
     const char *body = json_get_string_member(root, "body", "");
     copy_utf8_trunc(res->body, sizeof(res->body), body);
 
+    const char *html_url = json_get_string_member(root, "html_url", "");
+    if (*html_url && updater_is_allowed_download_url(html_url) &&
+        strlen(html_url) < sizeof(res->release_page_url)) {
+        settings_copy_str(res->release_page_url, sizeof(res->release_page_url), html_url);
+    }
+
     if (updater_is_newer_version_ex(trimmed, APP_VERSION_A, include_pre)) {
         res->update_available = true;
         JsonValue *assets = json_object_get(root, "assets");
-        if (assets && assets->type == JSON_ARRAY) {
-            for (size_t i = 0; i < assets->u.arr.count; i++) {
-                JsonValue *a = assets->u.arr.items[i];
-                const char *aname = json_get_string_member(a, "name", "");
-                if (ends_with_ci(aname, "Setup.exe") || _stricmp(aname, "SmartTaskbarDaemon.exe") == 0) {
+        if (assets && assets->type == JSON_ARRAY && assets->u.arr.count > 0) {
+            size_t count = assets->u.arr.count;
+            const char **names = (const char **)calloc(count, sizeof(const char *));
+            if (names) {
+                for (size_t i = 0; i < count; i++) {
+                    names[i] = json_get_string_member(assets->u.arr.items[i], "name", "");
+                }
+                int picked = -1;
+                bool is_inst = false;
+                if (updater_select_asset(names, count, updater_is_installed_mode(), &picked, &is_inst) &&
+                    picked >= 0 && (size_t)picked < count) {
+                    JsonValue *a = assets->u.arr.items[picked];
                     const char *dl = json_get_string_member(a, "browser_download_url", "");
-                    if (*dl && _strnicmp(dl, "https://", 8) == 0 &&
-                        strlen(dl) < sizeof(res->download_url)) {
+                    if (updater_is_allowed_download_url(dl) && strlen(dl) < sizeof(res->download_url)) {
                         settings_copy_str(res->download_url, sizeof(res->download_url), dl);
-                        if (ends_with_ci(aname, "Setup.exe")) break;
+                        res->is_installer = is_inst;
+                        const char *digest = json_get_string_member(a, "digest", "");
+                        if (*digest) {
+                            updater_parse_sha256_digest(digest, res->expected_sha256);
+                        }
                     }
                 }
+                free(names);
             }
         }
     }
@@ -353,6 +1113,10 @@ done:
 
 bool updater_is_checking(void) {
     return InterlockedCompareExchange(&g_isChecking, 0, 0) != 0;
+}
+
+bool updater_is_installing(void) {
+    return InterlockedCompareExchange(&g_isInstalling, 0, 0) != 0;
 }
 
 bool updater_should_check_now(const AppSettings *settings) {
@@ -387,7 +1151,7 @@ bool updater_should_check_now(const AppSettings *settings) {
 
 void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settings) {
     if (!hDaemonWnd || !settings) return;
-    if (g_promptOpen) {
+    if (g_promptOpen || updater_is_installing()) {
         if (manual_check) settings_ui_on_update_done();
         return;
     }
@@ -452,20 +1216,23 @@ static bool is_user_busy_or_fullscreen(void) {
 }
 
 static void show_update_prompt_dialog(HWND hDaemonWnd, HWND hOwner, AppSettings *settings, const UpdateCheckResult *res) {
-    if (!res || g_promptOpen) return;
+    if (!res || g_promptOpen || updater_is_installing()) return;
     g_promptOpen = true;
 
     UINT flags = hOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
-    wchar_t verW[32], bodyW[512], urlW[512];
+    wchar_t verW[32], bodyW[512];
     utf8_to_wide(res->latest_version, verW, 32);
     utf8_to_wide(res->body, bodyW, 512);
-    utf8_to_wide(res->download_url, urlW, 512);
 
-    wchar_t prompt[1024];
-    swprintf(prompt, 1024,
+    const wchar_t *installNote = res->is_installer
+        ? L"Yes: Download and install now (you'll see a Windows admin prompt, then SmartTaskbar++ will restart automatically)"
+        : L"Yes: Download, replace in place, and restart automatically";
+
+    wchar_t prompt[1152];
+    swprintf(prompt, 1152,
              L"A new version (v%ls) is available!\n\nChanges:\n%.360ls\n\n"
-             L"Yes: Download and install now\nNo: Skip v%ls\nCancel: Remind me later",
-             verW, bodyW[0] ? bodyW : L"(See release notes on GitHub)", verW);
+             L"%ls\nNo: Skip v%ls\nCancel: Remind me later",
+             verW, bodyW[0] ? bodyW : L"(See release notes on GitHub)", installNote, verW);
 
     int ans = MessageBoxW(hOwner, prompt, L"SmartTaskbar++ Update Available",
                           MB_YESNOCANCEL | MB_ICONINFORMATION | flags);
@@ -473,21 +1240,9 @@ static void show_update_prompt_dialog(HWND hDaemonWnd, HWND hOwner, AppSettings 
         g_promptOpen = false;
         return;
     }
-    HWND safeOwner = (hOwner && IsWindow(hOwner)) ? hOwner : NULL;
-    UINT safeFlags = safeOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
 
     if (ans == IDYES) {
-        HINSTANCE hExec = (_wcsnicmp(urlW, L"https://", 8) == 0)
-            ? ShellExecuteW(NULL, L"open", urlW, NULL, NULL, SW_SHOWNORMAL)
-            : (HINSTANCE)0;
-        if ((INT_PTR)hExec > 32) {
-            if (hDaemonWnd && IsWindow(hDaemonWnd)) {
-                PostMessageW(hDaemonWnd, WM_CLOSE, 0, 0);
-            }
-        } else {
-            MessageBoxW(safeOwner, L"Could not open the update download link in your browser.",
-                        L"Update Error", MB_OK | MB_ICONWARNING | safeFlags);
-        }
+        start_install_async(hDaemonWnd, res);
     } else if (ans == IDNO && settings) {
         settings_lock();
         settings_copy_str(settings->skipped_version, sizeof(settings->skipped_version), res->latest_version);
@@ -510,7 +1265,7 @@ static void set_pending_update(UpdateCheckResult *res) {
 
 static void try_notify_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings) {
     (void)hDaemonWnd;
-    if (!g_pendingUpdate) return;
+    if (!g_pendingUpdate || updater_is_installing()) return;
     if (hSettingsWnd && IsWindow(hSettingsWnd)) return;
 
     if (settings) {
@@ -534,7 +1289,7 @@ static void try_notify_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *
 
     wchar_t verW[32], msg[256];
     utf8_to_wide(g_pendingUpdate->latest_version, verW, 32);
-    swprintf(msg, 256, L"Version v%ls is available. Click this notification to download or skip.", verW);
+    swprintf(msg, 256, L"Version v%ls is available. Click this notification to install or skip.", verW);
     if (tray_show_update_balloon(L"SmartTaskbar++ Update Available", msg)) {
         strncpy(g_balloonNotifiedVer, g_pendingUpdate->latest_version, sizeof(g_balloonNotifiedVer) - 1);
         g_balloonNotifiedVer[sizeof(g_balloonNotifiedVer) - 1] = '\0';
@@ -552,7 +1307,7 @@ void updater_flush_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
 }
 
 void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings) {
-    if (g_promptOpen) return;
+    if (g_promptOpen || updater_is_installing()) return;
     if (!g_pendingUpdate) {
         if (hDaemonWnd) PostMessageW(hDaemonWnd, WM_APP_SHOW_SETTINGS, 0, 0);
         return;
@@ -564,8 +1319,59 @@ void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *s
     free(res);
 }
 
+void updater_cleanup_leftovers(void) {
+    wchar_t exePath[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        wchar_t oldPath[MAX_PATH];
+        int n = _snwprintf(oldPath, MAX_PATH, L"%ls.old", exePath);
+        if (n > 0 && n < MAX_PATH) {
+            DeleteFileW(oldPath);
+        }
+        wchar_t newPath[MAX_PATH];
+        n = _snwprintf(newPath, MAX_PATH, L"%ls.new", exePath);
+        if (n > 0 && n < MAX_PATH) {
+            DeleteFileW(newPath);
+        }
+    }
+
+    wchar_t tempDir[MAX_PATH];
+    DWORD tdLen = GetTempPathW(MAX_PATH, tempDir);
+    if (tdLen == 0 || tdLen >= MAX_PATH) return;
+
+    wchar_t pattern[MAX_PATH];
+    int n = _snwprintf(pattern, MAX_PATH, L"%lsSmartTaskbar_Update_*.exe", tempDir);
+    if (n <= 0 || n >= MAX_PATH) return;
+
+    FILETIME ftNow;
+    GetSystemTimeAsFileTime(&ftNow);
+    ULARGE_INTEGER uNow;
+    uNow.LowPart = ftNow.dwLowDateTime;
+    uNow.HighPart = ftNow.dwHighDateTime;
+
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        ULARGE_INTEGER uWrite;
+        uWrite.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        uWrite.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        /* Only remove stale temp installers older than 10 seconds */
+        if (uNow.QuadPart > uWrite.QuadPart && (uNow.QuadPart - uWrite.QuadPart) > 100000000ULL) {
+            wchar_t full[MAX_PATH];
+            int fn = _snwprintf(full, MAX_PATH, L"%ls%ls", tempDir, fd.cFileName);
+            if (fn > 0 && fn < MAX_PATH) {
+                DeleteFileW(full);
+            }
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+}
+
 void updater_cleanup(void) {
     InterlockedExchange(&g_abortUpdate, 1);
+
     HANDLE hThread = g_hUpdateThread;
     g_hUpdateThread = NULL;
     bool joined = true;
@@ -576,6 +1382,18 @@ void updater_cleanup(void) {
         CloseHandle(hThread);
     }
     if (joined) InterlockedExchange(&g_isChecking, 0);
+
+    HANDLE hInst = g_hInstallThread;
+    g_hInstallThread = NULL;
+    bool instJoined = true;
+    if (hInst) {
+        if (WaitForSingleObject(hInst, 2500) != WAIT_OBJECT_0) {
+            instJoined = false;
+        }
+        CloseHandle(hInst);
+    }
+    if (instJoined) InterlockedExchange(&g_isInstalling, 0);
+
     if (g_pendingUpdate) {
         free(g_pendingUpdate);
         g_pendingUpdate = NULL;
@@ -616,11 +1434,14 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
         if (!res->download_url[0]) {
             if (res->manual_check && !g_promptOpen) {
                 g_promptOpen = true;
-                wchar_t verW[32], msg[256];
+                wchar_t verW[32], msg[320];
                 utf8_to_wide(res->latest_version, verW, 32);
-                swprintf(msg, 256, L"Version v%ls is available, but no downloadable release asset was found.", verW);
-                MessageBoxW(hOwner, msg, L"Update Available", MB_OK | MB_ICONINFORMATION | flags);
+                swprintf(msg, 320,
+                         L"Version v%ls is available, but no compatible automatic update asset was found.\n\n"
+                         L"Would you like to open the release page in your browser?", verW);
+                int ans = MessageBoxW(hOwner, msg, L"Update Available", MB_YESNO | MB_ICONINFORMATION | flags);
                 g_promptOpen = false;
+                if (ans == IDYES) open_url_in_browser(hOwner, res->release_page_url);
             }
             free(res);
             return;
@@ -637,7 +1458,7 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
             }
         }
 
-        if (g_promptOpen) {
+        if (g_promptOpen || updater_is_installing()) {
             set_pending_update(res);
             return;
         }
