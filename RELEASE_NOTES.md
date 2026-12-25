@@ -1,3 +1,4 @@
+- Replaced the 10-minute background update poll with a one-shot deadline timer that sleeps until the exact next check time (clamped under Win32's 24.85-day cap), disables completely when auto-check is off, and catches up on startup, unlock, sleep resume, and `WM_TIMECHANGE`
 - Added **Show update notification** and **Auto-install updates (waits until you're not busy)** checkboxes to the Updates page
 - Added a red dot update indicator on both the **Updates** tab and the system tray icon, plus a **Show red dot indicator (Updates tab & tray icon)** checkbox to disable both
 - Fixed prerelease version comparison to follow SemVer 2.0.0 numeric dot-separated rules (e.g., `v2.4.0-beta.10` is now properly recognized as newer than `v2.4.0-beta.9`)
