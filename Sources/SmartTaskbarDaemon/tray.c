@@ -7,8 +7,11 @@
 #include "brightness.h"
 #include "settings_ui.h"
 #include "ui_common.h"
+#include "updater.h"
 #include <shellapi.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
 
 void daemon_log(const char *fmt, ...);
 
@@ -22,11 +25,153 @@ UINT tray_get_taskbar_restart_msg(void) {
     return g_uTaskbarRestartMsg;
 }
 
-static HICON get_tray_icon(void) {
+static bool g_badgeEnabled = true;
+
+static HICON stamp_update_dot_on_icon(HICON hBase) {
+    if (!hBase) return NULL;
+    int sz = GetSystemMetrics(SM_CXSMICON);
+    if (sz < 16) sz = 16;
+
+    ICONINFO ii;
+    memset(&ii, 0, sizeof(ii));
+    if (!GetIconInfo(hBase, &ii)) return hBase;
+
+    HDC hdcScreen = GetDC(NULL);
+    if (!hdcScreen) {
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        return hBase;
+    }
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = sz;
+    bmi.bmiHeader.biHeight = -sz; /* top-down */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    DWORD *bits = NULL;
+    HBITMAP hColor = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (!hColor || !bits) {
+        if (hColor) DeleteObject(hColor);
+        ReleaseDC(NULL, hdcScreen);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        return hBase;
+    }
+    memset(bits, 0, (size_t)(sz * sz * 4));
+
+    bool copied = false;
+    if (ii.hbmColor) {
+        BITMAP bm;
+        memset(&bm, 0, sizeof(bm));
+        if (GetObject(ii.hbmColor, sizeof(bm), &bm) > 0 && bm.bmWidth == sz && bm.bmHeight == sz && bm.bmBitsPixel == 32) {
+            if (GetDIBits(hdcScreen, ii.hbmColor, 0, (UINT)sz, bits, &bmi, DIB_RGB_COLORS) > 0) {
+                copied = true;
+            }
+        }
+    }
+    if (!copied) {
+        HDC hdcMem = CreateCompatibleDC(hdcScreen);
+        if (hdcMem) {
+            HBITMAP hOld = (HBITMAP)SelectObject(hdcMem, hColor);
+            DrawIconEx(hdcMem, 0, 0, hBase, sz, sz, 0, NULL, DI_NORMAL);
+            GdiFlush();
+            SelectObject(hdcMem, hOld);
+            DeleteDC(hdcMem);
+        }
+    }
+
+    /* Check whether the source icon uses alpha channel; if every pixel has alpha=0, apply mask */
+    bool hasAlpha = false;
+    for (int i = 0; i < sz * sz; i++) {
+        if ((bits[i] >> 24) != 0) { hasAlpha = true; break; }
+    }
+    if (!hasAlpha && ii.hbmMask) {
+        DWORD *maskBits = (DWORD *)calloc((size_t)(sz * sz), sizeof(DWORD));
+        if (maskBits && GetDIBits(hdcScreen, ii.hbmMask, 0, (UINT)sz, maskBits, &bmi, DIB_RGB_COLORS) > 0) {
+            for (int i = 0; i < sz * sz; i++) {
+                bool transparent = ((maskBits[i] & 0x00FFFFFF) != 0);
+                DWORD a = transparent ? 0 : 255;
+                bits[i] = (a << 24) | (bits[i] & 0x00FFFFFF);
+            }
+        }
+        if (maskBits) free(maskBits);
+    }
+
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+
+    /* Composite an anti-aliased red dot in the top-right corner */
+    double r = (double)sz * 0.23;
+    if (r < 3.2) r = 3.2;
+    double cx = (double)sz - r - 0.5;
+    double cy = r + 0.5;
+
+    for (int y = 0; y < sz; y++) {
+        for (int x = 0; x < sz; x++) {
+            double dx = ((double)x + 0.5) - cx;
+            double dy = ((double)y + 0.5) - cy;
+            double dist = sqrt(dx * dx + dy * dy);
+            double cov = (r + 0.5) - dist;
+            if (cov <= 0.0) continue;
+            if (cov > 1.0) cov = 1.0;
+
+            DWORD sa = (DWORD)(cov * 255.0 + 0.5);
+            if (sa == 0) continue;
+            DWORD sr = (232 * sa) / 255;
+            DWORD sg = (48 * sa) / 255;
+            DWORD sb = (48 * sa) / 255;
+
+            DWORD dst = bits[y * sz + x];
+            DWORD da = (dst >> 24) & 0xFF;
+            DWORD dr = (dst >> 16) & 0xFF;
+            DWORD dg = (dst >> 8) & 0xFF;
+            DWORD db = dst & 0xFF;
+            DWORD inv = 255 - sa;
+
+            DWORD oa = sa + (da * inv) / 255;
+            DWORD or_ = sr + (dr * inv) / 255;
+            DWORD og = sg + (dg * inv) / 255;
+            DWORD ob = sb + (db * inv) / 255;
+            if (oa > 255) oa = 255;
+            if (or_ > 255) or_ = 255;
+            if (og > 255) og = 255;
+            if (ob > 255) ob = 255;
+
+            bits[y * sz + x] = (oa << 24) | (or_ << 16) | (og << 8) | ob;
+        }
+    }
+
+    HBITMAP hMask = CreateBitmap(sz, sz, 1, 1, NULL);
+    ReleaseDC(NULL, hdcScreen);
+
+    ICONINFO outIi;
+    memset(&outIi, 0, sizeof(outIi));
+    outIi.fIcon = TRUE;
+    outIi.hbmMask = hMask;
+    outIi.hbmColor = hColor;
+    HICON hOut = CreateIconIndirect(&outIi);
+
+    if (hMask) DeleteObject(hMask);
+    DeleteObject(hColor);
+
+    if (!hOut) return hBase;
+    DestroyIcon(hBase);
+    return hOut;
+}
+
+static HICON get_tray_icon(bool with_badge) {
     int iconId = ui_is_system_light_theme() ? IDI_LOGO_BLACK : IDI_LOGO_WHITE;
-    return (HICON)LoadImageW(g_hInstance, MAKEINTRESOURCEW(iconId), IMAGE_ICON,
-                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
-                             LR_DEFAULTCOLOR);
+    HICON hIcon = (HICON)LoadImageW(g_hInstance, MAKEINTRESOURCEW(iconId), IMAGE_ICON,
+                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                    LR_DEFAULTCOLOR);
+    if (hIcon && with_badge && g_badgeEnabled && updater_has_available_update()) {
+        hIcon = stamp_update_dot_on_icon(hIcon);
+    }
+    return hIcon;
 }
 
 static ULONGLONG g_lbuttonSuppressTick = 0;
@@ -365,6 +510,10 @@ static void tray_delete_all_configured_icons(void) {
 
 void tray_sync_icons(const AppSettings *settings) {
     if (!g_hwnd) return;
+    if (settings) {
+        g_badgeEnabled = settings->show_update_badge;
+    }
+    bool wantBadge = g_badgeEnabled && updater_has_available_update();
     int desired = (settings && settings->tray_icon_count > 0) ? settings->tray_icon_count : 0;
     if (desired > MAX_TRAY_ICONS) desired = MAX_TRAY_ICONS;
 
@@ -399,6 +548,7 @@ void tray_sync_icons(const AppSettings *settings) {
        so hiding one icon never shifts or swaps another icon's identity/position. */
     tray_delete_slot(&g_nid);
 
+    bool badgeApplied = false;
     for (int i = 0; i < MAX_TRAY_ICONS; i++) {
         if (i >= desired || !show[i]) {
             tray_delete_slot(&g_iconNids[i]);
@@ -406,8 +556,13 @@ void tray_sync_icons(const AppSettings *settings) {
         }
 
         const TrayIconConfig *cfg = &settings->tray_icons[i];
-        HICON hIcon = isText[i] ? render_text_tray_icon(txts[i], (COLORREF)cfg->text_color, cfg->font_name) : get_tray_icon();
-        if (!hIcon) hIcon = get_tray_icon();
+        bool applyBadge = wantBadge && !badgeApplied;
+        HICON hIcon = isText[i] ? render_text_tray_icon(txts[i], (COLORREF)cfg->text_color, cfg->font_name) : get_tray_icon(false);
+        if (!hIcon) hIcon = get_tray_icon(false);
+        if (hIcon && applyBadge) {
+            hIcon = stamp_update_dot_on_icon(hIcon);
+            badgeApplied = true;
+        }
 
         NOTIFYICONDATAW *nid = &g_iconNids[i];
         bool isNew = (nid->hWnd == NULL);
@@ -429,7 +584,7 @@ void tray_sync_icons(const AppSettings *settings) {
 
 void tray_update_icon(void) {
     if (!g_hwnd || !g_nid.hWnd) return;
-    HICON hNewIcon = get_tray_icon();
+    HICON hNewIcon = get_tray_icon(true);
     if (!hNewIcon) return;
     HICON hOldIcon = g_nid.hIcon;
     g_nid.hIcon = hNewIcon;
@@ -456,7 +611,7 @@ void tray_init(HWND hwnd, HINSTANCE hInstance) {
     g_nid.uID = 1;
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.uCallbackMessage = WM_APP_TRAYMSG;
-    g_nid.hIcon = get_tray_icon();
+    g_nid.hIcon = get_tray_icon(true);
     wcsncpy(g_nid.szTip, L"SmartTaskbar++", sizeof(g_nid.szTip) / sizeof(wchar_t) - 1);
 
     BOOL res = FALSE;

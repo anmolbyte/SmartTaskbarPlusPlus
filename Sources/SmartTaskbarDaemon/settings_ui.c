@@ -16,6 +16,7 @@
 #include "magnification_effect.h"
 #include "taskbar_engine.h"
 #include "updater.h"
+#include "tray.h"
 #include "flyout.h"
 #include "ui_common.h"
 #include "resource.h"
@@ -177,6 +178,9 @@ void daemon_log(const char *fmt, ...);
 #define IDC_UPD_CHECK_NOW        5003
 #define IDC_UPD_LAST_LABEL       5004
 #define IDC_UPD_PRERELEASE       5005
+#define IDC_UPD_SHOW_NOTIFY      5006
+#define IDC_UPD_AUTO_INSTALL     5007
+#define IDC_UPD_SHOW_BADGE       5008
 
 #define IDC_IMP_EXPORT_BTN       6001
 #define IDC_IMP_IMPORT_BTN       6002
@@ -423,6 +427,9 @@ static HWND g_hUpdCheckBtn = NULL;
 static HWND g_hUpdLastLabel = NULL;
 static HWND g_hUpdAutoCheck = NULL;
 static HWND g_hUpdPreCheck = NULL;
+static HWND g_hUpdShowNotify = NULL;
+static HWND g_hUpdAutoInstall = NULL;
+static HWND g_hUpdShowBadge = NULL;
 static HWND g_hUpdFreqCombo = NULL;
 static HWND g_hImpStatusLabel = NULL;
 static HWND g_hBriLinkCheck = NULL;
@@ -1087,6 +1094,9 @@ static void destroy_all_page_children(void) {
     g_hUpdLastLabel = NULL;
     g_hUpdAutoCheck = NULL;
     g_hUpdPreCheck = NULL;
+    g_hUpdShowNotify = NULL;
+    g_hUpdAutoInstall = NULL;
+    g_hUpdShowBadge = NULL;
     g_hUpdFreqCombo = NULL;
     g_hImpStatusLabel = NULL;
     g_hBriLinkCheck = NULL;
@@ -2483,6 +2493,20 @@ static void build_updates_backup_page(int pageW) {
 
     g_hUpdAutoCheck = make_checkbox(g_hPageWnd, L"Check for updates automatically",
                                     padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_AUTO_CHECK, ps->check_for_updates);
+    y += ui_dip(28, g_dpi);
+
+    g_hUpdShowNotify = make_checkbox(g_hPageWnd, L"Show update notification",
+                                     padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_SHOW_NOTIFY, ps->show_update_notification);
+    EnableWindow(g_hUpdShowNotify, ps->check_for_updates ? TRUE : FALSE);
+    y += ui_dip(28, g_dpi);
+
+    g_hUpdAutoInstall = make_checkbox(g_hPageWnd, L"Auto-install updates (waits until you're not busy)",
+                                      padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_AUTO_INSTALL, ps->auto_install_updates);
+    EnableWindow(g_hUpdAutoInstall, ps->check_for_updates ? TRUE : FALSE);
+    y += ui_dip(28, g_dpi);
+
+    g_hUpdShowBadge = make_checkbox(g_hPageWnd, L"Show red dot indicator (Updates tab & tray icon)",
+                                    padX, y, colW, ui_dip(24, g_dpi), IDC_UPD_SHOW_BADGE, ps->show_update_badge);
     y += ui_dip(28, g_dpi);
 
     g_hUpdPreCheck = make_checkbox(g_hPageWnd, L"Include beta / pre-release updates",
@@ -5141,7 +5165,35 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 g_settings->check_for_updates = chk;
                 settings_unlock();
                 if (g_hUpdFreqCombo) EnableWindow(g_hUpdFreqCombo, chk ? TRUE : FALSE);
+                if (g_hUpdShowNotify) EnableWindow(g_hUpdShowNotify, chk ? TRUE : FALSE);
+                if (g_hUpdAutoInstall) EnableWindow(g_hUpdAutoInstall, chk ? TRUE : FALSE);
                 settings_save_locked_snapshot();
+                return 0;
+            }
+            if (id == IDC_UPD_SHOW_NOTIFY && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->show_update_notification = chk;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                return 0;
+            }
+            if (id == IDC_UPD_AUTO_INSTALL && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->auto_install_updates = chk;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                return 0;
+            }
+            if (id == IDC_UPD_SHOW_BADGE && code == BN_CLICKED) {
+                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                settings_lock();
+                g_settings->show_update_badge = chk;
+                settings_unlock();
+                settings_save_locked_snapshot();
+                tray_sync_icons(g_settings);
+                settings_ui_refresh_update_badge();
                 return 0;
             }
             if (id == IDC_UPD_PRERELEASE && code == BN_CLICKED) {
@@ -6132,6 +6184,13 @@ static void draw_tab_bar(HWND hwnd, HDC targetDC) {
     SetBkMode(hdc, TRANSPARENT);
     HFONT oldF = g_fTab ? (HFONT)SelectObject(hdc, g_fTab) : NULL;
 
+    bool showUpdDot = false;
+    if (g_settings && updater_has_available_update()) {
+        settings_lock();
+        showUpdDot = g_settings->show_update_badge;
+        settings_unlock();
+    }
+
     for (int i = 0; i < NUM_SETTINGS_TABS; i++) {
         RECT tr = { padL + i * tabW, 0, padL + (i + 1) * tabW, barH - 1 };
         if (i == g_activeTab) {
@@ -6150,6 +6209,28 @@ static void draw_tab_bar(HWND hwnd, HDC targetDC) {
             SetTextColor(hdc, RGB(80, 85, 95));
         }
         DrawTextW(hdc, g_tabTitles[i], -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (i == 7 && showUpdDot) {
+            SIZE textSz = { 0, 0 };
+            GetTextExtentPoint32W(hdc, g_tabTitles[i], (int)wcslen(g_tabTitles[i]), &textSz);
+            int dotD = ui_dip(7, g_dpi);
+            int dotX = (tr.left + tr.right) / 2 + textSz.cx / 2 + ui_dip(4, g_dpi);
+            int dotY = (tr.top + tr.bottom) / 2 - textSz.cy / 2 - ui_dip(1, g_dpi);
+            if (dotX + dotD > tr.right - ui_dip(4, g_dpi)) {
+                dotX = tr.right - dotD - ui_dip(4, g_dpi);
+            }
+            if (dotY < tr.top + ui_dip(4, g_dpi)) {
+                dotY = tr.top + ui_dip(4, g_dpi);
+            }
+            HBRUSH hDotBr = CreateSolidBrush(RGB(224, 48, 48));
+            HPEN hDotPen = CreatePen(PS_SOLID, 1, RGB(224, 48, 48));
+            HBRUSH oldB = (HBRUSH)SelectObject(hdc, hDotBr);
+            HPEN oldDotP = (HPEN)SelectObject(hdc, hDotPen);
+            Ellipse(hdc, dotX, dotY, dotX + dotD, dotY + dotD);
+            SelectObject(hdc, oldDotP);
+            SelectObject(hdc, oldB);
+            DeleteObject(hDotPen);
+            DeleteObject(hDotBr);
+        }
     }
 
     if (oldF) SelectObject(hdc, oldF);
@@ -6680,6 +6761,15 @@ void settings_ui_refresh(void) {
         populate_color_effect_combo(g_hRightClickEffectCombo, s, s->right_click_effect);
     } else if (g_activeTab == 7) {
         if (g_hUpdAutoCheck) SendMessageW(g_hUpdAutoCheck, BM_SETCHECK, s->check_for_updates ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hUpdShowNotify) {
+            SendMessageW(g_hUpdShowNotify, BM_SETCHECK, s->show_update_notification ? BST_CHECKED : BST_UNCHECKED, 0);
+            EnableWindow(g_hUpdShowNotify, s->check_for_updates ? TRUE : FALSE);
+        }
+        if (g_hUpdAutoInstall) {
+            SendMessageW(g_hUpdAutoInstall, BM_SETCHECK, s->auto_install_updates ? BST_CHECKED : BST_UNCHECKED, 0);
+            EnableWindow(g_hUpdAutoInstall, s->check_for_updates ? TRUE : FALSE);
+        }
+        if (g_hUpdShowBadge) SendMessageW(g_hUpdShowBadge, BM_SETCHECK, s->show_update_badge ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hUpdPreCheck) SendMessageW(g_hUpdPreCheck, BM_SETCHECK, s->include_prereleases ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hUpdFreqCombo) {
             SendMessageW(g_hUpdFreqCombo, CB_SETCURSEL, (WPARAM)s->update_frequency, 0);
@@ -6748,6 +6838,14 @@ void settings_ui_on_update_done(void) {
         settings_unlock();
         SetWindowTextW(g_hUpdLastLabel, lastBuf);
     }
+}
+
+void settings_ui_refresh_update_badge(void) {
+    if (!g_hSettingsWnd || !IsWindow(g_hSettingsWnd)) return;
+    RECT rc;
+    GetClientRect(g_hSettingsWnd, &rc);
+    rc.bottom = ui_dip(44, g_dpi);
+    InvalidateRect(g_hSettingsWnd, &rc, FALSE);
 }
 
 bool settings_ui_is_dialog_message(MSG *msg) {

@@ -26,6 +26,7 @@ void settings_ui_on_brightness_changed(const char *hardware_id, int brightness) 
     (void)hardware_id; (void)brightness;
 }
 void settings_ui_on_update_done(void) {}
+void daemon_refresh_update_badge(void) {}
 bool tray_show_update_balloon(const wchar_t *title, const wchar_t *message) {
     (void)title; (void)message;
     return true;
@@ -49,6 +50,9 @@ int test_settings_defaults(void) {
     ASSERT_TRUE(s.click_action == CLICK_ACTION_TOGGLE_INVERSION);
     ASSERT_TRUE(s.right_click_action == CLICK_ACTION_OPEN_MENU);
     ASSERT_TRUE(s.check_for_updates == true);
+    ASSERT_TRUE(s.show_update_notification == true);
+    ASSERT_TRUE(s.auto_install_updates == false);
+    ASSERT_TRUE(s.show_update_badge == true);
     ASSERT_TRUE(s.update_frequency == UPDATE_FREQ_DAY);
     ASSERT_TRUE(s.link_brightness == false);
     ASSERT_TRUE(s.scale_clamped_brightness == false);
@@ -148,6 +152,9 @@ int test_settings_save_and_load(void) {
     write_s.large_screen_threshold = 27.5;
     write_s.use_points_for_brightness = true;
     write_s.update_frequency = UPDATE_FREQ_WEEK;
+    write_s.show_update_notification = false;
+    write_s.auto_install_updates = true;
+    write_s.show_update_badge = false;
     settings_copy_str(write_s.skipped_version, sizeof(write_s.skipped_version), "2.3.9");
 
     write_s.shortcut_count = 1;
@@ -180,6 +187,9 @@ int test_settings_save_and_load(void) {
     ASSERT_TRUE(fabs(read_s.large_screen_threshold - 27.5) < 0.1);
     ASSERT_TRUE(read_s.use_points_for_brightness == true);
     ASSERT_TRUE(read_s.update_frequency == UPDATE_FREQ_WEEK);
+    ASSERT_TRUE(read_s.show_update_notification == false);
+    ASSERT_TRUE(read_s.auto_install_updates == true);
+    ASSERT_TRUE(read_s.show_update_badge == false);
     ASSERT_STR_EQ(read_s.skipped_version, "2.3.9");
     ASSERT_TRUE(read_s.shortcut_count == 1);
     ASSERT_STR_EQ(read_s.shortcuts[0].accelerator, "Ctrl+Alt+Up");

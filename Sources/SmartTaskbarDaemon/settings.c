@@ -259,6 +259,9 @@ void settings_get_default(AppSettings *settings) {
     settings->detection_mode = SCREEN_DETECTION_PRIMARY;
     settings->check_for_updates = true;
     settings->include_prereleases = false;
+    settings->show_update_notification = true;
+    settings->auto_install_updates = false;
+    settings->show_update_badge = true;
     settings->update_frequency = UPDATE_FREQ_DAY;
     strncpy(settings->last_update_check, "0001-01-01T00:00:00", sizeof(settings->last_update_check) - 1);
     settings->skipped_version[0] = '\0';
@@ -426,6 +429,10 @@ static bool has_any_known_settings_key(const JsonValue *root) {
         "RightClickAction",
         "LargeScreenDetectionMode",
         "CheckForUpdates",
+        "IncludePrereleases",
+        "ShowUpdateNotification",
+        "AutoInstallUpdates",
+        "ShowUpdateBadge",
         "UpdateFrequency",
         "SkippedVersion",
         "UsePointsForBrightness",
@@ -680,6 +687,9 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
 
     settings->check_for_updates = json_get_bool_member(root, "CheckForUpdates", true);
     settings->include_prereleases = json_get_bool_member(root, "IncludePrereleases", false);
+    settings->show_update_notification = json_get_bool_member(root, "ShowUpdateNotification", true);
+    settings->auto_install_updates = json_get_bool_member(root, "AutoInstallUpdates", false);
+    settings->show_update_badge = json_get_bool_member(root, "ShowUpdateBadge", true);
 
     /* UpdateFrequency */
     JsonValue *v_uf = json_object_get(root, "UpdateFrequency");
@@ -1140,6 +1150,9 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
                               json_new_string(settings->detection_mode == SCREEN_DETECTION_ANY ? "AnyMonitor" : "PrimaryOnly"));
     ok = ok && json_set_owned(root, "CheckForUpdates", json_new_bool(settings->check_for_updates));
     ok = ok && json_set_owned(root, "IncludePrereleases", json_new_bool(settings->include_prereleases));
+    ok = ok && json_set_owned(root, "ShowUpdateNotification", json_new_bool(settings->show_update_notification));
+    ok = ok && json_set_owned(root, "AutoInstallUpdates", json_new_bool(settings->auto_install_updates));
+    ok = ok && json_set_owned(root, "ShowUpdateBadge", json_new_bool(settings->show_update_badge));
 
     const char *uf_str = "Day";
     switch (settings->update_frequency) {

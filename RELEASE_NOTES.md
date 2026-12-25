@@ -1,3 +1,5 @@
+- Added **Show update notification** and **Auto-install updates (waits until you're not busy)** checkboxes to the Updates page
+- Added a red dot update indicator on both the **Updates** tab and the system tray icon, plus a **Show red dot indicator (Updates tab & tray icon)** checkbox to disable both
 - Fixed prerelease version comparison to follow SemVer 2.0.0 numeric dot-separated rules (e.g., `v2.4.0-beta.10` is now properly recognized as newer than `v2.4.0-beta.9`)
 - Added in-place updates: installed builds download `Setup.exe` over strict HTTPS from GitHub, verify the PE header and SHA-256 digest (`asset.digest`), and run a silent upgrade that automatically relaunches as the original (non-elevated) user into the tray
 - Deferred UAC prompts for automatic updates: background checks never pop UAC unexpectedly — users are notified only when not busy/fullscreen, and UAC only runs after explicit confirmation

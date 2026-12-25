@@ -16,6 +16,7 @@
 
 void daemon_log(const char *fmt, ...);
 void settings_ui_on_update_done(void);
+void daemon_refresh_update_badge(void);
 
 #define DEFAULT_RELEASES_URL "https://github.com/anmolbyte/SmartTaskbarPlusPlus/releases/latest"
 #define MAX_UPDATE_DOWNLOAD_BYTES (64ULL * 1024ULL * 1024ULL)
@@ -27,8 +28,14 @@ static volatile LONG g_abortUpdate = 0;
 static HANDLE g_hUpdateThread = NULL;
 static HANDLE g_hInstallThread = NULL;
 static UpdateCheckResult *g_pendingUpdate = NULL;
+static UpdateInstallResult *g_deferredInstall = NULL;
 static char g_balloonNotifiedVer[32] = "";
+static char g_autoInstallDeclinedVer[32] = "";
+static bool g_installIsAuto = false;
+static bool g_pendingNeedsFlush = false;
 static bool g_promptOpen = false;
+
+static bool is_user_busy_or_fullscreen(void);
 
 typedef struct {
     HWND hNotifyWnd;
@@ -724,7 +731,7 @@ done:
     return 0;
 }
 
-static void start_install_async(HWND hDaemonWnd, const UpdateCheckResult *checkRes) {
+static void start_install_async(HWND hDaemonWnd, const UpdateCheckResult *checkRes, bool auto_mode) {
     if (!hDaemonWnd || !checkRes || !checkRes->download_url[0]) return;
     if (InterlockedCompareExchange(&g_isInstalling, 1, 0) != 0) {
         return;
@@ -746,19 +753,25 @@ static void start_install_async(HWND hDaemonWnd, const UpdateCheckResult *checkR
     settings_copy_str(ctx->download_url, sizeof(ctx->download_url), checkRes->download_url);
     settings_copy_str(ctx->expected_sha256, sizeof(ctx->expected_sha256), checkRes->expected_sha256);
     settings_copy_str(ctx->release_page_url, sizeof(ctx->release_page_url), checkRes->release_page_url);
+    g_installIsAuto = auto_mode;
 
-    wchar_t verW[32], msg[256];
-    utf8_to_wide(checkRes->latest_version, verW, 32);
-    swprintf(msg, 256, L"Downloading SmartTaskbar++ v%ls...", verW);
-    tray_show_update_balloon(L"Updating SmartTaskbar++", msg);
+    if (!auto_mode) {
+        wchar_t verW[32], msg[256];
+        utf8_to_wide(checkRes->latest_version, verW, 32);
+        swprintf(msg, 256, L"Downloading SmartTaskbar++ v%ls...", verW);
+        tray_show_update_balloon(L"Updating SmartTaskbar++", msg);
+    }
 
     HANDLE hThread = CreateThread(NULL, 0, InstallWorkerThread, ctx, 0, NULL);
     if (hThread) {
         g_hInstallThread = hThread;
     } else {
         free(ctx);
+        g_installIsAuto = false;
         InterlockedExchange(&g_isInstalling, 0);
-        open_url_in_browser(NULL, checkRes->release_page_url);
+        if (!auto_mode) {
+            open_url_in_browser(NULL, checkRes->release_page_url);
+        }
     }
 }
 
@@ -815,32 +828,9 @@ static bool perform_portable_swap(const wchar_t *new_path, wchar_t *err_msg, siz
     return true;
 }
 
-void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateInstallResult *res) {
-    InterlockedExchange(&g_isInstalling, 0);
-    if (!res) return;
-
+static void execute_verified_install(HWND hDaemonWnd, HWND hSettingsWnd, UpdateInstallResult *res, bool auto_mode) {
     HWND hOwner = (hSettingsWnd && IsWindow(hSettingsWnd)) ? hSettingsWnd : NULL;
     UINT flags = hOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
-
-    if (!res->download_ok) {
-        if (res->temp_path[0]) DeleteFileW(res->temp_path);
-        daemon_log("updater: install download/verify failed: %ls", res->error_msg);
-        if (!g_promptOpen) {
-            g_promptOpen = true;
-            wchar_t msg[640];
-            swprintf(msg, 640,
-                     L"Could not prepare the update. SmartTaskbar++ is still running the current version.\n\n%ls\n\n"
-                     L"Would you like to open the download page in your browser instead?",
-                     res->error_msg[0] ? res->error_msg : L"Unknown error.");
-            int ans = MessageBoxW(hOwner, msg, L"Update Failed", MB_YESNO | MB_ICONWARNING | flags);
-            g_promptOpen = false;
-            if (ans == IDYES) {
-                open_url_in_browser(hOwner, res->release_page_url);
-            }
-        }
-        free(res);
-        return;
-    }
 
     if (res->is_installer) {
         wchar_t tempDir[MAX_PATH] = L"";
@@ -881,8 +871,9 @@ void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateIns
 
         if (err == ERROR_CANCELLED) {
             daemon_log("updater: user cancelled UAC prompt for v%s; staying on current version", res->version);
+            settings_copy_str(g_autoInstallDeclinedVer, sizeof(g_autoInstallDeclinedVer), res->version);
             g_balloonNotifiedVer[0] = '\0';
-            if (!g_promptOpen) {
+            if (!auto_mode && !g_promptOpen) {
                 g_promptOpen = true;
                 MessageBoxW(hOwner,
                             L"Update cancelled. SmartTaskbar++ is still running the current version.\n\n"
@@ -892,7 +883,9 @@ void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateIns
             }
         } else {
             daemon_log("updater: ShellExecuteExW(runas) failed (error %lu)", err);
-            if (!g_promptOpen) {
+            if (auto_mode) {
+                settings_copy_str(g_autoInstallDeclinedVer, sizeof(g_autoInstallDeclinedVer), res->version);
+            } else if (!g_promptOpen) {
                 g_promptOpen = true;
                 wchar_t msg[512];
                 swprintf(msg, 512,
@@ -924,7 +917,9 @@ void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateIns
 
     DeleteFileW(res->temp_path);
     daemon_log("updater: portable self-swap failed: %ls", swapErr);
-    if (!g_promptOpen) {
+    if (auto_mode) {
+        settings_copy_str(g_autoInstallDeclinedVer, sizeof(g_autoInstallDeclinedVer), res->version);
+    } else if (!g_promptOpen) {
         g_promptOpen = true;
         wchar_t msg[640];
         swprintf(msg, 640,
@@ -938,6 +933,54 @@ void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateIns
         }
     }
     free(res);
+}
+
+void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateInstallResult *res) {
+    bool auto_mode = g_installIsAuto;
+    g_installIsAuto = false;
+    InterlockedExchange(&g_isInstalling, 0);
+    if (!res) return;
+
+    HWND hOwner = (hSettingsWnd && IsWindow(hSettingsWnd)) ? hSettingsWnd : NULL;
+    UINT flags = hOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
+
+    if (!res->download_ok) {
+        if (res->temp_path[0]) DeleteFileW(res->temp_path);
+        daemon_log("updater: install download/verify failed: %ls", res->error_msg);
+        if (auto_mode) {
+            settings_copy_str(g_autoInstallDeclinedVer, sizeof(g_autoInstallDeclinedVer), res->version);
+        } else if (!g_promptOpen) {
+            g_promptOpen = true;
+            wchar_t msg[640];
+            swprintf(msg, 640,
+                     L"Could not prepare the update. SmartTaskbar++ is still running the current version.\n\n%ls\n\n"
+                     L"Would you like to open the download page in your browser instead?",
+                     res->error_msg[0] ? res->error_msg : L"Unknown error.");
+            int ans = MessageBoxW(hOwner, msg, L"Update Failed", MB_YESNO | MB_ICONWARNING | flags);
+            g_promptOpen = false;
+            if (ans == IDYES) {
+                open_url_in_browser(hOwner, res->release_page_url);
+            }
+        }
+        free(res);
+        return;
+    }
+
+    /* If an auto-install installer finished downloading while user became busy, defer UAC */
+    if (auto_mode && res->is_installer && is_user_busy_or_fullscreen()) {
+        if (g_deferredInstall) {
+            if (g_deferredInstall->temp_path[0]) DeleteFileW(g_deferredInstall->temp_path);
+            free(g_deferredInstall);
+        }
+        g_deferredInstall = res;
+        g_pendingNeedsFlush = true;
+        daemon_refresh_update_badge();
+        daemon_log("updater: deferred auto-install UAC for v%s until user is not busy", res->version);
+        return;
+    }
+
+    execute_verified_install(hDaemonWnd, hSettingsWnd, res, auto_mode);
+    daemon_refresh_update_badge();
 }
 
 static DWORD WINAPI UpdateWorkerThread(LPVOID lpParam) {
@@ -1305,7 +1348,7 @@ static void show_update_prompt_dialog(HWND hDaemonWnd, HWND hOwner, AppSettings 
     }
 
     if (ans == IDYES) {
-        start_install_async(hDaemonWnd, res);
+        start_install_async(hDaemonWnd, res, false);
     } else if (ans == IDNO && settings) {
         settings_lock();
         settings_copy_str(settings->skipped_version, sizeof(settings->skipped_version), res->latest_version);
@@ -1324,29 +1367,76 @@ static void set_pending_update(UpdateCheckResult *res) {
         free(g_pendingUpdate);
     }
     g_pendingUpdate = res;
+    g_pendingNeedsFlush = (res != NULL);
+    daemon_refresh_update_badge();
 }
 
 static void try_notify_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings) {
-    (void)hDaemonWnd;
-    if (!g_pendingUpdate || updater_is_installing()) return;
-    if (hSettingsWnd && IsWindow(hSettingsWnd)) return;
+    if (updater_is_installing()) return;
 
-    if (settings) {
-        settings_lock();
-        bool skipped = (settings->skipped_version[0] &&
-                        _stricmp(skip_v_prefix(settings->skipped_version), g_pendingUpdate->latest_version) == 0);
-        settings_unlock();
-        if (skipped) {
-            free(g_pendingUpdate);
-            g_pendingUpdate = NULL;
-            return;
+    if (g_deferredInstall) {
+        if (!is_user_busy_or_fullscreen()) {
+            UpdateInstallResult *ready = g_deferredInstall;
+            g_deferredInstall = NULL;
+            g_pendingNeedsFlush = false;
+            daemon_log("updater: launching deferred auto-install for v%s", ready->version);
+            execute_verified_install(hDaemonWnd, hSettingsWnd, ready, true);
         }
+        return;
     }
 
+    if (!g_pendingUpdate) {
+        g_pendingNeedsFlush = false;
+        return;
+    }
+
+    bool show_notify = true;
+    bool auto_install = false;
+    bool skipped = false;
+    if (settings) {
+        settings_lock();
+        show_notify = settings->show_update_notification;
+        auto_install = settings->auto_install_updates;
+        skipped = (settings->skipped_version[0] &&
+                   _stricmp(skip_v_prefix(settings->skipped_version), g_pendingUpdate->latest_version) == 0);
+        settings_unlock();
+    }
+
+    if (skipped) {
+        free(g_pendingUpdate);
+        g_pendingUpdate = NULL;
+        g_pendingNeedsFlush = false;
+        daemon_refresh_update_badge();
+        return;
+    }
+
+    if (auto_install && _stricmp(g_autoInstallDeclinedVer, g_pendingUpdate->latest_version) != 0) {
+        if (is_user_busy_or_fullscreen()) {
+            g_pendingNeedsFlush = true;
+            return;
+        }
+        UpdateCheckResult *toInstall = g_pendingUpdate;
+        g_pendingUpdate = NULL;
+        g_pendingNeedsFlush = false;
+        daemon_log("updater: starting auto-install for v%s", toInstall->latest_version);
+        start_install_async(hDaemonWnd, toInstall, true);
+        free(toInstall);
+        return;
+    }
+
+    if (!show_notify) {
+        g_pendingNeedsFlush = false;
+        return;
+    }
+
+    if (hSettingsWnd && IsWindow(hSettingsWnd)) return;
+
     if (_stricmp(g_balloonNotifiedVer, g_pendingUpdate->latest_version) == 0) {
+        g_pendingNeedsFlush = false;
         return;
     }
     if (is_user_busy_or_fullscreen()) {
+        g_pendingNeedsFlush = true;
         return;
     }
 
@@ -1356,13 +1446,17 @@ static void try_notify_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *
     if (tray_show_update_balloon(L"SmartTaskbar++ Update Available", msg)) {
         strncpy(g_balloonNotifiedVer, g_pendingUpdate->latest_version, sizeof(g_balloonNotifiedVer) - 1);
         g_balloonNotifiedVer[sizeof(g_balloonNotifiedVer) - 1] = '\0';
+        g_pendingNeedsFlush = false;
         daemon_log("updater: showed Windows notification for v%s", g_pendingUpdate->latest_version);
     }
 }
 
 bool updater_has_unnotified_pending(void) {
-    return g_pendingUpdate != NULL &&
-           _stricmp(g_balloonNotifiedVer, g_pendingUpdate->latest_version) != 0;
+    return g_deferredInstall != NULL || (g_pendingUpdate != NULL && g_pendingNeedsFlush);
+}
+
+bool updater_has_available_update(void) {
+    return g_deferredInstall != NULL || g_pendingUpdate != NULL;
 }
 
 void updater_flush_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings) {
@@ -1377,6 +1471,8 @@ void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *s
     }
     UpdateCheckResult *res = g_pendingUpdate;
     g_pendingUpdate = NULL;
+    g_pendingNeedsFlush = false;
+    daemon_refresh_update_badge();
     HWND hOwner = (hSettingsWnd && IsWindow(hSettingsWnd)) ? hSettingsWnd : NULL;
     show_update_prompt_dialog(hDaemonWnd, hOwner, settings, res);
     free(res);
@@ -1457,11 +1553,19 @@ void updater_cleanup(void) {
     }
     if (instJoined) InterlockedExchange(&g_isInstalling, 0);
 
+    if (g_deferredInstall) {
+        if (g_deferredInstall->temp_path[0]) DeleteFileW(g_deferredInstall->temp_path);
+        free(g_deferredInstall);
+        g_deferredInstall = NULL;
+    }
     if (g_pendingUpdate) {
         free(g_pendingUpdate);
         g_pendingUpdate = NULL;
     }
     g_balloonNotifiedVer[0] = '\0';
+    g_autoInstallDeclinedVer[0] = '\0';
+    g_installIsAuto = false;
+    g_pendingNeedsFlush = false;
 }
 
 void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings, UpdateCheckResult *res) {
@@ -1530,6 +1634,8 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
             if (g_pendingUpdate) {
                 free(g_pendingUpdate);
                 g_pendingUpdate = NULL;
+                g_pendingNeedsFlush = false;
+                daemon_refresh_update_badge();
             }
             show_update_prompt_dialog(hDaemonWnd, hOwner, settings, res);
             free(res);
@@ -1543,6 +1649,8 @@ void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *sett
         if (g_pendingUpdate) {
             free(g_pendingUpdate);
             g_pendingUpdate = NULL;
+            g_pendingNeedsFlush = false;
+            daemon_refresh_update_badge();
         }
         g_promptOpen = true;
         wchar_t msg[128];

@@ -41,6 +41,7 @@ void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settin
 void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings, UpdateCheckResult *res);
 void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateInstallResult *res);
 bool updater_has_unnotified_pending(void);
+bool updater_has_available_update(void);
 void updater_flush_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings);
 void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings);
 void updater_cleanup_leftovers(void);

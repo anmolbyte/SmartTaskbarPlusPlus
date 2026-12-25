@@ -12,4 +12,5 @@ HWND settings_ui_get_hwnd(void);
 void settings_ui_refresh(void);
 void settings_ui_on_brightness_changed(const char *hardware_id, int brightness);
 void settings_ui_on_update_done(void);
+void settings_ui_refresh_update_badge(void);
 bool settings_ui_is_dialog_message(MSG *msg);

@@ -200,6 +200,9 @@ typedef struct {
     LargeScreenDetectionMode detection_mode;
     bool check_for_updates;
     bool include_prereleases;
+    bool show_update_notification;
+    bool auto_install_updates;
+    bool show_update_badge;
     UpdateFrequency update_frequency;
     char last_update_check[64];
     char skipped_version[32];

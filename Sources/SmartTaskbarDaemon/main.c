@@ -111,6 +111,11 @@ static HANDLE g_hReloadEvent = NULL;
 static HANDLE g_hWaitHandle = NULL;
 static HANDLE g_hDaemonMutex = NULL;
 
+void daemon_refresh_update_badge(void) {
+    tray_sync_icons(&g_settings);
+    settings_ui_refresh_update_badge();
+}
+
 static HWND g_hMainWnd = NULL;
 static HWINEVENTHOOK g_hHookForeground = NULL;
 static HWINEVENTHOOK g_hHookMoveSize = NULL;
