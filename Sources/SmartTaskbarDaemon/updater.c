@@ -1225,12 +1225,21 @@ bool updater_is_installing(void) {
     return InterlockedCompareExchange(&g_isInstalling, 0, 0) != 0;
 }
 
-bool updater_should_check_now(const AppSettings *settings) {
+bool updater_ms_until_next_check(const AppSettings *settings, ULONGLONG *out_ms) {
+    if (out_ms) *out_ms = 0;
     if (!settings || !settings->check_for_updates) return false;
+
+    ULONGLONG threshold_sec = 86400ULL;
+    switch (settings->update_frequency) {
+        case UPDATE_FREQ_HOUR:  threshold_sec = 3600ULL; break;
+        case UPDATE_FREQ_DAY:   threshold_sec = 86400ULL; break;
+        case UPDATE_FREQ_WEEK:  threshold_sec = 7ULL * 86400ULL; break;
+        case UPDATE_FREQ_MONTH: threshold_sec = 30ULL * 86400ULL; break;
+    }
 
     FILETIME ft_last;
     if (!settings_parse_iso_to_filetime_utc(settings->last_update_check, &ft_last)) {
-        return true;
+        return true; /* Never checked / invalid timestamp -> due immediately */
     }
 
     FILETIME ft_now;
@@ -1242,17 +1251,27 @@ bool updater_should_check_now(const AppSettings *settings) {
     u_now.LowPart = ft_now.dwLowDateTime;
     u_now.HighPart = ft_now.dwHighDateTime;
 
-    if (u_now.QuadPart <= u_last.QuadPart) return false;
-    ULONGLONG diff_sec = (u_now.QuadPart - u_last.QuadPart) / 10000000ULL;
-
-    ULONGLONG threshold_sec = 86400ULL;
-    switch (settings->update_frequency) {
-        case UPDATE_FREQ_HOUR:  threshold_sec = 3600ULL; break;
-        case UPDATE_FREQ_DAY:   threshold_sec = 86400ULL; break;
-        case UPDATE_FREQ_WEEK:  threshold_sec = 7ULL * 86400ULL; break;
-        case UPDATE_FREQ_MONTH: threshold_sec = 30ULL * 86400ULL; break;
+    ULONGLONG threshold_100ns = threshold_sec * 10000000ULL;
+    if (u_now.QuadPart < u_last.QuadPart) {
+        /* Clock moved backwards: wait one normal interval instead of getting stuck */
+        if (out_ms) *out_ms = threshold_sec * 1000ULL;
+        return true;
     }
-    return diff_sec >= threshold_sec;
+
+    ULONGLONG elapsed_100ns = u_now.QuadPart - u_last.QuadPart;
+    if (elapsed_100ns >= threshold_100ns) {
+        return true; /* Overdue -> check immediately */
+    }
+
+    ULONGLONG rem_ms = (threshold_100ns - elapsed_100ns + 9999ULL) / 10000ULL;
+    if (rem_ms < 1000ULL) rem_ms = 1000ULL;
+    if (out_ms) *out_ms = rem_ms;
+    return true;
+}
+
+bool updater_should_check_now(const AppSettings *settings) {
+    ULONGLONG wait_ms = 0;
+    return updater_ms_until_next_check(settings, &wait_ms) && wait_ms == 0;
 }
 
 void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settings) {

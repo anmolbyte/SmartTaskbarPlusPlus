@@ -565,7 +565,17 @@ static void run_engine_tick_locked(void) {
     taskbar_engine_tick(&g_tickSnap);
 }
 
-static bool should_check_updates_locked(void) {
+static void sync_update_timer(HWND hwnd, bool allow_immediate) {
+    if (g_cleanedUp || !hwnd || !IsWindow(hwnd)) return;
+
+    const ULONGLONG MAX_TIMER_MS = 24ULL * 86400ULL * 1000ULL; /* Under USER_TIMER_MAXIMUM (~24.85 days) */
+    const UINT RETRY_BACKOFF_MS = 600000U; /* 10 min retry if check failed / overdue */
+
+    if (g_sessionLocked || g_systemSuspended || updater_is_checking()) {
+        KillTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER);
+        return;
+    }
+
     settings_lock();
     g_tickSnap.check_for_updates = g_settings.check_for_updates;
     g_tickSnap.update_frequency = g_settings.update_frequency;
@@ -573,7 +583,24 @@ static bool should_check_updates_locked(void) {
                       g_settings.last_update_check);
     settings_unlock();
 
-    return updater_should_check_now(&g_tickSnap);
+    ULONGLONG wait_ms = 0;
+    if (!updater_ms_until_next_check(&g_tickSnap, &wait_ms)) {
+        KillTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER);
+        return;
+    }
+
+    if (wait_ms == 0) {
+        KillTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER);
+        if (allow_immediate) {
+            updater_check_async(hwnd, false, &g_settings);
+        } else {
+            SetTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER, RETRY_BACKOFF_MS, NULL);
+        }
+        return;
+    }
+
+    if (wait_ms > MAX_TIMER_MS) wait_ms = MAX_TIMER_MS;
+    SetTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER, (UINT)wait_ms, NULL);
 }
 
 static void reapply_color_effect_if_enabled(void) {
@@ -741,7 +768,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     switch (uMsg) {
         case WM_CREATE:
             SetTimer(hwnd, IDT_UPDATE_STARTUP_TIMER, 5000, NULL);
-            SetTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER, 600000, NULL);
             return 0;
 
         case WM_TIMER:
@@ -751,18 +777,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 sync_engine_timer(hwnd);
             } else if (wParam == IDT_UPDATE_STARTUP_TIMER) {
                 KillTimer(hwnd, IDT_UPDATE_STARTUP_TIMER);
-                if (should_check_updates_locked()) {
-                    updater_check_async(hwnd, false, &g_settings);
-                }
+                sync_update_timer(hwnd, true);
             } else if (wParam == IDT_UPDATE_PERIODIC_TIMER) {
-                if (updater_has_unnotified_pending()) {
-                    updater_flush_pending(hwnd, settings_ui_get_hwnd(), &g_settings);
-                    if (!updater_has_unnotified_pending()) {
-                        KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
-                    }
-                } else if (should_check_updates_locked()) {
-                    updater_check_async(hwnd, false, &g_settings);
-                }
+                KillTimer(hwnd, IDT_UPDATE_PERIODIC_TIMER);
+                sync_update_timer(hwnd, true);
             } else if (wParam == IDT_UPDATE_PENDING_TIMER) {
                 updater_flush_pending(hwnd, settings_ui_get_hwnd(), &g_settings);
                 if (!updater_has_unnotified_pending()) {
@@ -836,6 +854,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             taskbar_engine_on_shell_event();
             sync_engine_timer(hwnd);
             sync_automation_timer(hwnd);
+            sync_update_timer(hwnd, false);
             tray_sync_icons(&g_settings);
             return 0;
 
@@ -846,6 +865,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 KillTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER);
                 sync_engine_timer(hwnd);
                 sync_automation_timer(hwnd);
+                sync_update_timer(hwnd, false);
             } else if (wParam == WTS_SESSION_UNLOCK) {
                 g_sessionLocked = false;
                 taskbar_engine_invalidate_cache();
@@ -866,6 +886,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 reset_schedule_cursor();
                 sync_engine_timer(hwnd);
                 sync_automation_timer(hwnd);
+                sync_update_timer(hwnd, true);
                 if (updater_has_unnotified_pending()) {
                     updater_flush_pending(hwnd, settings_ui_get_hwnd(), &g_settings);
                     if (!updater_has_unnotified_pending()) KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
@@ -881,6 +902,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 KillTimer(hwnd, IDT_DISPLAY_REFRESH_TIMER);
                 sync_engine_timer(hwnd);
                 sync_automation_timer(hwnd);
+                sync_update_timer(hwnd, false);
             } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
                 bool needRefresh = (g_systemSuspended || g_pendingMonitorRefresh);
                 g_systemSuspended = false;
@@ -906,6 +928,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 reset_schedule_cursor();
                 sync_engine_timer(hwnd);
                 sync_automation_timer(hwnd);
+                sync_update_timer(hwnd, true);
             }
             return TRUE;
 
@@ -949,6 +972,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             } else {
                 KillTimer(hwnd, IDT_UPDATE_PENDING_TIMER);
             }
+            sync_update_timer(hwnd, false);
             return 0;
 
         case WM_APP_UPDATE_BALLOON_CLICK:
@@ -1011,6 +1035,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             reset_schedule_cursor();
             sync_engine_timer(hwnd);
             sync_automation_timer(hwnd);
+            sync_update_timer(hwnd, false);
             return 0;
         }
 
@@ -1024,6 +1049,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 taskbar_engine_invalidate_cache();
                 sync_engine_timer(hwnd);
             }
+            return 0;
+
+        case WM_TIMECHANGE:
+            if (g_cleanedUp) return 0;
+            sync_update_timer(hwnd, true);
             return 0;
 
         case WM_DISPLAYCHANGE:

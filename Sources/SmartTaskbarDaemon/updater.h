@@ -37,6 +37,7 @@ bool updater_is_installed_mode(void);
 bool updater_select_asset(const char *const *asset_names, size_t count, bool installed_mode,
                           int *out_index, bool *out_is_installer);
 bool updater_should_check_now(const AppSettings *settings);
+bool updater_ms_until_next_check(const AppSettings *settings, ULONGLONG *out_ms);
 void updater_check_async(HWND hDaemonWnd, bool manual_check, AppSettings *settings);
 void updater_handle_result(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings, UpdateCheckResult *res);
 void updater_handle_install_result(HWND hDaemonWnd, HWND hSettingsWnd, UpdateInstallResult *res);

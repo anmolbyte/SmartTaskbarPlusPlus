@@ -5168,6 +5168,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 if (g_hUpdShowNotify) EnableWindow(g_hUpdShowNotify, chk ? TRUE : FALSE);
                 if (g_hUpdAutoInstall) EnableWindow(g_hUpdAutoInstall, chk ? TRUE : FALSE);
                 settings_save_locked_snapshot();
+                if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
                 return 0;
             }
             if (id == IDC_UPD_SHOW_NOTIFY && code == BN_CLICKED) {
@@ -5211,6 +5212,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     g_settings->update_frequency = (UpdateFrequency)sel;
                     settings_unlock();
                     settings_save_locked_snapshot();
+                    if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
                 }
                 return 0;
             }

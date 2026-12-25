@@ -543,6 +543,25 @@ int test_updater_semver(void) {
     ASSERT_TRUE(updater_select_asset(setup_only, 1, false, &idx, &is_inst));
     ASSERT_TRUE(idx == 0 && is_inst == true);
 
+    /* Next-check deadline computation */
+    AppSettings us;
+    settings_get_default(&us);
+    ULONGLONG wait_ms = 999999ULL;
+    us.check_for_updates = false;
+    ASSERT_TRUE(!updater_ms_until_next_check(&us, &wait_ms));
+    ASSERT_TRUE(wait_ms == 0);
+
+    us.check_for_updates = true;
+    us.update_frequency = UPDATE_FREQ_DAY;
+    settings_copy_str(us.last_update_check, sizeof(us.last_update_check), "0001-01-01T00:00:00");
+    ASSERT_TRUE(updater_ms_until_next_check(&us, &wait_ms) && wait_ms == 0);
+    ASSERT_TRUE(updater_should_check_now(&us));
+
+    settings_format_now_utc_iso(us.last_update_check, sizeof(us.last_update_check));
+    ASSERT_TRUE(updater_ms_until_next_check(&us, &wait_ms));
+    ASSERT_TRUE(wait_ms > 23ULL * 3600ULL * 1000ULL && wait_ms <= 24ULL * 3600ULL * 1000ULL);
+    ASSERT_TRUE(!updater_should_check_now(&us));
+
     printf("  -> PASS\n");
     return 0;
 }
