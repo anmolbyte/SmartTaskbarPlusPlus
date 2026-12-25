@@ -475,6 +475,17 @@ int test_updater_semver(void) {
     ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-beta.1", "2.3.5", true));
     ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-beta.2", "2.4.0-beta.1", true));
     ASSERT_TRUE(!updater_is_newer_version_ex("v2.4.0-beta.1", "2.4.0-beta.2", true));
+    ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-beta.10", "2.4.0-beta.9", true));
+    ASSERT_TRUE(!updater_is_newer_version_ex("v2.4.0-beta.9", "2.4.0-beta.10", true));
+    ASSERT_TRUE(!updater_is_newer_version_ex("v2.4.0-beta.10", "2.4.0-beta.10", true));
+    ASSERT_TRUE(!updater_is_newer_version_ex("v2.4.0-beta.02", "2.4.0-beta.2", true));
+    ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-beta.9.1", "2.4.0-beta.9", true));
+    ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-rc.1", "2.4.0-beta.10", true));
+    ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-alpha.1", "2.4.0-alpha", true));
+    ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-alpha", "2.4.0-1", true));
+    ASSERT_TRUE(!updater_is_newer_version_ex("v2.4.0-1", "2.4.0-alpha", true));
+    ASSERT_TRUE(updater_is_newer_version_ex("v2.4.0-beta.10+build.1", "2.4.0-beta.9+build.99", true));
+    ASSERT_TRUE(!updater_is_newer_version_ex("v2.4.0-beta.10+build.2", "2.4.0-beta.10+build.1", true));
     ASSERT_TRUE(updater_is_newer_version("v2.3.5", "2.3.5-rc1"));
     ASSERT_TRUE(!updater_is_newer_version("", "2.3.5"));
     ASSERT_TRUE(!updater_is_newer_version("invalid", "2.3.5"));

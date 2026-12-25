@@ -1,3 +1,4 @@
+- Fixed prerelease version comparison to follow SemVer 2.0.0 numeric dot-separated rules (e.g., `v2.4.0-beta.10` is now properly recognized as newer than `v2.4.0-beta.9`)
 - Added in-place updates: installed builds download `Setup.exe` over strict HTTPS from GitHub, verify the PE header and SHA-256 digest (`asset.digest`), and run a silent upgrade that automatically relaunches as the original (non-elevated) user into the tray
 - Deferred UAC prompts for automatic updates: background checks never pop UAC unexpectedly — users are notified only when not busy/fullscreen, and UAC only runs after explicit confirmation
 - Added atomic rename-swap self-updating with automatic rollback for portable builds

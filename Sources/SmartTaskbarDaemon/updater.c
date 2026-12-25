@@ -90,6 +90,69 @@ static bool parse_semver_ex(const char *ver, int parts[4], bool *out_prerelease)
     return (*p == '\0' || *p == '+');
 }
 
+static bool is_all_digits_range(const char *s, size_t len) {
+    if (len == 0) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+/* SemVer 2.0.0 §11.4 prerelease comparison: returns <0, 0, or >0. */
+static int compare_prerelease(const char *a, const char *b) {
+    const char *pa = a;
+    const char *pb = b;
+    while (pa && pb) {
+        const char *ea = pa;
+        while (*ea && *ea != '.' && *ea != '+') ea++;
+        const char *eb = pb;
+        while (*eb && *eb != '.' && *eb != '+') eb++;
+
+        size_t la = (size_t)(ea - pa);
+        size_t lb = (size_t)(eb - pb);
+
+        bool a_end = (la == 0);
+        bool b_end = (lb == 0);
+        if (a_end || b_end) {
+            if (a_end && b_end) return 0;
+            return a_end ? -1 : 1;
+        }
+
+        bool na = is_all_digits_range(pa, la);
+        bool nb = is_all_digits_range(pb, lb);
+
+        if (na && nb) {
+            /* Strip leading zeros and compare numerically without overflow */
+            const char *da = pa;
+            const char *db = pb;
+            while (da < ea && *da == '0') da++;
+            while (db < eb && *db == '0') db++;
+            size_t zda = (size_t)(ea - da);
+            size_t zdb = (size_t)(eb - db);
+            if (zda != zdb) return (zda < zdb) ? -1 : 1;
+            int cmp = (zda > 0) ? memcmp(da, db, zda) : 0;
+            if (cmp != 0) return cmp;
+        } else if (na != nb) {
+            /* Numeric identifiers always have lower precedence than non-numeric */
+            return na ? -1 : 1;
+        } else {
+            size_t m = (la < lb) ? la : lb;
+            for (size_t i = 0; i < m; i++) {
+                int ca = tolower((unsigned char)pa[i]);
+                int cb = tolower((unsigned char)pb[i]);
+                if (ca != cb) return (ca < cb) ? -1 : 1;
+            }
+            if (la != lb) return (la < lb) ? -1 : 1;
+        }
+
+        pa = (*ea == '.') ? (ea + 1) : NULL;
+        pb = (*eb == '.') ? (eb + 1) : NULL;
+    }
+
+    if (pa == NULL && pb == NULL) return 0;
+    return (pa == NULL) ? -1 : 1;
+}
+
 bool updater_is_newer_version_ex(const char *latest, const char *current, bool allow_prerelease) {
     int lp[4], cp[4];
     bool l_pre = false, c_pre = false;
@@ -104,7 +167,7 @@ bool updater_is_newer_version_ex(const char *latest, const char *current, bool a
     if (l_pre && c_pre) {
         const char *ls = strchr(latest, '-');
         const char *cs = strchr(current, '-');
-        if (ls && cs) return _stricmp(ls, cs) > 0;
+        if (ls && cs) return compare_prerelease(ls + 1, cs + 1) > 0;
     }
     return false;
 }
