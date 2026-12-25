@@ -1,3 +1,5 @@
+- Renamed "Toggle Screen Inversion" to "Toggle Color Effects" and added a side-by-side color effect picker (`Last Activated`, built-in effects, and custom matrices) for both global and per-icon click actions
+- Applied *Refactoring UI* refinements to the Icon Tab: muted helper/sub-label contrast, borderless shaded cards with aligned checkbox backgrounds, an empty-state card with an embedded `+ Add Tray Icon` button, and owner-drawn live color swatches next to `#RRGGBB` hex labels
 - Added a "Hide icon when display is hidden" option per tray icon (enabled by default) that hides monitor metric icons when their display is offline or returns no live reading, instead of displaying `--`
 - Switched configured tray icons to stable per-icon `uID` slots so hiding an offline icon never shifts or swaps another icon's identity
 - Fixed stretched text tray icons by using uniform reference-capped scaling (measured against `8`), tighter tracking for 3+ character values like `100`, and a 1px margin

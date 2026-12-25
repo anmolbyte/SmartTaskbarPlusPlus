@@ -254,6 +254,8 @@ void settings_get_default(AppSettings *settings) {
     settings->tray_icon_count = 0;
     settings->click_action = CLICK_ACTION_TOGGLE_INVERSION;
     settings->right_click_action = CLICK_ACTION_OPEN_MENU;
+    settings->click_effect[0] = '\0';
+    settings->right_click_effect[0] = '\0';
     settings->detection_mode = SCREEN_DETECTION_PRIMARY;
     settings->check_for_updates = true;
     settings->include_prereleases = false;
@@ -656,12 +658,16 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *settings, bo
             ti->hide_when_display_hidden = json_get_bool_member(item, "HideWhenDisplayHidden", true);
             ti->click_action = parse_icon_click_action(json_object_get(item, "ClickAction"));
             ti->right_click_action = parse_icon_click_action(json_object_get(item, "RightClickAction"));
+            safe_copy_str(ti->click_effect, sizeof(ti->click_effect), json_get_string_member(item, "ClickEffect", ""));
+            safe_copy_str(ti->right_click_effect, sizeof(ti->right_click_effect), json_get_string_member(item, "RightClickEffect", ""));
         }
     }
 
     /* ClickAction (Left Click) & RightClickAction (Right Click) */
     settings->click_action = parse_click_action(json_object_get(root, "ClickAction"), CLICK_ACTION_TOGGLE_INVERSION);
     settings->right_click_action = parse_click_action(json_object_get(root, "RightClickAction"), CLICK_ACTION_OPEN_MENU);
+    safe_copy_str(settings->click_effect, sizeof(settings->click_effect), json_get_string_member(root, "ClickEffect", ""));
+    safe_copy_str(settings->right_click_effect, sizeof(settings->right_click_effect), json_get_string_member(root, "RightClickEffect", ""));
 
     /* LargeScreenDetectionMode */
     JsonValue *v_det = json_object_get(root, "LargeScreenDetectionMode");
@@ -1090,6 +1096,8 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
         tok = tok && json_set_owned(obj, "HideWhenDisplayHidden", json_new_bool(ti->hide_when_display_hidden));
         tok = tok && json_set_owned(obj, "ClickAction", json_new_string(icon_click_action_to_str(ti->click_action)));
         tok = tok && json_set_owned(obj, "RightClickAction", json_new_string(icon_click_action_to_str(ti->right_click_action)));
+        tok = tok && json_set_owned(obj, "ClickEffect", json_new_string(ti->click_effect));
+        tok = tok && json_set_owned(obj, "RightClickEffect", json_new_string(ti->right_click_effect));
         if (!tok || !json_append_owned(arr_ti, obj)) {
             if (!tok) json_free(obj);
             json_free(arr_ti);
@@ -1126,6 +1134,8 @@ static JsonValue *settings_build_json(const AppSettings *settings, JsonValue *ex
 
     ok = ok && json_set_owned(root, "ClickAction", json_new_string(click_action_to_str(settings->click_action)));
     ok = ok && json_set_owned(root, "RightClickAction", json_new_string(click_action_to_str(settings->right_click_action)));
+    ok = ok && json_set_owned(root, "ClickEffect", json_new_string(settings->click_effect));
+    ok = ok && json_set_owned(root, "RightClickEffect", json_new_string(settings->right_click_effect));
     ok = ok && json_set_owned(root, "LargeScreenDetectionMode",
                               json_new_string(settings->detection_mode == SCREEN_DETECTION_ANY ? "AnyMonitor" : "PrimaryOnly"));
     ok = ok && json_set_owned(root, "CheckForUpdates", json_new_bool(settings->check_for_updates));

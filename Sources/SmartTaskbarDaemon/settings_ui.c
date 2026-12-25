@@ -65,6 +65,8 @@ void daemon_log(const char *fmt, ...);
 #define IDC_GEN_FILTER_REMOVE     1017
 #define IDC_GEN_FILTER_BROWSE     1018
 #define IDC_GEN_FILTER_PICK       1019
+#define IDC_GEN_CLICK_EFFECT_COMBO 1020
+#define IDC_GEN_RIGHT_CLICK_EFFECT_COMBO 1021
 
 #define IDC_CLR_ENABLE           2001
 #define IDC_CLR_THEME_LIST       2002
@@ -114,6 +116,7 @@ void daemon_log(const char *fmt, ...);
 
 /* Icon Tab */
 #define IDC_ICON_ADD             9001
+#define IDC_ICON_MUTED_LABEL     9002
 #define IDC_ICON_METRIC_BASE     9010
 #define IDC_ICON_MON_BASE        9030
 #define IDC_ICON_COLOR_BASE      9050
@@ -122,6 +125,8 @@ void daemon_log(const char *fmt, ...);
 #define IDC_ICON_HIDE_BASE       9110
 #define IDC_ICON_LCLICK_BASE     9130
 #define IDC_ICON_RCLICK_BASE     9150
+#define IDC_ICON_LEFFECT_BASE    9170
+#define IDC_ICON_REFFECT_BASE    9190
 
 #define IDC_BRI_UNIT_COMBO       3001
 #define IDC_BRI_ADD_HOTKEY       3002
@@ -370,6 +375,8 @@ static HWND g_hGenFilterBrowseBtn = NULL;
 static HWND g_hGenFilterPickBtn = NULL;
 static HWND g_hClickCombo = NULL;
 static HWND g_hRightClickCombo = NULL;
+static HWND g_hClickEffectCombo = NULL;
+static HWND g_hRightClickEffectCombo = NULL;
 static HWND g_hThreshLabel = NULL;
 static HWND g_hThreshDetectedLabel = NULL;
 static int  g_threshStatusKind = 0; /* 0=disabled/neutral, 1=active keep shown, 2=unknown/0" */
@@ -1036,6 +1043,8 @@ static void destroy_all_page_children(void) {
     g_hGenFilterPickBtn = NULL;
     g_hClickCombo = NULL;
     g_hRightClickCombo = NULL;
+    g_hClickEffectCombo = NULL;
+    g_hRightClickEffectCombo = NULL;
     g_hThreshLabel = NULL;
     g_hThreshDetectedLabel = NULL;
     g_threshStatusKind = 0;
@@ -1224,7 +1233,7 @@ typedef struct {
 
 static const ClickActionItem g_clickActionItems[] = {
     { CLICK_ACTION_OPEN_MENU,        L"Open Menu" },
-    { CLICK_ACTION_TOGGLE_INVERSION, L"Toggle Screen Inversion" },
+    { CLICK_ACTION_TOGGLE_INVERSION, L"Toggle Color Effects" },
     { CLICK_ACTION_TOGGLE_AUTO_MODE, L"Toggle Auto-Hide Mode" },
     { CLICK_ACTION_SET_SHOW_MODE,    L"Show Taskbar (Always Visible)" },
     { CLICK_ACTION_SET_HIDE_MODE,    L"Hide Taskbar (Always Hidden)" },
@@ -1279,6 +1288,48 @@ static int get_icon_click_combo_action(HWND hCombo) {
     int n = (int)(sizeof(g_clickActionItems) / sizeof(g_clickActionItems[0]));
     if (sel >= 1 && sel <= n) return (int)g_clickActionItems[sel - 1].action;
     return TRAY_CLICK_USE_GLOBAL;
+}
+
+static void populate_color_effect_combo(HWND hCombo, const AppSettings *ps, const char *selected) {
+    if (!hCombo || !ps) return;
+    SendMessageW(hCombo, CB_RESETCONTENT, 0, 0);
+    SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)L"Last Activated");
+    int sel = 0;
+    int builtinCount = mag_get_builtin_count();
+    for (int i = 0; i < builtinCount; i++) {
+        const char *bname = mag_get_builtin_name(i);
+        wchar_t tw[64];
+        utf8_to_wide(bname, tw, 64);
+        SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)tw);
+        if (selected && selected[0] && _stricmp(selected, bname) == 0) {
+            sel = i + 1;
+        }
+    }
+    for (int i = 0; i < ps->custom_matrix_count && i < MAX_CUSTOM_MATRICES; i++) {
+        wchar_t cw[64], itemW[96];
+        utf8_to_wide(ps->custom_matrices[i].name, cw, 64);
+        swprintf(itemW, 96, L"[Custom] %ls", cw);
+        SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)itemW);
+        if (selected && selected[0] && _stricmp(selected, ps->custom_matrices[i].name) == 0) {
+            sel = builtinCount + i + 1;
+        }
+    }
+    SendMessageW(hCombo, CB_SETCURSEL, (WPARAM)sel, 0);
+}
+
+static void get_color_effect_combo_value(HWND hCombo, const AppSettings *ps, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+    if (!hCombo || !ps) return;
+    int sel = (int)SendMessageW(hCombo, CB_GETCURSEL, 0, 0);
+    if (sel <= 0) return;
+    int idx = sel - 1;
+    int builtinCount = mag_get_builtin_count();
+    if (idx < builtinCount) {
+        settings_copy_str(out, out_len, mag_get_builtin_name(idx));
+    } else if (idx - builtinCount < ps->custom_matrix_count && idx - builtinCount < MAX_CUSTOM_MATRICES) {
+        settings_copy_str(out, out_len, ps->custom_matrices[idx - builtinCount].name);
+    }
 }
 
 static void build_general_page(int pageW) {
@@ -3206,31 +3257,73 @@ static void build_icon_page(int pageW) {
     make_label(g_hPageWnd, L"Icon Click Behavior", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(30, g_dpi);
 
+    int gActW = ui_dip(250, g_dpi);
+    int gFxX = padX + gActW + ui_dip(10, g_dpi);
+    int gFxW = ui_dip(260, g_dpi);
+    if (colW < gActW + ui_dip(10, g_dpi) + gFxW) {
+        gActW = (colW - ui_dip(10, g_dpi)) / 2;
+        gFxX = padX + gActW + ui_dip(10, g_dpi);
+        gFxW = colW - gActW - ui_dip(10, g_dpi);
+    }
+
     make_label(g_hPageWnd, L"Left Click:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
     y += ui_dip(22, g_dpi);
-    g_hClickCombo = make_combo(g_hPageWnd, padX, y, ui_dip(360, g_dpi), ui_dip(200, g_dpi),
+    g_hClickCombo = make_combo(g_hPageWnd, padX, y, gActW, ui_dip(200, g_dpi),
                                IDC_GEN_CLICK_COMBO, g_fRegular, WS_VSCROLL);
     populate_click_combo(g_hClickCombo, ps->click_action);
+    if (ps->click_action == CLICK_ACTION_TOGGLE_INVERSION) {
+        g_hClickEffectCombo = make_combo(g_hPageWnd, gFxX, y, gFxW, ui_dip(240, g_dpi),
+                                         IDC_GEN_CLICK_EFFECT_COMBO, g_fRegular, WS_VSCROLL);
+        populate_color_effect_combo(g_hClickEffectCombo, ps, ps->click_effect);
+    }
     y += ui_dip(34, g_dpi);
 
     make_label(g_hPageWnd, L"Right Click:", padX, y, ui_dip(200, g_dpi), ui_dip(20, g_dpi), g_fRegular, 0, 0);
     y += ui_dip(22, g_dpi);
-    g_hRightClickCombo = make_combo(g_hPageWnd, padX, y, ui_dip(360, g_dpi), ui_dip(200, g_dpi),
+    g_hRightClickCombo = make_combo(g_hPageWnd, padX, y, gActW, ui_dip(200, g_dpi),
                                     IDC_GEN_RIGHT_CLICK_COMBO, g_fRegular, WS_VSCROLL);
     populate_click_combo(g_hRightClickCombo, ps->right_click_action);
+    if (ps->right_click_action == CLICK_ACTION_TOGGLE_INVERSION) {
+        g_hRightClickEffectCombo = make_combo(g_hPageWnd, gFxX, y, gFxW, ui_dip(240, g_dpi),
+                                              IDC_GEN_RIGHT_CLICK_EFFECT_COMBO, g_fRegular, WS_VSCROLL);
+        populate_color_effect_combo(g_hRightClickEffectCombo, ps, ps->right_click_effect);
+    }
     y += ui_dip(42, g_dpi);
 
     make_label(g_hPageWnd, L"Tray Icons & Live DDC Metrics", padX, y, colW, ui_dip(26, g_dpi), g_fHeader, 0, 0);
     y += ui_dip(28, g_dpi);
     make_label(g_hPageWnd,
                L"By default, SmartTaskbar++ shows a single basic icon. Add entries to display live metrics for multiple monitors (like ClickMonitorDDC).",
-               padX, y, colW, ui_dip(32, g_dpi), g_fSmall, 0, 0);
-    y += ui_dip(36, g_dpi);
+               padX, y, colW, ui_dip(32, g_dpi), g_fSmall, IDC_ICON_MUTED_LABEL, 0);
+    y += ui_dip(38, g_dpi);
 
     if (ps->tray_icon_count == 0) {
-        make_label(g_hPageWnd, L"Using default single SmartTaskbar++ tray icon. Click '+ Add Tray Icon' below to customize.",
-                   padX, y, colW, ui_dip(24, g_dpi), g_fSmall, 0, 0);
-        y += ui_dip(32, g_dpi);
+        int eCardW = ui_dip(600, g_dpi);
+        if (colW > eCardW) eCardW = colW;
+        if (eCardW > pageW - padX * 2) eCardW = pageW - padX * 2;
+        int eCardH = ui_dip(116, g_dpi);
+        int ePad = ui_dip(18, g_dpi);
+        if (g_cardRects && g_cardRectCount < MAX_SHORTCUT_RULES + MAX_KNOWN_MONITORS + MAX_SOLAR_SCHEDULE_RULES + MAX_TRAY_ICONS) {
+            RECT rcE;
+            rcE.left = padX;
+            rcE.top = y;
+            rcE.right = padX + eCardW;
+            rcE.bottom = y + eCardH;
+            g_cardRects[g_cardRectCount].card_rect = rcE;
+            g_cardRects[g_cardRectCount].shaded = false;
+            g_cardRectCount++;
+        }
+        make_label(g_hPageWnd, L"No custom tray icons yet",
+                   padX + ePad, y + ui_dip(16, g_dpi), eCardW - ePad * 2, ui_dip(22, g_dpi), g_fBold, 0, 0);
+        make_label(g_hPageWnd,
+                   L"Add an icon to monitor brightness, contrast, volume, or color temperature for any display right in your taskbar tray.",
+                   padX + ePad, y + ui_dip(40, g_dpi), eCardW - ePad * 2, ui_dip(30, g_dpi), g_fSmall, IDC_ICON_MUTED_LABEL, 0);
+        HWND hAddEmpty = CreateWindowExW(0, L"BUTTON", L"+ Add Tray Icon",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                         padX + ePad, y + ui_dip(74, g_dpi), ui_dip(150, g_dpi), ui_dip(28, g_dpi),
+                                         g_hPageWnd, (HMENU)IDC_ICON_ADD, g_hInstance, NULL);
+        SendMessageW(hAddEmpty, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+        y += eCardH + ui_dip(16, g_dpi);
     } else {
         KnownMonitorView known[MAX_KNOWN_MONITORS];
         int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
@@ -3238,12 +3331,16 @@ static void build_icon_page(int pageW) {
         int iCardW = ui_dip(600, g_dpi);
         if (colW > iCardW) iCardW = colW;
         if (iCardW > pageW - padX * 2) iCardW = pageW - padX * 2;
-        int iCardH = ui_dip(158, g_dpi);
+        int iCardH = ui_dip(202, g_dpi);
         int innerPad = ui_dip(12, g_dpi);
         int innerW = iCardW - innerPad * 2;
-        int colGap = ui_dip(16, g_dpi);
-        int halfW = (innerW - colGap) / 2;
-        if (halfW < ui_dip(120, g_dpi)) halfW = ui_dip(120, g_dpi);
+        int rowGap = ui_dip(8, g_dpi);
+        int actW = ui_dip(230, g_dpi);
+        int fxW = ui_dip(240, g_dpi);
+        if (innerW < actW + rowGap + fxW) {
+            actW = (innerW - rowGap) / 2;
+            fxW = innerW - actW - rowGap;
+        }
 
         for (int i = 0; i < ps->tray_icon_count && i < MAX_TRAY_ICONS; i++) {
             const TrayIconConfig *ti = &ps->tray_icons[i];
@@ -3263,7 +3360,9 @@ static void build_icon_page(int pageW) {
             int r2Y = y + ui_dip(42, g_dpi);
             int r3LabelY = y + ui_dip(76, g_dpi);
             int r3Y = y + ui_dip(94, g_dpi);
-            int r4Y = y + ui_dip(126, g_dpi);
+            int r4LabelY = y + ui_dip(124, g_dpi);
+            int r4Y = y + ui_dip(142, g_dpi);
+            int r5Y = y + ui_dip(172, g_dpi);
 
             HWND hMetric = make_combo(g_hPageWnd, leftX, r1Y, ui_dip(150, g_dpi), ui_dip(160, g_dpi),
                                       (UINT)(IDC_ICON_METRIC_BASE + i), g_fSmall, WS_VSCROLL);
@@ -3296,16 +3395,16 @@ static void build_icon_page(int pageW) {
             SendMessageW(hDel, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
 
             wchar_t colLabel[32];
-            swprintf(colLabel, 32, L"Color #%02X%02X%02X",
+            swprintf(colLabel, 32, L"#%02X%02X%02X",
                      GetRValue(ti->text_color), GetGValue(ti->text_color), GetBValue(ti->text_color));
             HWND hCol = CreateWindowExW(0, L"BUTTON", colLabel,
-                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                        leftX, r2Y, ui_dip(128, g_dpi), ui_dip(24, g_dpi),
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                        leftX, r2Y, ui_dip(116, g_dpi), ui_dip(24, g_dpi),
                                         g_hPageWnd, (HMENU)(UINT_PTR)(IDC_ICON_COLOR_BASE + i), g_hInstance, NULL);
             SendMessageW(hCol, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
 
-            make_label(g_hPageWnd, L"Font:", leftX + ui_dip(140, g_dpi), r2Y + ui_dip(3, g_dpi), ui_dip(36, g_dpi), ui_dip(18, g_dpi), g_fSmall, 0, 0);
-            HWND hFont = make_combo(g_hPageWnd, leftX + ui_dip(180, g_dpi), r2Y, ui_dip(170, g_dpi), ui_dip(160, g_dpi),
+            make_label(g_hPageWnd, L"Font:", leftX + ui_dip(128, g_dpi), r2Y + ui_dip(3, g_dpi), ui_dip(36, g_dpi), ui_dip(18, g_dpi), g_fSmall, IDC_ICON_MUTED_LABEL, 0);
+            HWND hFont = make_combo(g_hPageWnd, leftX + ui_dip(168, g_dpi), r2Y, ui_dip(170, g_dpi), ui_dip(160, g_dpi),
                                     (UINT)(IDC_ICON_FONT_BASE + i), g_fSmall, WS_VSCROLL);
             int selFont = 0;
             wchar_t curFontW[32] = L"Segoe UI";
@@ -3316,22 +3415,31 @@ static void build_icon_page(int pageW) {
             }
             SendMessageW(hFont, CB_SETCURSEL, (WPARAM)selFont, 0);
 
-            make_label(g_hPageWnd, L"Left Click", leftX, r3LabelY, halfW, ui_dip(16, g_dpi), g_fSmall, 0, 0);
-            HWND hLClick = make_combo(g_hPageWnd, leftX, r3Y, halfW, ui_dip(180, g_dpi),
+            make_label(g_hPageWnd, L"Left Click", leftX, r3LabelY, innerW, ui_dip(16, g_dpi), g_fSmall, IDC_ICON_MUTED_LABEL, 0);
+            HWND hLClick = make_combo(g_hPageWnd, leftX, r3Y, actW, ui_dip(180, g_dpi),
                                       (UINT)(IDC_ICON_LCLICK_BASE + i), g_fSmall, WS_VSCROLL);
             populate_icon_click_combo(hLClick, ti->click_action);
+            if (ti->click_action == (int)CLICK_ACTION_TOGGLE_INVERSION) {
+                HWND hLEff = make_combo(g_hPageWnd, leftX + actW + rowGap, r3Y, fxW, ui_dip(220, g_dpi),
+                                        (UINT)(IDC_ICON_LEFFECT_BASE + i), g_fSmall, WS_VSCROLL);
+                populate_color_effect_combo(hLEff, ps, ti->click_effect);
+            }
 
-            int rightX = leftX + halfW + colGap;
-            make_label(g_hPageWnd, L"Right Click", rightX, r3LabelY, halfW, ui_dip(16, g_dpi), g_fSmall, 0, 0);
-            HWND hRClick = make_combo(g_hPageWnd, rightX, r3Y, halfW, ui_dip(180, g_dpi),
+            make_label(g_hPageWnd, L"Right Click", leftX, r4LabelY, innerW, ui_dip(16, g_dpi), g_fSmall, IDC_ICON_MUTED_LABEL, 0);
+            HWND hRClick = make_combo(g_hPageWnd, leftX, r4Y, actW, ui_dip(180, g_dpi),
                                       (UINT)(IDC_ICON_RCLICK_BASE + i), g_fSmall, WS_VSCROLL);
             populate_icon_click_combo(hRClick, ti->right_click_action);
+            if (ti->right_click_action == (int)CLICK_ACTION_TOGGLE_INVERSION) {
+                HWND hREff = make_combo(g_hPageWnd, leftX + actW + rowGap, r4Y, fxW, ui_dip(220, g_dpi),
+                                        (UINT)(IDC_ICON_REFFECT_BASE + i), g_fSmall, WS_VSCROLL);
+                populate_color_effect_combo(hREff, ps, ti->right_click_effect);
+            }
 
             bool isDisplayMetric = (ti->metric == TRAY_METRIC_BRIGHTNESS ||
                                     ti->metric == TRAY_METRIC_CONTRAST ||
                                     ti->metric == TRAY_METRIC_VOLUME);
             HWND hHide = make_checkbox(g_hPageWnd, L"Hide icon when display is hidden",
-                                       leftX, r4Y, innerW, ui_dip(22, g_dpi),
+                                       leftX, r5Y, innerW, ui_dip(22, g_dpi),
                                        (UINT)(IDC_ICON_HIDE_BASE + i), ti->hide_when_display_hidden);
             if (hHide) {
                 SendMessageW(hHide, WM_SETFONT, (WPARAM)g_fSmall, FALSE);
@@ -3342,12 +3450,14 @@ static void build_icon_page(int pageW) {
         }
     }
 
-    HWND hAddIcon = CreateWindowExW(0, L"BUTTON", L"+ Add Tray Icon",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                    padX, y + ui_dip(4, g_dpi), ui_dip(150, g_dpi), ui_dip(28, g_dpi),
-                                    g_hPageWnd, (HMENU)IDC_ICON_ADD, g_hInstance, NULL);
-    SendMessageW(hAddIcon, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
-    y += ui_dip(46, g_dpi);
+    if (ps->tray_icon_count > 0) {
+        HWND hAddIcon = CreateWindowExW(0, L"BUTTON", L"+ Add Tray Icon",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        padX, y + ui_dip(4, g_dpi), ui_dip(150, g_dpi), ui_dip(28, g_dpi),
+                                        g_hPageWnd, (HMENU)IDC_ICON_ADD, g_hInstance, NULL);
+        SendMessageW(hAddIcon, WM_SETFONT, (WPARAM)g_fRegular, FALSE);
+        y += ui_dip(46, g_dpi);
+    }
 
     free(ps);
     g_contentHeight = y + g_scrollY;
@@ -4023,7 +4133,7 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     break;
                 }
             }
-            if (id == IDC_UPD_LAST_LABEL) {
+            if (id == IDC_UPD_LAST_LABEL || id == IDC_ICON_MUTED_LABEL) {
                 textCol = RGB(110, 115, 125);
             } else if (id == IDC_GEN_THRESH_DETECTED) {
                 if (g_threshStatusKind == 1) textCol = RGB(16, 124, 16);
@@ -4037,7 +4147,78 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         }
 
         case WM_CTLCOLORBTN: {
+            HWND hCtrl = (HWND)lParam;
+            UINT id = (UINT)GetDlgCtrlID(hCtrl);
+            if (id >= IDC_ICON_HIDE_BASE && id < IDC_ICON_HIDE_BASE + MAX_TRAY_ICONS) {
+                RECT rcCtrl;
+                GetWindowRect(hCtrl, &rcCtrl);
+                POINT pt = { rcCtrl.left + 2, rcCtrl.top + 2 };
+                ScreenToClient(hwnd, &pt);
+                for (int i = 0; i < g_cardRectCount; i++) {
+                    if (PtInRect(&g_cardRects[i].card_rect, pt)) {
+                        return (LRESULT)(g_cardRects[i].shaded ? g_brCardAlt : g_brCard);
+                    }
+                }
+            }
             return (LRESULT)g_brPage;
+        }
+
+        case WM_DRAWITEM: {
+            DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *)lParam;
+            if (dis && dis->CtlType == ODT_BUTTON &&
+                dis->CtlID >= IDC_ICON_COLOR_BASE && dis->CtlID < IDC_ICON_COLOR_BASE + MAX_TRAY_ICONS) {
+                int idx = (int)(dis->CtlID - IDC_ICON_COLOR_BASE);
+                COLORREF swColor = RGB(255, 255, 255);
+                settings_lock();
+                if (g_settings && idx >= 0 && idx < g_settings->tray_icon_count) {
+                    swColor = (COLORREF)g_settings->tray_icons[idx].text_color;
+                }
+                settings_unlock();
+
+                HDC hdc = dis->hDC;
+                RECT rc = dis->rcItem;
+                bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+                HBRUSH brBg = CreateSolidBrush(pressed ? RGB(224, 228, 235) : RGB(244, 246, 249));
+                HPEN penBd = CreatePen(PS_SOLID, 1, RGB(195, 200, 210));
+                HGDIOBJ oldBr = SelectObject(hdc, brBg);
+                HGDIOBJ oldPen = SelectObject(hdc, penBd);
+                Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+                SelectObject(hdc, oldBr);
+                SelectObject(hdc, oldPen);
+                DeleteObject(brBg);
+                DeleteObject(penBd);
+
+                int swSz = ui_dip(14, g_dpi);
+                int swPad = ui_dip(6, g_dpi);
+                int swTop = rc.top + ((rc.bottom - rc.top) - swSz) / 2;
+                RECT rcSw = { rc.left + swPad, swTop, rc.left + swPad + swSz, swTop + swSz };
+                HBRUSH brSw = CreateSolidBrush(swColor);
+                HPEN penSw = CreatePen(PS_SOLID, 1, RGB(130, 136, 146));
+                oldBr = SelectObject(hdc, brSw);
+                oldPen = SelectObject(hdc, penSw);
+                Rectangle(hdc, rcSw.left, rcSw.top, rcSw.right, rcSw.bottom);
+                SelectObject(hdc, oldBr);
+                SelectObject(hdc, oldPen);
+                DeleteObject(brSw);
+                DeleteObject(penSw);
+
+                wchar_t label[32];
+                swprintf(label, 32, L"#%02X%02X%02X", GetRValue(swColor), GetGValue(swColor), GetBValue(swColor));
+                RECT rcTxt = { rcSw.right + ui_dip(6, g_dpi), rc.top, rc.right - ui_dip(4, g_dpi), rc.bottom };
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, RGB(30, 34, 42));
+                HGDIOBJ oldFont = SelectObject(hdc, g_fSmall ? g_fSmall : GetStockObject(DEFAULT_GUI_FONT));
+                DrawTextW(hdc, label, -1, &rcTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(hdc, oldFont);
+
+                if (dis->itemState & ODS_FOCUS) {
+                    RECT rcFoc = rc;
+                    InflateRect(&rcFoc, -2, -2);
+                    DrawFocusRect(hdc, &rcFoc);
+                }
+                return TRUE;
+            }
+            break;
         }
 
         case WM_HSCROLL: {
@@ -4294,6 +4475,20 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 }
                 settings_unlock();
                 settings_save_locked_snapshot();
+                PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                return 0;
+            }
+            if ((id == IDC_GEN_CLICK_EFFECT_COMBO || id == IDC_GEN_RIGHT_CLICK_EFFECT_COMBO) && code == CBN_SELCHANGE) {
+                char eff[64] = "";
+                settings_lock();
+                get_color_effect_combo_value(hCtrl, g_settings, eff, sizeof(eff));
+                if (id == IDC_GEN_RIGHT_CLICK_EFFECT_COMBO) {
+                    settings_copy_str(g_settings->right_click_effect, sizeof(g_settings->right_click_effect), eff);
+                } else {
+                    settings_copy_str(g_settings->click_effect, sizeof(g_settings->click_effect), eff);
+                }
+                settings_unlock();
+                settings_save_locked_snapshot();
                 return 0;
             }
             if (id == IDC_GEN_DETECT_COMBO && code == CBN_SELCHANGE) {
@@ -4544,9 +4739,10 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     }
                     settings_unlock();
                     wchar_t colLabel[32];
-                    swprintf(colLabel, 32, L"Color #%02X%02X%02X",
+                    swprintf(colLabel, 32, L"#%02X%02X%02X",
                              GetRValue(cc.rgbResult), GetGValue(cc.rgbResult), GetBValue(cc.rgbResult));
                     SetWindowTextW(hCtrl, colLabel);
+                    InvalidateRect(hCtrl, NULL, TRUE);
                     settings_save_locked_snapshot();
                     if (g_hDaemonWnd) PostMessageW(g_hDaemonWnd, WM_APP_SYNC_TIMER, 0, 0);
                 }
@@ -4576,6 +4772,28 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                         g_settings->tray_icons[idx].right_click_action = chosen;
                     } else {
                         g_settings->tray_icons[idx].click_action = chosen;
+                    }
+                }
+                settings_unlock();
+                settings_save_locked_snapshot();
+                PostMessageW(g_hSettingsWnd, WM_APP_UI_REBUILD_TAB, 0, 0);
+                return 0;
+            }
+            if (((id >= IDC_ICON_LEFFECT_BASE && id < IDC_ICON_LEFFECT_BASE + MAX_TRAY_ICONS) ||
+                 (id >= IDC_ICON_REFFECT_BASE && id < IDC_ICON_REFFECT_BASE + MAX_TRAY_ICONS)) &&
+                code == CBN_SELCHANGE) {
+                bool isRight = (id >= IDC_ICON_REFFECT_BASE);
+                int idx = (int)(id - (isRight ? IDC_ICON_REFFECT_BASE : IDC_ICON_LEFFECT_BASE));
+                char eff[64] = "";
+                settings_lock();
+                get_color_effect_combo_value(hCtrl, g_settings, eff, sizeof(eff));
+                if (idx >= 0 && idx < g_settings->tray_icon_count) {
+                    if (isRight) {
+                        settings_copy_str(g_settings->tray_icons[idx].right_click_effect,
+                                          sizeof(g_settings->tray_icons[idx].right_click_effect), eff);
+                    } else {
+                        settings_copy_str(g_settings->tray_icons[idx].click_effect,
+                                          sizeof(g_settings->tray_icons[idx].click_effect), eff);
                     }
                 }
                 settings_unlock();
@@ -6458,6 +6676,8 @@ void settings_ui_refresh(void) {
     } else if (g_activeTab == 6) {
         select_click_combo(g_hClickCombo, s->click_action);
         select_click_combo(g_hRightClickCombo, s->right_click_action);
+        populate_color_effect_combo(g_hClickEffectCombo, s, s->click_effect);
+        populate_color_effect_combo(g_hRightClickEffectCombo, s, s->right_click_effect);
     } else if (g_activeTab == 7) {
         if (g_hUpdAutoCheck) SendMessageW(g_hUpdAutoCheck, BM_SETCHECK, s->check_for_updates ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hUpdPreCheck) SendMessageW(g_hUpdPreCheck, BM_SETCHECK, s->include_prereleases ? BST_CHECKED : BST_UNCHECKED, 0);

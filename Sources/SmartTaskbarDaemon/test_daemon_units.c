@@ -1201,6 +1201,10 @@ static int test_part2_flux_solar_features(void) {
     s.tray_icons[0].hide_when_display_hidden = true;
     s.tray_icons[0].click_action = TRAY_CLICK_USE_GLOBAL;
     s.tray_icons[0].right_click_action = (int)CLICK_ACTION_OPEN_MENU;
+    settings_copy_str(s.click_effect, sizeof(s.click_effect), "Grayscale");
+    settings_copy_str(s.right_click_effect, sizeof(s.right_click_effect), "");
+    settings_copy_str(s.tray_icons[0].click_effect, sizeof(s.tray_icons[0].click_effect), "Sepia");
+    settings_copy_str(s.tray_icons[0].right_click_effect, sizeof(s.tray_icons[0].right_click_effect), "");
     s.tray_icons[1].metric = TRAY_METRIC_BRIGHTNESS;
     settings_copy_str(s.tray_icons[1].target_monitor_id, sizeof(s.tray_icons[1].target_monitor_id), "ALL");
     s.tray_icons[1].text_color = RGB(255, 200, 0);
@@ -1242,6 +1246,10 @@ static int test_part2_flux_solar_features(void) {
     ASSERT_TRUE(loaded.tray_icons[0].hide_when_display_hidden == true);
     ASSERT_TRUE(loaded.tray_icons[0].click_action == TRAY_CLICK_USE_GLOBAL);
     ASSERT_TRUE(loaded.tray_icons[0].right_click_action == (int)CLICK_ACTION_OPEN_MENU);
+    ASSERT_TRUE(strcmp(loaded.click_effect, "Grayscale") == 0);
+    ASSERT_TRUE(strcmp(loaded.right_click_effect, "") == 0);
+    ASSERT_TRUE(strcmp(loaded.tray_icons[0].click_effect, "Sepia") == 0);
+    ASSERT_TRUE(strcmp(loaded.tray_icons[0].right_click_effect, "") == 0);
     ASSERT_TRUE(loaded.tray_icons[1].metric == TRAY_METRIC_BRIGHTNESS);
     ASSERT_TRUE(strcmp(loaded.tray_icons[1].target_monitor_id, "ALL") == 0);
     ASSERT_TRUE(loaded.tray_icons[1].text_color == (DWORD)RGB(255, 200, 0));

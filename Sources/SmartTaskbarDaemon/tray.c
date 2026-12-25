@@ -509,15 +509,29 @@ static void record_tray_button_down(bool is_right) {
         ? GetTickCount64() : 0;
 }
 
-static TrayClickAction resolve_click_action(const AppSettings *settings, UINT iconUid, bool is_right) {
+static TrayClickAction resolve_click_action(const AppSettings *settings, UINT iconUid, bool is_right,
+                                            char *outEffect, size_t outEffectLen) {
+    if (outEffect && outEffectLen > 0) outEffect[0] = '\0';
     int idx = (iconUid >= 2) ? (int)(iconUid - 2) : -1;
     if (idx >= 0 && idx < settings->tray_icon_count && idx < MAX_TRAY_ICONS) {
         int overrideAct = is_right
             ? settings->tray_icons[idx].right_click_action
             : settings->tray_icons[idx].click_action;
         if (overrideAct >= 0 && overrideAct <= 5) {
+            const char *eff = is_right
+                ? settings->tray_icons[idx].right_click_effect
+                : settings->tray_icons[idx].click_effect;
+            if (outEffect && outEffectLen > 0 && eff) {
+                strncpy(outEffect, eff, outEffectLen - 1);
+                outEffect[outEffectLen - 1] = '\0';
+            }
             return (TrayClickAction)overrideAct;
         }
+    }
+    const char *eff = is_right ? settings->right_click_effect : settings->click_effect;
+    if (outEffect && outEffectLen > 0 && eff) {
+        strncpy(outEffect, eff, outEffectLen - 1);
+        outEffect[outEffectLen - 1] = '\0';
     }
     return is_right ? settings->right_click_action : settings->click_action;
 }
@@ -525,12 +539,13 @@ static TrayClickAction resolve_click_action(const AppSettings *settings, UINT ic
 static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right, UINT iconUid) {
     if (!settings) return;
     ULONGLONG *pSuppress = is_right ? &g_rbuttonSuppressTick : &g_lbuttonSuppressTick;
+    char effectName[64] = "";
 
     settings_lock();
-    TrayClickAction act = resolve_click_action(settings, iconUid, is_right);
+    TrayClickAction act = resolve_click_action(settings, iconUid, is_right, effectName, sizeof(effectName));
     settings_unlock();
 
-    daemon_log("tray: %s (uID=%u action=%d)", is_right ? "WM_RBUTTONUP" : "WM_LBUTTONUP", iconUid, (int)act);
+    daemon_log("tray: %s (uID=%u action=%d effect='%s')", is_right ? "WM_RBUTTONUP" : "WM_LBUTTONUP", iconUid, (int)act, effectName);
 
     if (act == CLICK_ACTION_OPEN_MENU) {
         ULONGLONG downTick = *pSuppress;
@@ -550,7 +565,7 @@ static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right, U
     *pSuppress = 0;
 
     settings_lock();
-    act = resolve_click_action(settings, iconUid, is_right);
+    act = resolve_click_action(settings, iconUid, is_right, effectName, sizeof(effectName));
     bool changed = false;
     bool apply_color = false;
     bool restore_color = false;
@@ -559,9 +574,22 @@ static void handle_tray_click(HWND hwnd, AppSettings *settings, bool is_right, U
 
     switch (act) {
         case CLICK_ACTION_TOGGLE_INVERSION:
-            settings->is_negative_enabled = !settings->is_negative_enabled;
-            apply_color = settings->is_negative_enabled;
-            restore_color = !settings->is_negative_enabled;
+            if (effectName[0] != '\0') {
+                if (settings->is_negative_enabled &&
+                    _stricmp(settings->active_color_effect, effectName) == 0) {
+                    settings->is_negative_enabled = false;
+                    restore_color = true;
+                } else {
+                    strncpy(settings->active_color_effect, effectName, sizeof(settings->active_color_effect) - 1);
+                    settings->active_color_effect[sizeof(settings->active_color_effect) - 1] = '\0';
+                    settings->is_negative_enabled = true;
+                    apply_color = true;
+                }
+            } else {
+                settings->is_negative_enabled = !settings->is_negative_enabled;
+                apply_color = settings->is_negative_enabled;
+                restore_color = !settings->is_negative_enabled;
+            }
             changed = true;
             break;
 

@@ -108,6 +108,8 @@ typedef struct {
     bool hide_when_display_hidden;
     int click_action;            /* TRAY_CLICK_USE_GLOBAL (-1) or TrayClickAction */
     int right_click_action;      /* TRAY_CLICK_USE_GLOBAL (-1) or TrayClickAction */
+    char click_effect[64];       /* "" = last activated, else effect/custom matrix name */
+    char right_click_effect[64]; /* "" = last activated, else effect/custom matrix name */
 } TrayIconConfig;
 
 typedef enum {
@@ -193,6 +195,8 @@ typedef struct {
 
     TrayClickAction click_action;
     TrayClickAction right_click_action;
+    char click_effect[64];       /* "" = last activated, else effect/custom matrix name */
+    char right_click_effect[64]; /* "" = last activated, else effect/custom matrix name */
     LargeScreenDetectionMode detection_mode;
     bool check_for_updates;
     bool include_prereleases;
