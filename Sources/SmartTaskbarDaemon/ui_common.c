@@ -159,7 +159,7 @@ static LRESULT CALLBACK JumpSliderSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
 
     switch (uMsg) {
         case WM_LBUTTONDOWN: {
-            if (!st) break;
+            if (!st || !IsWindowEnabled(hwnd)) break;
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
             RECT rcThumb = {0};
             SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (LPARAM)&rcThumb);

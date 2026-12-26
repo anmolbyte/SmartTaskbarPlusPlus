@@ -543,6 +543,9 @@ static void cleanup_all(HWND hwnd) {
             free(inst);
         }
     }
+    while (PeekMessageW(&pendMsg, NULL, WM_APP_EXT_BRIGHTNESS_CHANGED, WM_APP_EXT_BRIGHTNESS_CHANGED, PM_REMOVE)) {
+        free((void *)pendMsg.lParam);
+    }
     hotkeys_cleanup();
     flyout_cleanup();
     brightness_cleanup();
@@ -991,6 +994,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             updater_handle_install_result(hwnd, settings_ui_get_hwnd(), (UpdateInstallResult *)lParam);
             return 0;
 
+        case WM_APP_EXT_BRIGHTNESS_CHANGED: {
+            char *hw_id = (char *)lParam;
+            int bri = (int)wParam;
+            if (!g_cleanedUp && hw_id) {
+                flyout_update_values();
+                settings_ui_on_brightness_changed(hw_id, bri);
+                tray_sync_icons(&g_settings);
+            }
+            free(hw_id);
+            return 0;
+        }
+
         case WM_APP_RELOAD_SETTINGS: {
             if (g_cleanedUp) return 0;
             AppSettings *loaded = (AppSettings *)malloc(sizeof(AppSettings));
@@ -1293,8 +1308,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     apply_effective_color_effect(hwnd, false);
     tray_sync_icons(&g_settings);
 
-    /* Open Settings on cold start unless launched silently, or if --settings is explicitly passed */
-    if (!is_silent || cmdline_has_flag(lpCmdLine, L"--settings")) {
+    /* Open Settings on cold start unless launched silently, or reopen after an update if it was open */
+    int reopen_tab = after_update ? updater_consume_reopen_settings_tab() : -1;
+    if (reopen_tab >= 0) {
+        settings_ui_show_tab(hwnd, reopen_tab);
+    } else if (!is_silent || cmdline_has_flag(lpCmdLine, L"--settings")) {
         settings_ui_show(hwnd);
     }
 

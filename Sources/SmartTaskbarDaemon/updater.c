@@ -16,7 +16,68 @@
 
 void daemon_log(const char *fmt, ...);
 void settings_ui_on_update_done(void);
+int settings_ui_get_active_tab(void);
 void daemon_refresh_update_badge(void);
+
+static bool get_reopen_settings_flag_path(wchar_t *out, size_t max_chars) {
+    if (!out || max_chars == 0) return false;
+    wchar_t tempDir[MAX_PATH];
+    DWORD tdLen = GetTempPathW(MAX_PATH, tempDir);
+    if (tdLen == 0 || tdLen >= MAX_PATH) return false;
+    int n = _snwprintf(out, max_chars, L"%lsSmartTaskbar_ReopenSettings.flag", tempDir);
+    return (n > 0 && (size_t)n < max_chars);
+}
+
+static void write_reopen_settings_flag(int tab_index) {
+    wchar_t path[MAX_PATH];
+    if (!get_reopen_settings_flag_path(path, MAX_PATH)) return;
+    if (tab_index < 0 || tab_index > 7) tab_index = 7;
+    HANDLE hFile = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+    char buf[16];
+    int len = snprintf(buf, sizeof(buf), "%d", tab_index);
+    DWORD written = 0;
+    if (len > 0) WriteFile(hFile, buf, (DWORD)len, &written, NULL);
+    CloseHandle(hFile);
+}
+
+static void delete_reopen_settings_flag(void) {
+    wchar_t path[MAX_PATH];
+    if (get_reopen_settings_flag_path(path, MAX_PATH)) {
+        DeleteFileW(path);
+    }
+}
+
+int updater_consume_reopen_settings_tab(void) {
+    wchar_t path[MAX_PATH];
+    if (!get_reopen_settings_flag_path(path, MAX_PATH)) return -1;
+    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return -1;
+
+    FILETIME ftWrite, ftNow;
+    bool fresh = false;
+    if (GetFileTime(hFile, NULL, NULL, &ftWrite)) {
+        GetSystemTimeAsFileTime(&ftNow);
+        ULARGE_INTEGER uW, uN;
+        uW.LowPart = ftWrite.dwLowDateTime; uW.HighPart = ftWrite.dwHighDateTime;
+        uN.LowPart = ftNow.dwLowDateTime;   uN.HighPart = ftNow.dwHighDateTime;
+        if (uN.QuadPart >= uW.QuadPart && (uN.QuadPart - uW.QuadPart) <= 300ULL * 10000000ULL) {
+            fresh = true;
+        }
+    }
+
+    char buf[16] = "";
+    DWORD readBytes = 0;
+    ReadFile(hFile, buf, sizeof(buf) - 1, &readBytes, NULL);
+    buf[readBytes] = '\0';
+    CloseHandle(hFile);
+    DeleteFileW(path);
+
+    if (!fresh) return -1;
+    int tab = atoi(buf);
+    if (tab < 0 || tab > 7) tab = 7;
+    return tab;
+}
 
 #define DEFAULT_RELEASES_URL "https://github.com/anmolbyte/SmartTaskbarPlusPlus/releases/latest"
 #define MAX_UPDATE_DOWNLOAD_BYTES (64ULL * 1024ULL * 1024ULL)
@@ -831,6 +892,7 @@ static bool perform_portable_swap(const wchar_t *new_path, wchar_t *err_msg, siz
 static void execute_verified_install(HWND hDaemonWnd, HWND hSettingsWnd, UpdateInstallResult *res, bool auto_mode) {
     HWND hOwner = (hSettingsWnd && IsWindow(hSettingsWnd)) ? hSettingsWnd : NULL;
     UINT flags = hOwner ? 0 : (MB_SETFOREGROUND | MB_TOPMOST);
+    bool reopen_settings = (hOwner != NULL);
 
     if (res->is_installer) {
         wchar_t tempDir[MAX_PATH] = L"";
@@ -845,6 +907,12 @@ static void execute_verified_install(HWND hDaemonWnd, HWND hSettingsWnd, UpdateI
                    L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /RELAUNCH=1");
         }
         params[MAX_PATH + 255] = L'\0';
+
+        if (reopen_settings) {
+            write_reopen_settings_flag(settings_ui_get_active_tab());
+        } else {
+            delete_reopen_settings_flag();
+        }
 
         SHELLEXECUTEINFOW sei;
         memset(&sei, 0, sizeof(sei));
@@ -866,6 +934,7 @@ static void execute_verified_install(HWND hDaemonWnd, HWND hSettingsWnd, UpdateI
             return;
         }
 
+        if (reopen_settings) delete_reopen_settings_flag();
         DWORD err = GetLastError();
         DeleteFileW(res->temp_path);
 
@@ -905,6 +974,11 @@ static void execute_verified_install(HWND hDaemonWnd, HWND hSettingsWnd, UpdateI
     }
 
     /* Portable self-swap */
+    if (reopen_settings) {
+        write_reopen_settings_flag(settings_ui_get_active_tab());
+    } else {
+        delete_reopen_settings_flag();
+    }
     wchar_t swapErr[384] = L"";
     if (perform_portable_swap(res->temp_path, swapErr, 384)) {
         daemon_log("updater: portable self-swap succeeded for v%s, exiting daemon", res->version);
@@ -915,6 +989,7 @@ static void execute_verified_install(HWND hDaemonWnd, HWND hSettingsWnd, UpdateI
         return;
     }
 
+    if (reopen_settings) delete_reopen_settings_flag();
     DeleteFileW(res->temp_path);
     daemon_log("updater: portable self-swap failed: %ls", swapErr);
     if (auto_mode) {

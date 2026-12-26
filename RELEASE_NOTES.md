@@ -1,3 +1,7 @@
+- Added a zero-polling `WmiMonitorBrightnessEvent` listener so built-in laptop brightness keys and OS brightness slider changes instantly update the flyout, Settings slider, and tray icon
+- Inverted **"Disable Large Screen Override"** to **"Large Screen Override"** (backwards-compatible with existing configs) and greyed out the threshold label and slider when disabled
+- Fixed the right-click flyout menu occasionally staying stuck open when clicking elsewhere while Settings is open (`WA_INACTIVE` foreground race, `WM_ACTIVATEAPP`, `SetActiveWindow` fallback, and a temporary `WH_MOUSE_LL` outside-click hook active only while the menu is visible)
+- Reopens the Settings pane on the same tab after an in-place update if it was already open beforehand
 - Replaced the 10-minute background update poll with a one-shot deadline timer that sleeps until the exact next check time (clamped under Win32's 24.85-day cap), disables completely when auto-check is off, and catches up on startup, unlock, sleep resume, and `WM_TIMECHANGE`
 - Added **Show update notification** and **Auto-install updates (waits until you're not busy)** checkboxes to the Updates page
 - Added a red dot update indicator on both the **Updates** tab and the system tray icon, plus a **Show red dot indicator (Updates tab & tray icon)** checkbox to disable both

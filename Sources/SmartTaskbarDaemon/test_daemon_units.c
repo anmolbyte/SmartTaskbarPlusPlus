@@ -26,6 +26,7 @@ void settings_ui_on_brightness_changed(const char *hardware_id, int brightness) 
     (void)hardware_id; (void)brightness;
 }
 void settings_ui_on_update_done(void) {}
+int settings_ui_get_active_tab(void) { return 7; }
 void daemon_refresh_update_badge(void) {}
 bool tray_show_update_balloon(const wchar_t *title, const wchar_t *message) {
     (void)title; (void)message;

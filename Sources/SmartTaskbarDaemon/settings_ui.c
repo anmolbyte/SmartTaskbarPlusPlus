@@ -1205,8 +1205,13 @@ static void update_card_status_label(const HotkeyCardCtrls *card) {
 
 static void sync_large_screen_ui_controls(bool disable_override, int thresh_val, LargeScreenDetectionMode det_mode) {
     bool enabled = !disable_override;
+    if (g_hThreshLabel && IsWindow(g_hThreshLabel)) {
+        EnableWindow(g_hThreshLabel, enabled ? TRUE : FALSE);
+        InvalidateRect(g_hThreshLabel, NULL, TRUE);
+    }
     if (g_hThreshSlider && IsWindow(g_hThreshSlider)) {
         EnableWindow(g_hThreshSlider, enabled ? TRUE : FALSE);
+        InvalidateRect(g_hThreshSlider, NULL, TRUE);
     }
     if (g_hDetectCombo && IsWindow(g_hDetectCombo)) {
         EnableWindow(g_hDetectCombo, enabled ? TRUE : FALSE);
@@ -1389,9 +1394,9 @@ static void build_general_page(int pageW) {
                                     startup);
     y += ui_dip(28, g_dpi);
 
-    g_hDisableLargeCheck = make_checkbox(g_hPageWnd, L"Disable Large Screen Override",
+    g_hDisableLargeCheck = make_checkbox(g_hPageWnd, L"Large Screen Override",
                                          padX, y, colW, ui_dip(24, g_dpi), IDC_GEN_DISABLE_LARGE,
-                                         ps->disable_large_screen_override);
+                                         !ps->disable_large_screen_override);
     y += ui_dip(24, g_dpi);
 
     make_label(g_hPageWnd,
@@ -4159,6 +4164,8 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             }
             if (id == IDC_UPD_LAST_LABEL || id == IDC_ICON_MUTED_LABEL) {
                 textCol = RGB(110, 115, 125);
+            } else if (id == IDC_GEN_THRESH_LABEL && !IsWindowEnabled(hCtrl)) {
+                textCol = RGB(145, 150, 158);
             } else if (id == IDC_GEN_THRESH_DETECTED) {
                 if (g_threshStatusKind == 1) textCol = RGB(16, 124, 16);
                 else if (g_threshStatusKind == 2) textCol = RGB(196, 43, 28);
@@ -4476,15 +4483,16 @@ static LRESULT CALLBACK PageWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 return 0;
             }
             if (id == IDC_GEN_DISABLE_LARGE && code == BN_CLICKED) {
-                bool chk = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                bool enable_override = (SendMessageW(hCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                bool disable_override = !enable_override;
                 settings_lock();
-                g_settings->disable_large_screen_override = chk;
+                g_settings->disable_large_screen_override = disable_override;
                 int curThresh = (int)g_settings->large_screen_threshold;
                 LargeScreenDetectionMode dm = g_settings->detection_mode;
                 settings_unlock();
                 settings_save_locked_snapshot();
                 taskbar_engine_invalidate_cache();
-                sync_large_screen_ui_controls(chk, curThresh, dm);
+                sync_large_screen_ui_controls(disable_override, curThresh, dm);
                 return 0;
             }
             if ((id == IDC_GEN_CLICK_COMBO || id == IDC_GEN_RIGHT_CLICK_COMBO) && code == CBN_SELCHANGE) {
@@ -6602,7 +6610,7 @@ void settings_ui_refresh(void) {
         if (g_hFullscreenCheck) SendMessageW(g_hFullscreenCheck, BM_SETCHECK, s->hide_taskbar_when_fullscreen ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hShowExitCheck) SendMessageW(g_hShowExitCheck, BM_SETCHECK, s->show_taskbar_when_exit ? BST_CHECKED : BST_UNCHECKED, 0);
         if (g_hStartupCheck) SendMessageW(g_hStartupCheck, BM_SETCHECK, s->start_on_login ? BST_CHECKED : BST_UNCHECKED, 0);
-        if (g_hDisableLargeCheck) SendMessageW(g_hDisableLargeCheck, BM_SETCHECK, s->disable_large_screen_override ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_hDisableLargeCheck) SendMessageW(g_hDisableLargeCheck, BM_SETCHECK, !s->disable_large_screen_override ? BST_CHECKED : BST_UNCHECKED, 0);
         select_click_combo(g_hClickCombo, s->click_action);
         select_click_combo(g_hRightClickCombo, s->right_click_action);
         if (g_hDetectCombo) SendMessageW(g_hDetectCombo, CB_SETCURSEL, (WPARAM)(s->detection_mode == SCREEN_DETECTION_ANY ? 1 : 0), 0);
@@ -6848,6 +6856,10 @@ void settings_ui_refresh_update_badge(void) {
     GetClientRect(g_hSettingsWnd, &rc);
     rc.bottom = ui_dip(44, g_dpi);
     InvalidateRect(g_hSettingsWnd, &rc, FALSE);
+}
+
+int settings_ui_get_active_tab(void) {
+    return g_activeTab;
 }
 
 bool settings_ui_is_dialog_message(MSG *msg) {

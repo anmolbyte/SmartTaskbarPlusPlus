@@ -18,6 +18,7 @@ void settings_ui_refresh(void);
 
 #define FLYOUT_CLASS_NAME    L"SmartTaskbar_Brightness_Flyout_Class"
 #define SUBMENU_CLASS_NAME   L"SmartTaskbar_Submenu_Flyout_Class"
+#define WM_APP_FLYOUT_DISMISS (WM_APP + 50)
 #define MAX_MENU_ROWS        48
 #define IDC_FLYOUT_GEAR_BASE 500
 
@@ -89,8 +90,45 @@ static HINSTANCE g_hInstance = NULL;
 static HWND g_hDaemonWnd = NULL;
 static AppSettings *g_settings = NULL;
 static ULONGLONG g_lastDeactivateTick = 0;
+static HHOOK g_hMouseHook = NULL;
 static int g_mainPressedRow = -1;
 static int g_subPressedRow = -1;
+
+static LRESULT CALLBACK FlyoutMouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_hFlyout && IsWindowVisible(g_hFlyout)) {
+        if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN ||
+            wParam == WM_NCLBUTTONDOWN || wParam == WM_NCRBUTTONDOWN || wParam == WM_NCMBUTTONDOWN) {
+            MSLLHOOKSTRUCT *ms = (MSLLHOOKSTRUCT *)lParam;
+            POINT pt = ms->pt;
+            RECT rcMain;
+            bool inside = (GetWindowRect(g_hFlyout, &rcMain) && PtInRect(&rcMain, pt));
+            if (!inside && g_hSubmenu && IsWindowVisible(g_hSubmenu)) {
+                RECT rcSub;
+                if (GetWindowRect(g_hSubmenu, &rcSub) && PtInRect(&rcSub, pt)) {
+                    inside = true;
+                }
+            }
+            if (!inside) {
+                g_lastDeactivateTick = GetTickCount64();
+                PostMessageW(g_hFlyout, WM_APP_FLYOUT_DISMISS, 0, 0);
+            }
+        }
+    }
+    return CallNextHookEx(g_hMouseHook, nCode, wParam, lParam);
+}
+
+static void flyout_install_mouse_hook(void) {
+    if (!g_hMouseHook) {
+        g_hMouseHook = SetWindowsHookExW(WH_MOUSE_LL, FlyoutMouseHookProc, g_hInstance, 0);
+    }
+}
+
+static void flyout_remove_mouse_hook(void) {
+    if (g_hMouseHook) {
+        UnhookWindowsHookEx(g_hMouseHook);
+        g_hMouseHook = NULL;
+    }
+}
 
 static HFONT g_hFontNormal = NULL;
 static HFONT g_hFontBold = NULL;
@@ -800,7 +838,10 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE) {
                 HWND hOther = (HWND)lParam;
-                if (is_popup_window_or_child(hOther) || is_popup_window_or_child(GetForegroundWindow())) {
+                /* Only stay open if activation explicitly moved to one of our popup/child windows.
+                   Do NOT check GetForegroundWindow() here: during same-process clicks (e.g. clicking
+                   the Settings window), GetForegroundWindow() can still report g_hFlyout momentarily. */
+                if (hOther != NULL && is_popup_window_or_child(hOther)) {
                     return 0;
                 }
                 if (((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0) {
@@ -810,6 +851,17 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                 return 0;
             }
             break;
+
+        case WM_ACTIVATEAPP:
+            if (!wParam) {
+                flyout_hide();
+                return 0;
+            }
+            break;
+
+        case WM_APP_FLYOUT_DISMISS:
+            flyout_hide();
+            return 0;
 
         case WM_MOUSEMOVE:
             handle_hover_move(hwnd, lParam, g_mainRows, g_mainRowCount, &g_mainHovered, &g_mainTrackingLeave, true);
@@ -994,6 +1046,7 @@ void flyout_init(HINSTANCE hInstance, HWND hDaemonWnd, AppSettings *settings) {
 }
 
 void flyout_cleanup(void) {
+    flyout_remove_mouse_hook();
     if (g_hSubmenu) {
         DestroyWindow(g_hSubmenu);
         g_hSubmenu = NULL;
@@ -1041,6 +1094,7 @@ bool flyout_consume_recent_dismiss(ULONGLONG window_ms) {
 }
 
 void flyout_hide(void) {
+    flyout_remove_mouse_hook();
     g_mainPressedRow = -1;
     g_subPressedRow = -1;
     submenu_hide();
@@ -1307,6 +1361,10 @@ void flyout_show(HWND hTrayWnd, UINT icon_uid) {
     AllowSetForegroundWindow(ASFW_ANY);
     SetWindowPos(g_hFlyout, HWND_TOPMOST, posX, posY, width, total_height, SWP_SHOWWINDOW);
     BOOL fg = SetForegroundWindow(g_hFlyout);
+    if (!fg) {
+        SetActiveWindow(g_hFlyout);
+    }
+    flyout_install_mouse_hook();
     InvalidateRect(g_hFlyout, NULL, TRUE);
     UpdateWindow(g_hFlyout);
     daemon_log("flyout_show: unified menu at (%d,%d,%d,%d) monitors=%d rows=%d fg=%d dpi=%u",

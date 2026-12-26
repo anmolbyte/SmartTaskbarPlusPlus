@@ -77,6 +77,7 @@ static PHYSICAL_MONITOR g_allocatedPhys[MAX_APP_MONITORS * 4];
 static DWORD g_allocatedPhysCount = 0;
 
 static HANDLE g_hWorkerThread = NULL;
+static HANDLE g_hWmiEventThread = NULL;
 static HANDLE g_hWriteEvent = NULL;
 static volatile LONG g_workerStop = 0;
 
@@ -2390,6 +2391,132 @@ static DWORD WINAPI BrightnessWorkerProc(LPVOID lpParam) {
     return 0;
 }
 
+static DWORD WINAPI WmiBrightnessEventThreadProc(LPVOID lpParam) {
+    (void)lpParam;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool need_co_uninit = (hr == S_OK || hr == S_FALSE);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        return 0;
+    }
+
+    IWbemLocator *pLoc = NULL;
+    hr = CoCreateInstance(&CLSID_WbemLocator, 0, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (LPVOID *)&pLoc);
+    if (FAILED(hr) || !pLoc) {
+        if (need_co_uninit) CoUninitialize();
+        return 0;
+    }
+
+    BSTR bstrNamespace = SysAllocString(L"ROOT\\WMI");
+    IWbemServices *pSvc = NULL;
+    hr = IWbemLocator_ConnectServer(pLoc, bstrNamespace, NULL, NULL, 0, 0, 0, 0, &pSvc);
+    SysFreeString(bstrNamespace);
+
+    if (SUCCEEDED(hr) && pSvc) {
+        CoSetProxyBlanket((IUnknown *)pSvc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL,
+                          RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
+
+        BSTR bstrWQL = SysAllocString(L"WQL");
+        BSTR bstrQuery = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessEvent");
+        IEnumWbemClassObject *pEnum = NULL;
+        hr = IWbemServices_ExecNotificationQuery(pSvc, bstrWQL, bstrQuery,
+                                                 WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                                                 NULL, &pEnum);
+        SysFreeString(bstrQuery);
+        SysFreeString(bstrWQL);
+
+        if (SUCCEEDED(hr) && pEnum) {
+            CoSetProxyBlanket((IUnknown *)pEnum, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL,
+                              RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
+            daemon_log("WmiBrightnessEvent: listening for external brightness changes");
+
+            while (InterlockedCompareExchange(&g_workerStop, 0, 0) == 0) {
+                IWbemClassObject *pObj = NULL;
+                ULONG uRet = 0;
+                hr = IEnumWbemClassObject_Next(pEnum, 1000, 1, &pObj, &uRet);
+                if (hr == WBEM_S_TIMEDOUT) {
+                    continue;
+                }
+                if (FAILED(hr)) {
+                    daemon_log("WmiBrightnessEvent: Next failed hr=0x%08lX; stopping listener", hr);
+                    break;
+                }
+                if (hr == S_OK && uRet == 1 && pObj) {
+                    VARIANT vtInst, vtBri;
+                    VariantInit(&vtInst);
+                    VariantInit(&vtBri);
+                    IWbemClassObject_Get(pObj, L"InstanceName", 0, &vtInst, 0, 0);
+                    IWbemClassObject_Get(pObj, L"Brightness", 0, &vtBri, 0, 0);
+
+                    const wchar_t *inst = (vtInst.vt == VT_BSTR && vtInst.bstrVal) ? vtInst.bstrVal : L"";
+                    int level = -1;
+                    if (vtBri.vt == VT_UI1) level = vtBri.bVal;
+                    else if (vtBri.vt == VT_I4) level = vtBri.lVal;
+                    else if (vtBri.vt == VT_UI4) level = (int)vtBri.ulVal;
+
+                    if (level >= 0) {
+                        if (level > 100) level = 100;
+                        char matched_hw[128] = "";
+                        bool updated = false;
+
+                        EnterCriticalSection(&g_cs);
+                        int internal_count = 0;
+                        int only_internal_idx = -1;
+                        int match_idx = -1;
+                        for (int i = 0; i < g_monitorCount; i++) {
+                            if (!g_monitors[i].is_internal || !g_monitors[i].supports_brightness) continue;
+                            internal_count++;
+                            only_internal_idx = i;
+                            if (inst[0] && g_monitors[i].wmi_instance_name[0] &&
+                                _wcsicmp(g_monitors[i].wmi_instance_name, inst) == 0) {
+                                match_idx = i;
+                                break;
+                            }
+                        }
+                        if (match_idx < 0 && internal_count == 1) {
+                            match_idx = only_internal_idx;
+                        }
+                        if (match_idx >= 0 && !g_pendingWrite[match_idx] &&
+                            g_monitors[match_idx].current_brightness != level) {
+                            g_monitors[match_idx].current_brightness = level;
+                            g_targetBrightness[match_idx] = level;
+                            settings_copy_str(matched_hw, sizeof(matched_hw), g_monitors[match_idx].hardware_id);
+                            updated = true;
+                        }
+                        LeaveCriticalSection(&g_cs);
+
+                        if (updated && InterlockedCompareExchange(&g_workerStop, 0, 0) == 0) {
+                            HWND hNotify = g_mainHwnd;
+                            if (hNotify && IsWindow(hNotify)) {
+                                char *hw_copy = (char *)malloc(sizeof(matched_hw));
+                                if (hw_copy) {
+                                    memcpy(hw_copy, matched_hw, sizeof(matched_hw));
+                                    if (!PostMessageW(hNotify, WM_APP_EXT_BRIGHTNESS_CHANGED,
+                                                      (WPARAM)level, (LPARAM)hw_copy)) {
+                                        free(hw_copy);
+                                    }
+                                }
+                            }
+                            daemon_log("WmiBrightnessEvent: synced '%s' -> %d%%", matched_hw, level);
+                        }
+                    }
+
+                    VariantClear(&vtInst);
+                    VariantClear(&vtBri);
+                    IWbemClassObject_Release(pObj);
+                }
+            }
+            IEnumWbemClassObject_Release(pEnum);
+        } else {
+            daemon_log("WmiBrightnessEvent: ExecNotificationQuery unavailable (hr=0x%08lX)", hr);
+        }
+        IWbemServices_Release(pSvc);
+    }
+
+    IWbemLocator_Release(pLoc);
+    if (need_co_uninit) CoUninitialize();
+    return 0;
+}
+
 void brightness_init(HWND main_hwnd, AppSettings *settings) {
     ensure_bri_locks();
     g_mainHwnd = main_hwnd;
@@ -2401,6 +2528,7 @@ void brightness_init(HWND main_hwnd, AppSettings *settings) {
     if (g_hWriteEvent) {
         g_hWorkerThread = CreateThread(NULL, 0, BrightnessWorkerProc, NULL, 0, NULL);
     }
+    g_hWmiEventThread = CreateThread(NULL, 0, WmiBrightnessEventThreadProc, NULL, 0, NULL);
 }
 
 void brightness_cleanup(void) {
@@ -2417,6 +2545,16 @@ void brightness_cleanup(void) {
         }
         CloseHandle(g_hWorkerThread);
         g_hWorkerThread = NULL;
+    }
+
+    if (g_hWmiEventThread) {
+        DWORD waitRes = WaitForSingleObject(g_hWmiEventThread, 2500);
+        if (waitRes != WAIT_OBJECT_0) {
+            thread_exited = false;
+            daemon_log("brightness_cleanup: WMI event thread did not exit within 2.5s; skipping handle teardown");
+        }
+        CloseHandle(g_hWmiEventThread);
+        g_hWmiEventThread = NULL;
     }
 
     if (thread_exited) {

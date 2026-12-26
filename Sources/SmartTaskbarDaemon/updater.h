@@ -45,5 +45,6 @@ bool updater_has_unnotified_pending(void);
 bool updater_has_available_update(void);
 void updater_flush_pending(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings);
 void updater_on_balloon_click(HWND hDaemonWnd, HWND hSettingsWnd, AppSettings *settings);
+int updater_consume_reopen_settings_tab(void);
 void updater_cleanup_leftovers(void);
 void updater_cleanup(void);
